@@ -12787,8 +12787,164 @@ func TestLeafNodeClusterIsolatedLeafSubjectPropagation(t *testing.T) {
 	checkSubNoInterest(t, h2, "HA", "eastwest", time.Second)
 	checkSubNoInterest(t, h3, "HA", "eastwest", time.Second)
 
+	// A hub subscription is propagated to both spokes. It must not allow a
+	// message from SP1 to cross the hub cluster and reach isolated SP2.
+	const subj = "isolated.delivery"
+	hsub, err := nch3.SubscribeSync(subj)
+	require_NoError(t, err)
+	checkSubInterest(t, sp1, "A", subj, time.Second)
+	checkSubInterest(t, sp2, "A", subj, time.Second)
+
+	nc2 := natsConnect(t, sp2.ClientURL(), nats.UserInfo("A", "pwd"))
+	defer nc2.Close()
+	ssub1, err := nc1.SubscribeSync(subj)
+	require_NoError(t, err)
+	ssub2, err := nc2.SubscribeSync(subj)
+	require_NoError(t, err)
+	checkFor(t, time.Second, 15*time.Millisecond, func() error {
+		acc, err := h3.LookupAccount("HA")
+		if err != nil {
+			return err
+		}
+		if np, _ := acc.sl.NumInterest(subj); np != 3 {
+			return fmt.Errorf("expected 3 subscriptions, got %d", np)
+		}
+		return nil
+	})
+	requireMsg := func(sub *nats.Subscription, data []byte) {
+		msg := natsNexMsg(t, sub, time.Second)
+		require_True(t, bytes.Equal(msg.Data, data))
+	}
+
+	// A hub-originated message may cross the route and proves that all subscriptions are ready.
+	require_NoError(t, nch1.Publish(subj, []byte("hub")))
+	require_NoError(t, nch1.Flush())
+	requireMsg(hsub, []byte("hub"))
+	requireMsg(ssub1, []byte("hub"))
+	requireMsg(ssub2, []byte("hub"))
+
+	require_NoError(t, nc1.Publish(subj, []byte("leaf")))
+	require_NoError(t, nc1.Flush())
+	requireMsg(hsub, []byte("leaf"))
+	requireMsg(ssub1, []byte("leaf"))
+	_, err = ssub2.NextMsg(100 * time.Millisecond)
+	require_Error(t, err, nats.ErrTimeout)
+
 	require_NoError(t, ns1.Unsubscribe())
 	require_NoError(t, ns3.Unsubscribe())
+}
+
+func TestLeafNodeIsolatedLeafSubjectPropagationHubSubscription(t *testing.T) {
+	hubTmpl := `
+		port: -1
+		server_name: "%s"
+		accounts {
+			HA { users: [{user: HA, password: pwd}] }
+		}
+		leafnodes {
+			port: -1
+			isolate_leafnode_interest: true
+		}
+	`
+	confH := createConfFile(t, []byte(fmt.Sprintf(hubTmpl, "H1")))
+	sh, oh := RunServerWithConfig(confH)
+	defer sh.Shutdown()
+
+	spokeTmpl := `
+		port: -1
+		server_name: "%s"
+		accounts {
+			A { users: [{user: A, password: pwd}] }
+		}
+		leafnodes {
+			remotes [
+				{
+					url: "nats://HA:pwd@127.0.0.1:%d"
+					local: "A"
+				}
+			]
+		}
+	`
+
+	confSP1 := createConfFile(t, []byte(fmt.Sprintf(spokeTmpl, "SP1", oh.LeafNode.Port)))
+	sp1, _ := RunServerWithConfig(confSP1)
+	defer sp1.Shutdown()
+
+	confSP2 := createConfFile(t, []byte(fmt.Sprintf(spokeTmpl, "SP2", oh.LeafNode.Port)))
+	sp2, _ := RunServerWithConfig(confSP2)
+	defer sp2.Shutdown()
+
+	checkLeafNodeConnectedCount(t, sh, 2)
+	checkLeafNodeConnectedCount(t, sp1, 1)
+	checkLeafNodeConnectedCount(t, sp2, 1)
+
+	// The hub should still propagate its own interest to both spokes.
+	for _, c := range sh.leafs {
+		require_True(t, c.leaf.isolated)
+	}
+	for _, c := range sp1.leafs {
+		require_False(t, c.leaf.isolated)
+	}
+	for _, c := range sp2.leafs {
+		require_False(t, c.leaf.isolated)
+	}
+
+	nch := natsConnect(t, sh.ClientURL(), nats.UserInfo("HA", "pwd"))
+	nc1 := natsConnect(t, sp1.ClientURL(), nats.UserInfo("A", "pwd"))
+	nc2 := natsConnect(t, sp2.ClientURL(), nats.UserInfo("A", "pwd"))
+
+	subj := "isolated.subject"
+	hsub, err := nch.SubscribeSync(subj)
+	require_NoError(t, err)
+	checkSubInterest(t, sh, "HA", subj, time.Second)
+	checkSubInterest(t, sp1, "A", subj, time.Second)
+	checkSubInterest(t, sp2, "A", subj, time.Second)
+
+	// Create subscribers on both spokes after the hub has propagated interest.
+	ssub1, err := nc1.SubscribeSync(subj)
+	require_NoError(t, err)
+	ssub2, err := nc2.SubscribeSync(subj)
+	require_NoError(t, err)
+	checkFor(t, time.Second, 15*time.Millisecond, func() error {
+		acc, err := sh.LookupAccount("HA")
+		if err != nil {
+			return err
+		}
+		if np, _ := acc.sl.NumInterest(subj); np != 3 {
+			return fmt.Errorf("expected 3 subscriptions, got %d", np)
+		}
+		return nil
+	})
+
+	// A hub publish proves that both leaf subscriptions are ready.
+	m := nats.NewMsg(subj)
+	m.Data = []byte("hub-publish-delivery")
+	require_NoError(t, nch.PublishMsg(m))
+	require_NoError(t, nch.Flush())
+
+	msg := natsNexMsg(t, hsub, time.Second)
+	require_True(t, bytes.Equal(msg.Data, m.Data))
+
+	msg = natsNexMsg(t, ssub1, time.Second)
+	require_True(t, bytes.Equal(msg.Data, m.Data))
+
+	msg = natsNexMsg(t, ssub2, time.Second)
+	require_True(t, bytes.Equal(msg.Data, m.Data))
+
+	// Publish from one leaf. The hub should receive it, the other leaf shouldn't.
+	m = nats.NewMsg(subj)
+	m.Data = []byte("leaf-interest-delivery")
+	require_NoError(t, nc1.PublishMsg(m))
+	require_NoError(t, nc1.Flush())
+
+	msg = natsNexMsg(t, hsub, time.Second)
+	require_True(t, bytes.Equal(msg.Data, m.Data))
+
+	msg = natsNexMsg(t, ssub1, time.Second)
+	require_True(t, bytes.Equal(msg.Data, m.Data))
+
+	_, err = ssub2.NextMsg(100 * time.Millisecond)
+	require_Error(t, err, nats.ErrTimeout)
 }
 
 func TestLeafNodeDaisyChainWithAccountImportExport(t *testing.T) {
