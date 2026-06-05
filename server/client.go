@@ -5385,6 +5385,12 @@ func (c *client) isLeafEcho(sub *subscription, leafOrigin string, importedFromSe
 	return (leafOrigin != _EMPTY_ || importedFromService || sub.im != nil) && c.checkLeafEcho(sub, leafOrigin, importedFromService)
 }
 
+// isIsolatedLeafDelivery reports whether a leaf-originated message should be
+// suppressed for an isolated leafnode connection.
+func (c *client) isIsolatedLeafDelivery(sub *subscription, leafOrigin string, importedFromService bool) bool {
+	return !importedFromService && sub.client.isIsolatedLeafNode() && (c.kind == LEAF || leafOrigin != _EMPTY_)
+}
+
 // Imported messages may go back to their origin leafnode cluster, which never saw them in this account.
 func (c *client) checkLeafEcho(sub *subscription, leafOrigin string, importedFromService bool) bool {
 	dc := sub.client
@@ -5697,10 +5703,8 @@ func (c *client) processMsgResults(acc *Account, r *SublistResult, msg, deliver,
 	case ROUTER:
 		if len(c.pa.origin) > 0 {
 			// Picture a message sent from a leafnode to a server that then routes
-			// this message: CluserA -leaf-> HUB1 -route-> HUB2
-			// Here we are in HUB2, so c.kind is a ROUTER, but the message will
-			// contain a c.pa.origin set to "ClusterA" to indicate that this message
-			// originated from that leafnode cluster.
+			// this message: ClusterA -leaf-> HUB1 -route-> HUB2. Here we are in
+			// HUB2, so c.kind is ROUTER, but c.pa.origin identifies ClusterA.
 			leafOrigin = bytesToString(c.pa.origin)
 		}
 	case LEAF:
@@ -5758,6 +5762,9 @@ func (c *client) processMsgResults(acc *Account, r *SublistResult, msg, deliver,
 			for i := 0; i < len(qsubs); i++ {
 				sub = qsubs[i]
 				if dst := sub.client.kind; dst == LEAF || dst == ROUTER {
+					if dst == LEAF && c.isIsolatedLeafDelivery(sub, leafOrigin, importedFromService) {
+						continue
+					}
 					// If the destination is a LEAF, we first need to make sure
 					// that we would not pick one that was the origin of this
 					// message.
@@ -5815,6 +5822,9 @@ func (c *client) processMsgResults(acc *Account, r *SublistResult, msg, deliver,
 			// Here we just care about a client or leaf and skipping a leaf and preferring locals.
 			if dst := sub.client.kind; dst == ROUTER || dst == LEAF {
 				if (src == LEAF || src == CLIENT) && dst == LEAF {
+					if c.isIsolatedLeafDelivery(sub, leafOrigin, importedFromService) {
+						continue
+					}
 					// If we come from a LEAF and are about to pick a LEAF connection,
 					// make sure this is not the same leaf cluster.
 					if src == LEAF && c.isLeafEcho(sub, leafOrigin, importedFromService) {
@@ -5977,6 +5987,9 @@ sendToRoutesOrLeafs:
 		// If so make sure we do not send it back to the same cluster for a different
 		// leafnode. Cluster wide no echo.
 		if dc.kind == LEAF {
+			if c.isIsolatedLeafDelivery(rt.sub, leafOrigin, importedFromService) {
+				continue
+			}
 			// leafOrigin covers both inbound from a route (c.pa.origin) and leaf to leaf.
 			if c.isLeafEcho(rt.sub, leafOrigin, importedFromService) {
 				continue
