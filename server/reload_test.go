@@ -1474,6 +1474,54 @@ func TestConfigReloadChangePermissions(t *testing.T) {
 	}
 }
 
+func TestConfigReloadRevokesSubscriptionNotCoveredByNewAllow(t *testing.T) {
+	config := func(allow string) []byte {
+		return fmt.Appendf(nil, `
+			listen: 127.0.0.1:-1
+			authorization {
+				users: [
+					{
+						user: subscriber
+						password: pass
+						permissions: {
+							subscribe: { allow: ["%s"] }
+						}
+					}
+					{ user: publisher, password: pass }
+				]
+			}
+		`, allow)
+	}
+
+	s, opts, configFile := runReloadServerWithContent(t, config("foo.>"))
+	defer s.Shutdown()
+
+	asyncErr := make(chan error, 1)
+	subscriber := natsConnect(t, fmt.Sprintf("nats://127.0.0.1:%d", opts.Port),
+		nats.UserInfo("subscriber", "pass"),
+		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+			asyncErr <- err
+		}))
+	defer subscriber.Close()
+
+	sub := natsSubSync(t, subscriber, "foo.>")
+	natsFlush(t, subscriber)
+
+	changeCurrentConfigContentWithNewContent(t, configFile, config("foo.*"))
+	require_NoError(t, s.Reload())
+
+	err := require_ChanRead(t, asyncErr, 5*time.Second)
+	require_Contains(t, strings.ToLower(err.Error()), `permissions violation for subscription to "foo.>"`)
+
+	publisher := natsConnect(t, fmt.Sprintf("nats://127.0.0.1:%d", opts.Port), nats.UserInfo("publisher", "pass"))
+	defer publisher.Close()
+	natsPub(t, publisher, "foo.bar.baz", []byte("secret"))
+	natsFlush(t, publisher)
+
+	_, err = sub.NextMsg(100 * time.Millisecond)
+	require_Error(t, err, nats.ErrTimeout)
+}
+
 func TestConfigReloadRevokesQueueSubscriptionWithQueueScopedDeny(t *testing.T) {
 	config := func(deny string) []byte {
 		return fmt.Appendf(nil, `

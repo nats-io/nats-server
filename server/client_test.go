@@ -1181,6 +1181,33 @@ func TestClientQueueScopedSubscribeDenyBlocksOnlyMatchingQueue(t *testing.T) {
 	}
 }
 
+func TestClientCanSubscribeWildcardNotCoveredByAllow(t *testing.T) {
+	c := &client{}
+	c.setPermissions(&Permissions{
+		Subscribe: &SubjectPermission{Allow: []string{"foo.*"}},
+	})
+	require_True(t, c.canSubscribe("foo.bar"))
+	require_True(t, c.canSubscribe("foo.*"))
+	require_False(t, c.canSubscribe("foo.>"))
+	require_False(t, c.canSubscribe(">"))
+	require_False(t, c.canSubscribe("foo.bar.baz"))
+}
+
+func TestClientCanSubscribeWildcardNotCoveredByDeny(t *testing.T) {
+	c := &client{}
+	c.setPermissions(&Permissions{
+		Subscribe: &SubjectPermission{Deny: []string{"foo.*"}},
+	})
+	require_False(t, c.canSubscribe("foo.bar"))
+	require_False(t, c.canSubscribe("foo.*"))
+
+	// Broader than the deny, so allowed but filtered on delivery.
+	require_True(t, c.canSubscribe("foo.>"))
+	require_True(t, c.mperms != nil)
+	require_True(t, c.checkDenySub("foo.bar", _EMPTY_))
+	require_False(t, c.checkDenySub("foo.bar.baz", _EMPTY_))
+}
+
 func TestClientSetPermissionsClearsStaleMsgDenyState(t *testing.T) {
 	c := &client{}
 	c.setPermissions(&Permissions{
@@ -5260,4 +5287,42 @@ func TestClientMsgsMetric(t *testing.T) {
 	} else {
 		t.Fatalf("Did not get expected outClientMsg/Bytes for message sent on qsub")
 	}
+}
+
+func TestClientSubscribeWildcardNotCoveredByAllow(t *testing.T) {
+	opts := &Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true,
+		Users: []*User{
+			{
+				Username: "subscriber", Password: "pw",
+				Permissions: &Permissions{Subscribe: &SubjectPermission{Allow: []string{"foo.*"}}},
+			},
+			{
+				Username: "publisher", Password: "pw",
+				Permissions: &Permissions{Publish: &SubjectPermission{Allow: []string{"foo.>"}}},
+			},
+		}}
+	s := RunServer(opts)
+	defer s.Shutdown()
+	url := s.ClientURL()
+
+	subscriber, err := nats.Connect(url, nats.UserInfo("subscriber", "pw"))
+	require_NoError(t, err)
+	defer subscriber.Close()
+
+	_, err = subscriber.SubscribeSync("foo.bar.baz")
+	require_NoError(t, err)
+
+	sub, err := subscriber.SubscribeSync("foo.>")
+	require_NoError(t, err)
+	require_NoError(t, subscriber.Flush())
+
+	pub, err := nats.Connect(url, nats.UserInfo("publisher", "pw"))
+	require_NoError(t, err)
+	defer pub.Close()
+
+	require_NoError(t, pub.Publish("foo.secret.audit.data", []byte("TOP-SECRET")))
+	require_NoError(t, pub.Flush())
+
+	_, err = sub.NextMsg(time.Second)
+	require_Error(t, err, nats.ErrTimeout)
 }
