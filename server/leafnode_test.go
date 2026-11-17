@@ -1521,6 +1521,23 @@ func TestLeafNodePermissions(t *testing.T) {
 	}
 }
 
+func TestLeafNodePermissionsAllowBroaderSubscription(t *testing.T) {
+	s := New(&Options{})
+	c := &client{srv: s, kind: LEAF}
+	c.setPermissions(&Permissions{
+		Subscribe: &SubjectPermission{Allow: []string{"foo.*"}},
+	})
+	require_True(t, c.canSubscribe("foo.>"))
+}
+
+func TestLeafNodePermissionsInboundMessageUsesLiteralMatch(t *testing.T) {
+	c := &client{kind: LEAF}
+	c.setPermissions(&Permissions{
+		Subscribe: &SubjectPermission{Deny: []string{"foo.*"}},
+	})
+	require_False(t, c.leafReceiveAllowed([]byte("foo.>")))
+}
+
 func TestLeafNodePermissionsConcurrentAccess(t *testing.T) {
 	lo1 := DefaultOptions()
 	lo1.LeafNode.Host = "127.0.0.1"
