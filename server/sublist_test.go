@@ -1913,6 +1913,35 @@ func TestSublistHasInterestOverlapping(t *testing.T) {
 	require_True(t, sl.HasInterest("stream.A"))
 }
 
+func TestSublistMatchFilter(t *testing.T) {
+	sl := NewSublistNoCache()
+	require_NoError(t, sl.Insert(newSub("foo.*")))
+	require_NoError(t, sl.Insert(newQSub("foo.*", "q")))
+	require_NoError(t, sl.Insert(newSub("bar.baz")))
+
+	r := sl.MatchFilter("foo.>")
+	require_Len(t, len(r.psubs), 0)
+	require_Len(t, len(r.qsubs), 0)
+	require_Len(t, len(sl.MatchFilter(">").psubs), 0)
+	require_Len(t, len(sl.MatchFilter("bar.*").psubs), 0)
+	require_Len(t, len(sl.MatchFilter("foo.bar.baz").psubs), 0)
+	require_Len(t, len(sl.MatchFilter("foo..bar").psubs), 0)
+
+	r = sl.MatchFilter("foo.*")
+	require_Len(t, len(r.psubs), 1)
+	require_Len(t, len(r.qsubs), 1)
+	require_Len(t, len(sl.MatchFilter("foo.bar").psubs), 1)
+	require_Len(t, len(sl.MatchFilter("bar.baz").psubs), 1)
+
+	require_NoError(t, sl.Insert(newSub("foo.>")))
+	require_Len(t, len(sl.MatchFilter("foo.>").psubs), 1)
+	require_Len(t, len(sl.MatchFilter("foo.*").psubs), 2)
+	require_Len(t, len(sl.MatchFilter("foo.bar.baz").psubs), 1)
+
+	// Match still treats the subject as a literal.
+	require_Len(t, len(sl.Match("foo.>").psubs), 2)
+}
+
 func TestSublistNumInterestOverlappingSubs(t *testing.T) {
 	ref, nc, wc := NewSublistNoCache(), NewSublistNoCache(), NewSublistWithCache()
 	for _, subj := range []string{">", "foo.>", "*.>", "foo.*", "*.bar", "foo.bar", "foo.bar.baz", "*.*.baz"} {

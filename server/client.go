@@ -3437,9 +3437,10 @@ func (c *client) addShadowSub(sub *subscription, ime *ime) (*subscription, error
 	return &nsub, nil
 }
 
-// canSubscribeInternal determines if the client is authorized to subscribe to
-// the given subject. Assumes caller is holding at least a read lock.
-func (c *client) canSubscribeInternal(subject string, optQueue ...string) bool {
+// canSubscribeInternal determines if the client is authorized for the given
+// subject. Filter indicates that subject is a subscription filter rather than
+// a literal message subject. Assumes caller is holding at least a read lock.
+func (c *client) canSubscribeInternal(subject string, filter bool, optQueue ...string) bool {
 	if c.perms == nil {
 		return true
 	}
@@ -3462,7 +3463,12 @@ func (c *client) canSubscribeInternal(subject string, optQueue ...string) bool {
 	}
 	// Check allow list. If no allow list that means all are allowed. Deny can overrule.
 	if checkAllow && c.perms.sub.allow != nil {
-		r := c.perms.sub.allow.Match(subject)
+		var r *SublistResult
+		if filter {
+			r = c.perms.sub.allow.MatchFilter(subject)
+		} else {
+			r = c.perms.sub.allow.Match(subject)
+		}
 		allowed = len(r.psubs) > 0
 		if queue != _EMPTY_ && len(r.qsubs) > 0 {
 			// If the queue appears in the allow list, then DO allow.
@@ -3477,7 +3483,12 @@ func (c *client) canSubscribeInternal(subject string, optQueue ...string) bool {
 	}
 	// If we have a deny list and we think we are allowed, check that as well.
 	if allowed && c.perms.sub.deny != nil {
-		r := c.perms.sub.deny.Match(subject)
+		var r *SublistResult
+		if filter {
+			r = c.perms.sub.deny.MatchFilter(subject)
+		} else {
+			r = c.perms.sub.deny.Match(subject)
+		}
 		allowed = len(r.psubs) == 0
 
 		if allowed && queue != _EMPTY_ && len(r.qsubs) > 0 {
@@ -3492,7 +3503,7 @@ func (c *client) canSubscribeInternal(subject string, optQueue ...string) bool {
 // given subject and initializes the delivery-time deny filter when needed.
 // Assumes caller is holding the write lock.
 func (c *client) canSubscribe(subject string, optQueue ...string) bool {
-	if !c.canSubscribeInternal(subject, optQueue...) {
+	if !c.canSubscribeInternal(subject, true, optQueue...) {
 		return false
 	}
 	c.loadMsgDenyFilterIfNeeded(subject, len(optQueue) > 0 && optQueue[0] != _EMPTY_)
