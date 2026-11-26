@@ -11656,7 +11656,7 @@ func TestJetStreamClusterConsumerSnapshotOnShutdown(t *testing.T) {
 	snap, err := n.loadLastSnapshot()
 	n.Unlock()
 	require_NoError(t, err)
-	state, err := decodeConsumerState(snap.data)
+	state, err := decodeConsumerState(snap.data, nil)
 	require_NoError(t, err)
 	require_Equal(t, state.AckFloor.Stream, 2)
 }
