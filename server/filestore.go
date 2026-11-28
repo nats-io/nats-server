@@ -10350,9 +10350,85 @@ func (mb *msgBlock) prevMatching(filter string, wc bool, start uint64, sm *Store
 		fsm = &StoreMsg{}
 	}
 	var wcMisses int
+	// wcProbe counts a cache miss, or a deleted sequence, towards the bounded fss
+	// probe. Once enough have been seen it uses the subject tree to narrow the
+	// remaining reverse scan. Deleted sequences must count as well: otherwise a
+	// block whose live records are sparse, or separated by a large deleted span,
+	// never reaches the probe threshold and is walked one sequence at a time.
+	// It returns the sequence to continue from and whether the remaining range
+	// can no longer contain a match.
+	wcProbe := func(seq uint64) (uint64, bool, error) {
+		wcMisses++
+		if wcMisses < wcCacheProbeMsgs || seq <= lseq {
+			return seq, false, nil
+		}
+		probeFSSOnMiss = false
+		prevSeq := seq - 1
+		remSpan := prevSeq - lseq + 1
+		maxNodes := int(min(uint64(math.MaxInt/2), remSpan*wcNodesPerMsg))
+		maxLive := int(min(uint64(wcMaxLiveMatchSubj), remSpan/4))
+		if maxLive <= 0 {
+			return seq, false, nil
+		}
+		var found bool
+		var first, last uint64
+		var liveMatches int
+		var tooManyMatches bool
+		var ierr error
+		_, exceeded := mb.fss.MatchUntilBounded(stringToBytes(filter), maxNodes, func(bsubj []byte, ss *SimpleState) bool {
+			if ss.firstNeedsUpdate || ss.lastNeedsUpdate {
+				if ierr = mb.recalculateForSubj(bytesToString(bsubj), ss); ierr != nil {
+					return false
+				}
+			}
+			if prevSeq < ss.First || ss.Last < lseq {
+				return true
+			}
+			if !found {
+				found = true
+				first, last = ss.First, min(prevSeq, ss.Last)
+			} else {
+				first = min(first, ss.First)
+				last = max(last, min(prevSeq, ss.Last))
+			}
+			if first <= lseq && last >= prevSeq {
+				return false
+			}
+			liveMatches++
+			if liveMatches > maxLive {
+				tooManyMatches = true
+				return false
+			}
+			return true
+		})
+		if ierr != nil {
+			return seq, false, ierr
+		}
+		if exceeded || tooManyMatches {
+			return seq, false, nil
+		}
+		if !found || first > last {
+			return seq, true, nil
+		}
+		lseq = max(lseq, first)
+		if last < prevSeq {
+			seq = last + 1
+		}
+		return seq, false, nil
+	}
 	for seq := end; seq >= lseq; seq-- {
 		if mb.dmap.Exists(seq) {
 			updateLLTS = true
+			if probeFSSOnMiss {
+				nseq, done, err := wcProbe(seq)
+				if err != nil {
+					return nil, false, err
+				}
+				if done {
+					return nil, didLoad, ErrStoreMsgNotFound
+				}
+				seq = nseq
+			}
 			continue
 		}
 		llseq := mb.llseq
@@ -10375,59 +10451,14 @@ func (mb *msgBlock) prevMatching(filter string, wc bool, start uint64, sm *Store
 		mb.llseq = llseq
 
 		if probeFSSOnMiss {
-			wcMisses++
-			if wcMisses >= wcCacheProbeMsgs && seq > lseq {
-				probeFSSOnMiss = false
-				prevSeq := seq - 1
-				remSpan := prevSeq - lseq + 1
-				maxNodes := int(min(uint64(math.MaxInt/2), remSpan*wcNodesPerMsg))
-				maxLive := int(min(uint64(wcMaxLiveMatchSubj), remSpan/4))
-				if maxLive > 0 {
-					var found bool
-					var first, last uint64
-					var liveMatches int
-					var tooManyMatches bool
-					var ierr error
-					_, exceeded := mb.fss.MatchUntilBounded(stringToBytes(filter), maxNodes, func(bsubj []byte, ss *SimpleState) bool {
-						if ss.firstNeedsUpdate || ss.lastNeedsUpdate {
-							if ierr = mb.recalculateForSubj(bytesToString(bsubj), ss); ierr != nil {
-								return false
-							}
-						}
-						if prevSeq < ss.First || ss.Last < lseq {
-							return true
-						}
-						if !found {
-							found = true
-							first, last = ss.First, min(prevSeq, ss.Last)
-						} else {
-							first = min(first, ss.First)
-							last = max(last, min(prevSeq, ss.Last))
-						}
-						if first <= lseq && last >= prevSeq {
-							return false
-						}
-						liveMatches++
-						if liveMatches > maxLive {
-							tooManyMatches = true
-							return false
-						}
-						return true
-					})
-					if ierr != nil {
-						return nil, false, ierr
-					}
-					if !exceeded && !tooManyMatches {
-						if !found || first > last {
-							return nil, didLoad, ErrStoreMsgNotFound
-						}
-						lseq = max(lseq, first)
-						if last < prevSeq {
-							seq = last + 1
-						}
-					}
-				}
+			nseq, done, err := wcProbe(seq)
+			if err != nil {
+				return nil, false, err
 			}
+			if done {
+				return nil, didLoad, ErrStoreMsgNotFound
+			}
+			seq = nseq
 		}
 	}
 

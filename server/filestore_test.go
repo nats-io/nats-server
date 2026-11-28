@@ -19599,11 +19599,11 @@ func TestFileStoreLogBackedFollowsWriteMode(t *testing.T) {
 func TestFileStoreWildcardSelectiveLoadedCache(t *testing.T) {
 	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
 		fcfg.BlockSize = 64 * 1024
-		fs, err := newFileStore(fcfg, StreamConfig{
+		fs, err := newFileStoreWithCreated(fcfg, StreamConfig{
 			Name:     "WC_SELECTIVE",
 			Subjects: []string{"a.>"},
 			Storage:  FileStorage,
-		})
+		}, time.Now(), prf(&fcfg), nil)
 		require_NoError(t, err)
 		defer fs.Stop()
 
@@ -19806,6 +19806,133 @@ func BenchmarkFileStoreWildcardSelectiveLoadedCache(b *testing.B) {
 					break
 				}
 				seq = m.seq + 1
+			}
+		}
+	})
+}
+
+func TestFileStoreWildcardReverseProbeAcrossDeletedSpan(t *testing.T) {
+	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+		fs, err := newFileStoreWithCreated(fcfg, StreamConfig{
+			Name:     "zzz",
+			Subjects: []string{"a.>"},
+			Storage:  FileStorage,
+		}, time.Now(), prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		payload := make([]byte, 64)
+		// The target is followed by a long run of unique non-matching subjects that
+		// are all deleted again, leaving a large deleted span in a warm block. The
+		// reverse walk must still find the target (and not find a missing subject)
+		// without having to step through the whole span.
+		target, _, err := fs.StoreMsg("a.9.b.99.99999.c.0", nil, payload, 0)
+		require_NoError(t, err)
+		var filler []uint64
+		for i := 0; i < 600; i++ {
+			seq, _, err := fs.StoreMsg(fmt.Sprintf("a.%d.b.%d.%d.c.%d", i%25, i%50, i, i), nil, payload, 0)
+			require_NoError(t, err)
+			filler = append(filler, seq)
+		}
+		var tail uint64
+		for i := 0; i < 4; i++ {
+			tail, _, err = fs.StoreMsg(fmt.Sprintf("a.1.b.1.%d.c.1", i), nil, payload, 0)
+			require_NoError(t, err)
+		}
+		for _, seq := range filler {
+			removed, err := fs.RemoveMsg(seq)
+			require_NoError(t, err)
+			require_True(t, removed)
+		}
+
+		fs.mu.RLock()
+		var loadErr error
+		for _, mb := range fs.blks {
+			mb.mu.Lock()
+			if err := mb.loadMsgsWithLock(); err != nil && loadErr == nil {
+				loadErr = err
+			}
+			mb.mu.Unlock()
+		}
+		fs.mu.RUnlock()
+		require_NoError(t, loadErr)
+
+		var sm StoreMsg
+		m, _, err := fs.LoadPrevMsg("a.*.b.*.99999.>", true, tail, &sm)
+		require_NoError(t, err)
+		require_Equal(t, m.seq, target)
+
+		_, _, err = fs.LoadPrevMsg("a.*.b.*.888888.>", true, tail, &sm)
+		require_Error(t, err, ErrStoreEOF)
+
+		// Forward lookups must agree.
+		m, _, err = fs.LoadNextMsg("a.*.b.*.99999.>", true, 1, &sm)
+		require_NoError(t, err)
+		require_Equal(t, m.seq, target)
+	})
+}
+
+func BenchmarkFileStoreWildcardReverseDeletedSpan(b *testing.B) {
+	fcfg := FileStoreConfig{StoreDir: b.TempDir(), BlockSize: 8 * 1024 * 1024}
+	fs, err := newFileStore(fcfg, StreamConfig{
+		Name:     "BENCH_WCREV",
+		Subjects: []string{"a.>"},
+		Storage:  FileStorage,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer fs.Stop()
+
+	payload := make([]byte, 16)
+	target, _, err := fs.StoreMsg("a.0.b.99.9999.c.0", nil, payload, 0)
+	if err != nil {
+		b.Fatal(err)
+	}
+	const span = 50_000
+	filler := make([]uint64, 0, span)
+	for i := 0; i < span; i++ {
+		seq, _, err := fs.StoreMsg(fmt.Sprintf("a.%d.b.%d.%d.c.%d", i%50, i%100, i, i), nil, payload, 0)
+		if err != nil {
+			b.Fatal(err)
+		}
+		filler = append(filler, seq)
+	}
+	var tail uint64
+	for i := 0; i < 4; i++ {
+		if tail, _, err = fs.StoreMsg(fmt.Sprintf("a.1.b.1.%d.c.1", i), nil, payload, 0); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for _, seq := range filler {
+		if _, err := fs.RemoveMsg(seq); err != nil {
+			b.Fatal(err)
+		}
+	}
+	fs.mu.RLock()
+	for _, mb := range fs.blks {
+		mb.mu.Lock()
+		_ = mb.loadMsgsWithLock()
+		mb.mu.Unlock()
+	}
+	fs.mu.RUnlock()
+
+	b.Run("Match", func(b *testing.B) {
+		var sm StoreMsg
+		b.ReportAllocs()
+		for b.Loop() {
+			m, _, err := fs.LoadPrevMsg("a.*.b.*.9999.>", true, tail, &sm)
+			if err != nil || m.seq != target {
+				b.Fatalf("unexpected result: seq=%v err=%v", m, err)
+			}
+		}
+	})
+	b.Run("NoMatch", func(b *testing.B) {
+		var sm StoreMsg
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, _, err := fs.LoadPrevMsg("a.*.b.*.77777.>", true, tail, &sm); err == nil {
+				b.Fatal("expected no match")
 			}
 		}
 	})
