@@ -8593,9 +8593,9 @@ func (fs *fileStore) syncBlocks() {
 			storeFsWerr(err)
 			continue
 		}
-		// Check if we need to sync. We will not hold lock during actual sync.
+		// Check if we need to sync.
 		needSync := mb.needSync
-		needKeySync, kfn := mb.needKeySync, mb.kfn
+		needKeySync := mb.needKeySync
 
 		// Reset. Because we let go of the lock, we could write new data to this mb which might or
 		// might not be synced later if we would've reset after letting go of the lock.
@@ -8648,20 +8648,21 @@ func (fs *fileStore) syncBlocks() {
 			}
 		}
 
-		// Check if we need to sync this block's key file.
-		if needKeySync && kfn != _EMPTY_ {
-			if err := fs.syncFileAndDir(kfn); err != nil {
-				storeFsWerr(err)
-				continue
-			}
-		}
-
-		// Check if we need to sync this block.
-		if needSync {
+		// Check if we need to sync this block's key file and/or message file.
+		// Hold mb.mu so concurrent block removal cannot race with open file handles.
+		if needKeySync || needSync {
 			mb.mu.Lock()
-			err := mb.syncFile()
-			if err == nil {
-				mb.needSync = false
+			var err error
+			if !mb.closed {
+				if needKeySync && mb.kfn != _EMPTY_ {
+					err = fs.syncFileAndDir(mb.kfn)
+				}
+				if err == nil && needSync {
+					err = mb.syncFile()
+					if err == nil {
+						mb.needSync = false
+					}
+				}
 			}
 			mb.mu.Unlock()
 			if err != nil {
@@ -12210,6 +12211,7 @@ func (mb *msgBlock) dirtyCloseWithRemove(remove bool) error {
 			if err := os.Remove(mb.kfn); err != nil && !os.IsNotExist(err) {
 				return err
 			}
+			mb.kfn = _EMPTY_
 		}
 	}
 	return nil
