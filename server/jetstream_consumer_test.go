@@ -628,6 +628,20 @@ func TestJetStreamConsumerActionsOnWorkQueuePolicyStream(t *testing.T) {
 	if !IsNatsErr(err, JSConsumerWQConsumerNotUniqueErr) {
 		t.Errorf("want error %q, got %q", ApiErrors[JSConsumerWQConsumerNotUniqueErr], err)
 	}
+
+	t.Run("reject removing all filters while other consumers exist", func(t *testing.T) {
+		_, err := mset.addConsumerWithAction(&ConsumerConfig{
+			Durable:   "C4",
+			AckPolicy: AckExplicit,
+		}, ActionCreate, false)
+		require_Error(t, err, NewJSConsumerWQMultipleUnfilteredError())
+
+		_, err = mset.addConsumerWithAction(&ConsumerConfig{
+			Durable:   "C3",
+			AckPolicy: AckExplicit,
+		}, ActionUpdate, false)
+		require_Error(t, err, NewJSConsumerWQMultipleUnfilteredError())
+	})
 }
 
 func TestJetStreamConsumerActionsViaAPI(t *testing.T) {

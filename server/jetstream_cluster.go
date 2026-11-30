@@ -10116,6 +10116,7 @@ func (s *Server) jsClusteredConsumerRequest(ci *ClientInfo, acc *Account, subjec
 		setStaticConsumerMetadata(cfg)
 	}
 
+	workQueue := sa.Config.Retention == WorkQueuePolicy && !cfg.Direct && !cfg.Sourcing
 	// If this is new consumer.
 	if ca == nil {
 		if action == ActionUpdate {
@@ -10168,9 +10169,7 @@ func (s *Server) jsClusteredConsumerRequest(ci *ClientInfo, acc *Account, subjec
 			}
 		}
 
-		// Check if we are work queue policy.
-		// We will do pre-checks here to avoid thrashing meta layer.
-		if sa.Config.Retention == WorkQueuePolicy && !cfg.Direct && !cfg.Sourcing {
+		if workQueue {
 			if cfg.AckPolicy != AckExplicit && cfg.AckPolicy != AckFlowControl {
 				resp.Error = NewJSConsumerWQRequiresExplicitAckError()
 				s.sendAPIErrResponse(ci, acc, subject, reply, string(rmsg), s.jsonResponse(&resp))
@@ -10180,26 +10179,6 @@ func (s *Server) jsClusteredConsumerRequest(ci *ClientInfo, acc *Account, subjec
 				resp.Error = NewJSConsumerWQConsumerNotDeliverAllError()
 				s.sendAPIErrResponse(ci, acc, subject, reply, string(rmsg), s.jsonResponse(&resp))
 				return
-			}
-			subjects := gatherSubjectFilters(cfg.FilterSubject, cfg.FilterSubjects)
-			for oca := range js.consumerAssignmentsOrInflightSeq(acc.Name, stream) {
-				if oca.Name == oname || oca.Config.Direct || oca.Config.Sourcing {
-					continue
-				}
-				if len(subjects) == 0 {
-					resp.Error = NewJSConsumerWQMultipleUnfilteredError()
-					s.sendAPIErrResponse(ci, acc, subject, reply, string(rmsg), s.jsonResponse(&resp))
-					return
-				}
-				for _, psubj := range gatherSubjectFilters(oca.Config.FilterSubject, oca.Config.FilterSubjects) {
-					for _, subj := range subjects {
-						if SubjectsCollide(subj, psubj) {
-							resp.Error = NewJSConsumerWQConsumerNotUniqueError()
-							s.sendAPIErrResponse(ci, acc, subject, reply, string(rmsg), s.jsonResponse(&resp))
-							return
-						}
-					}
-				}
 			}
 		}
 
@@ -10303,6 +10282,34 @@ func (s *Server) jsClusteredConsumerRequest(ci *ClientInfo, acc *Account, subjec
 		nca.Subject = subject
 		nca.Reply = reply
 		ca = nca
+	}
+
+	// Work queue partitions must be unique for both creates and updates.
+	if workQueue {
+		subjects := gatherSubjectFilters(cfg.FilterSubject, cfg.FilterSubjects)
+		for oca := range js.consumerAssignmentsOrInflightSeq(acc.Name, stream) {
+			if oca.Name == ca.Name || oca.Config.Direct || oca.Config.Sourcing {
+				continue
+			}
+			if len(subjects) == 0 {
+				resp.Error = NewJSConsumerWQMultipleUnfilteredError()
+				s.sendAPIErrResponse(ci, acc, subject, reply, string(rmsg), s.jsonResponse(&resp))
+				return
+			}
+			otherSubjects := gatherSubjectFilters(oca.Config.FilterSubject, oca.Config.FilterSubjects)
+			if len(otherSubjects) == 0 {
+				otherSubjects = []string{fwcs}
+			}
+			for _, psubj := range otherSubjects {
+				for _, subj := range subjects {
+					if SubjectsCollide(subj, psubj) {
+						resp.Error = NewJSConsumerWQConsumerNotUniqueError()
+						s.sendAPIErrResponse(ci, acc, subject, reply, string(rmsg), s.jsonResponse(&resp))
+						return
+					}
+				}
+			}
+		}
 	}
 
 	// Do formal proposal.
