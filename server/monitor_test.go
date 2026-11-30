@@ -6937,6 +6937,16 @@ func TestServerHealthz(t *testing.T) {
 					status.StatusCode, status.Status, status.Error, status.Errors)
 			}
 		}
+
+		// Verify symlinked directory entries are still treated as directories (unresolved account error).
+		targetDir := t.TempDir()
+		symAcc := filepath.Join(s.StoreDir(), "_sym_unknown_account")
+		if err := os.Symlink(targetDir, symAcc); err == nil {
+			status := s.Healthz(nil)
+			if status.StatusCode == http.StatusOK || status.Error == _EMPTY_ {
+				t.Fatalf("Expected symlinked account dir to still be checked by healthz, got status=%+v", status)
+			}
+		}
 	})
 }
 
