@@ -1135,8 +1135,12 @@ func (mset *stream) addConsumerWithAssignmentAndMode(config *ConsumerConfig, ona
 				}
 			}
 			// Check for overlapping subjects if we are a workqueue
-			if cfg.Retention == WorkQueuePolicy {
+			if cfg.Retention == WorkQueuePolicy && !config.Direct && !config.Sourcing {
 				subjects := gatherSubjectFilters(config.FilterSubject, config.FilterSubjects)
+				if len(subjects) == 0 && mset.numLimitableConsumers() > 1 {
+					mset.mu.Unlock()
+					return nil, NewJSConsumerWQMultipleUnfilteredError()
+				}
 				if !mset.partitionUnique(cName, subjects) {
 					mset.mu.Unlock()
 					return nil, NewJSConsumerWQConsumerNotUniqueError()
