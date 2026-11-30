@@ -13486,6 +13486,113 @@ func TestJetStreamConsumerCheckRedeliveredUpdatesRdc(t *testing.T) {
 	require_Equal(t, rdcLen, 0)
 }
 
+func TestJetStreamConsumerDiscardOldCleanupIsReplicated(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name: "TEST", Subjects: []string{"foo"}, Replicas: 3,
+		Storage: nats.FileStorage, Retention: nats.WorkQueuePolicy,
+		Discard: nats.DiscardOld, MaxBytes: 120_000,
+	})
+	require_NoError(t, err)
+	sub, err := js.PullSubscribe("foo", "C", nats.BindStream("TEST"), nats.AckExplicit(), nats.AckWait(time.Second))
+	require_NoError(t, err)
+
+	for range 12 {
+		_, err := js.Publish("foo", make([]byte, 9_000))
+		require_NoError(t, err)
+	}
+	msgs, err := sub.Fetch(12, nats.MaxWait(time.Second))
+	require_NoError(t, err)
+	require_Len(t, len(msgs), 12)
+	checkDiscardOldPending(t, c, 12, SequencePair{})
+
+	// Force whole-block eviction while the first twelve deliveries are pending.
+	_, err = js.Publish("foo", make([]byte, 115_000))
+	require_NoError(t, err)
+	si, err := js.StreamInfo("TEST")
+	require_NoError(t, err)
+	require_Equal(t, si.State.FirstSeq, uint64(13))
+	msgs, err = sub.Fetch(1, nats.MaxWait(time.Second))
+	require_NoError(t, err)
+	require_Len(t, len(msgs), 1)
+	require_NoError(t, msgs[0].AckSync())
+	checkFor(t, 5*time.Second, 20*time.Millisecond, func() error {
+		si, err := js.StreamInfo("TEST")
+		if err != nil {
+			return err
+		}
+		if si.State.Msgs != 0 {
+			return fmt.Errorf("stream has %d messages, want 0", si.State.Msgs)
+		}
+		return nil
+	})
+	checkDiscardOldPending(t, c, 0, SequencePair{Consumer: 13, Stream: 13})
+}
+
+func TestJetStreamConsumerDiscardOldCleanupWithPendingGap(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name: "TEST", Subjects: []string{"foo.*"}, Replicas: 3,
+		Storage: nats.FileStorage, Retention: nats.WorkQueuePolicy,
+		Discard: nats.DiscardOld, MaxBytes: 120_000,
+	})
+	require_NoError(t, err)
+	sub, err := js.PullSubscribe("foo.match", "C", nats.BindStream("TEST"), nats.AckExplicit(), nats.AckWait(time.Second))
+	require_NoError(t, err)
+
+	payload := make([]byte, 9_000)
+	for seq := 1; seq <= 12; seq++ {
+		subject := "foo.skip"
+		switch seq {
+		case 1, 3, 5, 7, 9, 12:
+			subject = "foo.match"
+		}
+		_, err := js.Publish(subject, payload)
+		require_NoError(t, err)
+	}
+	msgs, err := sub.Fetch(6, nats.MaxWait(time.Second))
+	require_NoError(t, err)
+	require_Len(t, len(msgs), 6)
+	checkDiscardOldPending(t, c, 6, SequencePair{})
+
+	// Evict the first five deliveries, leaving stream sequence 12 (delivery 6) pending.
+	_, err = js.Publish("foo.skip", make([]byte, 108_000))
+	require_NoError(t, err)
+	si, err := js.StreamInfo("TEST")
+	require_NoError(t, err)
+	require_Equal(t, si.State.FirstSeq, uint64(12))
+	checkDiscardOldPending(t, c, 1, SequencePair{Consumer: 5, Stream: 11})
+}
+
+func checkDiscardOldPending(t *testing.T, c *cluster, want int, floor SequencePair) {
+	t.Helper()
+	checkFor(t, 5*time.Second, 20*time.Millisecond, func() error {
+		for _, s := range c.servers {
+			mset, err := s.globalAccount().lookupStream("TEST")
+			if err != nil {
+				return err
+			}
+			o := mset.lookupConsumer("C")
+			if o == nil {
+				return fmt.Errorf("consumer missing on %s", s.Name())
+			}
+			info := o.info()
+			if info.NumAckPending != want || info.AckFloor.Consumer != floor.Consumer || info.AckFloor.Stream != floor.Stream {
+				return fmt.Errorf("%s: pending=%d floor=(consumer=%d stream=%d), want %d (%+v)", s.Name(), info.NumAckPending, info.AckFloor.Consumer, info.AckFloor.Stream, want, floor)
+			}
+		}
+		return nil
+	})
+}
+
 func TestJetStreamConsumerPurgeCleanupIsReplicated(t *testing.T) {
 	c := createJetStreamClusterExplicit(t, "R3S", 3)
 	defer c.shutdown()
