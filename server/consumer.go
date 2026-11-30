@@ -1555,9 +1555,8 @@ func (o *consumer) monitorQuitC() <-chan struct{} {
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	// Recreate if a prior monitor routine was stopped.
 	if o.mqch == nil {
-		o.mqch = make(chan struct{})
+		return closedMonitorQuitC
 	}
 	return o.mqch
 }
@@ -7196,9 +7195,12 @@ func (o *consumer) shouldStartMonitor() bool {
 	defer o.monitorMu.Unlock()
 
 	o.mu.Lock()
-	if o.inMonitor {
+	if o.closed || o.inMonitor {
 		o.mu.Unlock()
 		return false
+	}
+	if o.mqch == nil {
+		o.mqch = make(chan struct{})
 	}
 	o.inMonitor = true
 	o.mu.Unlock()

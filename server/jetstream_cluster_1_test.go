@@ -9489,6 +9489,43 @@ func TestJetStreamClusterAccountStatsForReplicatedStreams(t *testing.T) {
 	require_True(t, accStats.Sent.Bytes >= accStats.Received.Bytes*4)
 }
 
+func TestJetStreamClusterConsumerSnapshotOnShutdown(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Replicas: 3})
+	require_NoError(t, err)
+	sub, err := js.PullSubscribe("foo", "C")
+	require_NoError(t, err)
+
+	s := c.consumerLeader(globalAccountName, "TEST", "C")
+	require_NotNil(t, s)
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	o := mset.lookupConsumer("C")
+	require_NotNil(t, o)
+	n := o.raftNode().(*raft)
+
+	for range 2 {
+		_, err := js.Publish("foo", nil)
+		require_NoError(t, err)
+		msgs := fetchMsgs(t, sub, 1, time.Second)
+		require_NoError(t, msgs[0].AckSync())
+	}
+
+	s.shutdownJetStream()
+
+	n.Lock()
+	snap, err := n.loadLastSnapshot()
+	n.Unlock()
+	require_NoError(t, err)
+	state, err := decodeConsumerState(snap.data)
+	require_NoError(t, err)
+	require_Equal(t, state.AckFloor.Stream, 2)
+}
+
 func TestJetStreamClusterRecreateConsumerFromMetaSnapshot(t *testing.T) {
 	c := createJetStreamClusterExplicit(t, "R3S", 3)
 	defer c.shutdown()
