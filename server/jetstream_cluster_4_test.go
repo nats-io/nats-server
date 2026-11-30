@@ -9182,6 +9182,59 @@ func TestJetStreamClusterWorkQueueConsumerCreateRejectionNoOrphan(t *testing.T) 
 	}
 }
 
+func TestJetStreamClusterWorkQueueConsumerFilterUpdate(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:      "WQ",
+		Subjects:  []string{"wq.>"},
+		Replicas:  3,
+		Retention: nats.WorkQueuePolicy,
+	})
+	require_NoError(t, err)
+
+	first := nats.ConsumerConfig{
+		Durable:       "FIRST",
+		AckPolicy:     nats.AckExplicitPolicy,
+		FilterSubject: "wq.first",
+	}
+	second := nats.ConsumerConfig{
+		Durable:        "SECOND",
+		AckPolicy:      nats.AckExplicitPolicy,
+		FilterSubjects: []string{"wq.second", "wq.third"},
+	}
+	_, err = js.AddConsumer("WQ", &first)
+	require_NoError(t, err)
+	_, err = js.AddConsumer("WQ", &second)
+	require_NoError(t, err)
+
+	update := second
+	update.FilterSubjects = nil
+	_, err = js.UpdateConsumer("WQ", &update)
+	require_Error(t, err, NewJSConsumerWQMultipleUnfilteredError())
+
+	update.FilterSubject = first.FilterSubject
+	_, err = js.UpdateConsumer("WQ", &update)
+	require_Error(t, err, NewJSConsumerWQConsumerNotUniqueError())
+	info, err := js.ConsumerInfo("WQ", second.Durable)
+	require_NoError(t, err)
+	require_True(t, slices.Equal(info.Config.FilterSubjects, second.FilterSubjects))
+
+	require_NoError(t, js.DeleteConsumer("WQ", first.Durable))
+	update.FilterSubject = ""
+	info, err = js.UpdateConsumer("WQ", &update)
+	require_NoError(t, err)
+	require_Equal(t, info.Config.FilterSubject, "")
+	require_Len(t, len(info.Config.FilterSubjects), 0)
+
+	_, err = js.AddConsumer("WQ", &first)
+	require_Error(t, err, NewJSConsumerWQConsumerNotUniqueError())
+}
+
 func TestJetStreamClusterDecodeStreamMsgRejectsMalformed(t *testing.T) {
 	// The field lengths are deliberately large enough that every field
 	// boundary lands past the 26-byte minimum.
