@@ -8508,9 +8508,10 @@ func (js *jetStream) monitorConsumer(o *consumer, ca *consumerAssignment) {
 
 	var failedSnapshots int
 	doSnapshot := func(force bool) {
-		// Bail if trying too fast and not in a forced situation.
+		shuttingDown := js.isShuttingDown()
+		// During shutdown, take a final snapshot even if we recently took one.
 		// If snapshots have failed, and we're not forced to, we'll wait for the timer since it'll now be forced.
-		if recovering || (!force && (time.Since(lastSnapTime) < minSnapDelta || failedSnapshots > 0)) {
+		if recovering || (!shuttingDown && !force && (time.Since(lastSnapTime) < minSnapDelta || failedSnapshots > 0)) {
 			return
 		}
 
@@ -8518,7 +8519,7 @@ func (js *jetStream) monitorConsumer(o *consumer, ca *consumerAssignment) {
 			// If we had a significant number of failed snapshots, start relaxing Raft-layer checks
 			// to force it through. We might have been catching up a peer for a long period, and this
 			// protects our log size from growing indefinitely.
-			forceSnapshot := failedSnapshots > 4
+			forceSnapshot := shuttingDown || failedSnapshots > 4
 			if err := n.InstallSnapshot(snap, forceSnapshot); err == nil {
 				lastSnapTime = time.Now()
 				// If there was a failed snapshot before, we reduced the timer's interval.
@@ -8661,7 +8662,7 @@ func (js *jetStream) monitorConsumer(o *consumer, ca *consumerAssignment) {
 			// Clean signal from shutdown routine so do best effort attempt to snapshot.
 			// Don't snapshot if not shutting down, monitor goroutine could be going away
 			// on a scale down or a remove for example.
-			if s.isShuttingDown() {
+			if js.isShuttingDown() {
 				doSnapshot(false)
 			}
 			return
