@@ -4204,6 +4204,38 @@ func TestSendInternalAccountMsgWithReplyDoesNotMutateHeaderSlice(t *testing.T) {
 	}
 }
 
+func TestInternalSendLoopNoEmptyReplyInMsgHeader(t *testing.T) {
+	s := RunServer(DefaultOptions())
+	defer s.Shutdown()
+
+	c, cr, _ := newClientForServer(s)
+	defer c.close()
+
+	c.parseAsync("CONNECT {\"verbose\":false,\"headers\":true}\r\nSUB foo 1\r\nPING\r\n")
+	l, err := cr.ReadString('\n')
+	require_NoError(t, err)
+	require_Equal(t, l, "PONG\r\n")
+
+	hdr := []byte("NATS/1.0\r\nFoo: bar\r\n\r\n")
+	for _, test := range []struct {
+		name     string
+		hdr      []byte
+		expected string
+	}{
+		{"MSG", nil, "MSG foo 1 5\r\n"},
+		{"HMSG", hdr, fmt.Sprintf("HMSG foo 1 %d %d\r\n", len(hdr), len(hdr)+5)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			require_NoError(t, s.sendInternalAccountMsgWithReply(s.globalAccount(), "foo", _EMPTY_, test.hdr, "hello", false))
+			l, err := cr.ReadString('\n')
+			require_NoError(t, err)
+			_, err = cr.Discard(len(test.hdr) + len("hello\r\n"))
+			require_NoError(t, err)
+			require_Equal(t, l, test.expected)
+		})
+	}
+}
+
 func TestEventsResetChSendNoPanicAfterShutdownEventing(t *testing.T) {
 	s := RunServer(DefaultOptions())
 	defer s.Shutdown()
