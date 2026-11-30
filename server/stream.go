@@ -8887,6 +8887,10 @@ func (mset *stream) stop(deleteFlag, advisory bool) error {
 
 	for _, o := range obs {
 		if !o.isClosed() {
+			// Give the consumer monitor the same chance to snapshot before closing its Raft node and store.
+			if isShuttingDown && !deleteFlag {
+				o.stopMonitoring()
+			}
 			// Third flag says do not broadcast a signal.
 			// TODO(dlc) - If we have an err here we don't want to stop
 			// but should we log?
