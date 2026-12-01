@@ -614,6 +614,20 @@ const (
 	JsDefaultPinnedTTL = 2 * time.Minute
 )
 
+// normalizeConsumerConfig sets the defaults that only depend on the config itself,
+// so they can also be applied to replicated consumer assignments.
+func normalizeConsumerConfig(config *ConsumerConfig) {
+	// Ephemerals always have an inactive threshold.
+	if config.InactiveThreshold == 0 && !isDurableConsumer(config) {
+		config.InactiveThreshold = JsDeleteWaitTimeDefault
+	}
+	// Always store PauseUntil in UTC, only replaced if needed so normalized configs aren't written to.
+	if config.PauseUntil != nil && config.PauseUntil.Location() != time.UTC {
+		utc := config.PauseUntil.UTC()
+		config.PauseUntil = &utc
+	}
+}
+
 // Helper function to set consumer config defaults from above.
 func setConsumerConfigDefaults(config *ConsumerConfig, streamCfg *StreamConfig, lim *JSLimitOpts, accLim *JetStreamAccountLimits, pedantic bool) *ApiError {
 	// Setup default of -1, meaning no limit for MaxDeliver.
@@ -700,6 +714,7 @@ func setConsumerConfigDefaults(config *ConsumerConfig, streamCfg *StreamConfig, 
 		}
 		config.InactiveThreshold = streamCfg.ConsumerLimits.InactiveThreshold
 	}
+	normalizeConsumerConfig(config)
 	// Set proper default for max ack pending if we are ack explicit and none has been set.
 	if config.MaxAckPending == 0 && config.AckPolicy != AckNone {
 		ackPending := JsDefaultMaxAckPending
@@ -1518,20 +1533,16 @@ func (mset *stream) addConsumerWithAssignmentAndMode(config *ConsumerConfig, ona
 	return o, nil
 }
 
-// Updates the consumer `dthresh` delete timer duration and set
-// cfg.InactiveThreshold to JsDeleteWaitTimeDefault for ephemerals
-// if not explicitly already specified by the user.
+// Updates the consumer `dthresh` delete timer duration.
 // Lock should be held.
 func (o *consumer) updateInactiveThreshold(cfg *ConsumerConfig) {
 	// Ephemerals will always have inactive thresholds.
 	if !o.isDurable() && cfg.InactiveThreshold <= 0 {
 		// Add in 1 sec of jitter above and beyond the default of 5s.
 		o.dthresh = JsDeleteWaitTimeDefault + 100*time.Millisecond + time.Duration(rand.Int64N(900))*time.Millisecond
-		// Only stamp config with default sans jitter.
-		cfg.InactiveThreshold = JsDeleteWaitTimeDefault
 	} else if cfg.InactiveThreshold > 0 {
-		// Add in up to 1 sec of jitter if pull mode.
-		if o.isPullMode() {
+		// Add in up to 1 sec of jitter if pull mode or an ephemeral with the default threshold.
+		if o.isPullMode() || (!o.isDurable() && cfg.InactiveThreshold == JsDeleteWaitTimeDefault) {
 			o.dthresh = cfg.InactiveThreshold + 100*time.Millisecond + time.Duration(rand.Int64N(900))*time.Millisecond
 		} else {
 			o.dthresh = cfg.InactiveThreshold
@@ -2658,12 +2669,6 @@ func (o *consumer) updateConfig(cfg *ConsumerConfig) error {
 
 	if err := o.acc.checkNewConsumerConfig(&o.cfg, cfg); err != nil {
 		return err
-	}
-
-	// Make sure we always store PauseUntil in UTC.
-	if cfg.PauseUntil != nil {
-		utc := (*cfg.PauseUntil).UTC()
-		cfg.PauseUntil = &utc
 	}
 
 	if o.store != nil {
@@ -7171,6 +7176,8 @@ func deliveryFormsCycle(cfg *StreamConfig, deliverySubject string) bool {
 func (o *consumer) switchToEphemeral() {
 	o.mu.Lock()
 	o.cfg.Durable = _EMPTY_
+	// Recovered as a durable, so the ephemeral defaults weren't applied yet.
+	normalizeConsumerConfig(&o.cfg)
 	store := o.store
 	interest := o.acc.sl.HasInterest(o.cfg.DeliverSubject)
 	// Setup dthresh.
