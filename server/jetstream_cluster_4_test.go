@@ -13121,3 +13121,46 @@ func TestJetStreamClusterR1StreamWriteErrFailsHealthz(t *testing.T) {
 	require_Equal(t, hs.StatusCode, 503)
 	require_Contains(t, hs.Error, "'$G > TEST'", "stream write error", "mock write error")
 }
+
+func TestJetStreamClusterRemoteUsageNoMetaLockWait(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Replicas: 3, Storage: nats.MemoryStorage})
+	require_NoError(t, err)
+	sl := c.streamLeader(globalAccountName, "TEST")
+
+	// Wait for the remote usage entries to exist, so updates are steady-state.
+	_, err = js.Publish("foo", nil)
+	require_NoError(t, err)
+	jsa := sl.getJetStream().lookupAccount(sl.globalAccount())
+	require_NotNil(t, jsa)
+	checkFor(t, 5*time.Second, 100*time.Millisecond, func() error {
+		jsa.usageMu.RLock()
+		defer jsa.usageMu.RUnlock()
+		if n := len(jsa.rusage); n != len(c.servers)-1 {
+			return fmt.Errorf("expected %d remote usage entries, got %d", len(c.servers)-1, n)
+		}
+		return nil
+	})
+
+	// Hold the JetStream lock on the stream leader, usage updates read on the routes must not wait on it.
+	const ackWait = 2 * time.Second
+	sjs := sl.getJetStream()
+	sjs.mu.Lock()
+	released := make(chan struct{})
+	go func() {
+		defer close(released)
+		time.Sleep(usageTick + ackWait + time.Second)
+		sjs.mu.Unlock()
+	}()
+	defer func() { <-released }()
+
+	// After a usage update came in over the routes, Raft traffic on them must still be read.
+	time.Sleep(usageTick + 500*time.Millisecond)
+	_, err = js.Publish("foo", nil, nats.AckWait(ackWait))
+	require_NoError(t, err)
+}
