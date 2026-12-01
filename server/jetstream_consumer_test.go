@@ -544,7 +544,7 @@ func TestJetStreamConsumerActions(t *testing.T) {
 	}, ActionCreate, false)
 	require_NoError(t, err)
 
-	// Trying to create it again right away. Should error as it already exists (and hasn't been cleaned up yet)
+	// Create it again right away. Should be ok as the config is exactly the same.
 	_, err = mset.addConsumerWithAction(&ConsumerConfig{
 		Name:           "EPH",
 		FilterSubjects: []string{"one"},
@@ -552,7 +552,7 @@ func TestJetStreamConsumerActions(t *testing.T) {
 		DeliverPolicy:  DeliverAll,
 		AckWait:        time.Second * 30,
 	}, ActionCreate, false)
-	require_Error(t, err)
+	require_NoError(t, err)
 }
 
 func TestJetStreamConsumerActionsOnWorkQueuePolicyStream(t *testing.T) {
@@ -731,7 +731,7 @@ func TestJetStreamConsumerActionsViaAPI(t *testing.T) {
 	err = json.Unmarshal(resp.Data, &ccResp)
 	require_NoError(t, err)
 
-	// re-create existing consumer - which should be an error.
+	// re-create existing consumer with the same config - which should be fine.
 	ccResp.Error = nil
 	request, err = json.Marshal(&CreateConsumerRequest{
 		Action: ActionCreate,
@@ -746,8 +746,8 @@ func TestJetStreamConsumerActionsViaAPI(t *testing.T) {
 	require_NoError(t, err)
 	err = json.Unmarshal(resp.Data, &ccResp)
 	require_NoError(t, err)
-	if ccResp.Error == nil {
-		t.Fatalf("expected err, got nil")
+	if ccResp.Error != nil {
+		t.Fatalf("expected nil, got %v", ccResp.Error)
 	}
 }
 
