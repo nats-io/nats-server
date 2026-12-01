@@ -7624,6 +7624,11 @@ func (js *jetStream) processConsumerAssignment(ca *consumerAssignment) {
 		}
 	}
 
+	// Normalize before storing, older proposers may not have applied all defaults.
+	if ca.Config != nil && ca.unsupported == nil {
+		normalizeConsumerConfig(ca.Config)
+	}
+
 	// Capture the optional state. We will pass it along if we are a member to apply.
 	// This is only applicable when restoring a stream with consumers.
 	state := ca.State
@@ -7893,10 +7898,8 @@ func (js *jetStream) processClusterCreateConsumer(oca, ca *consumerAssignment, s
 		if isConfigUpdate = !reflect.DeepEqual(&cfg, ca.Config); isConfigUpdate {
 			// Call into update, ignore consumer exists error here since this means an old deliver subject is bound
 			// which can happen on restart etc.
-			// JS lock needed as this can mutate the consumer assignments and race with updateInactivityThreshold.
-			js.mu.Lock()
+			// No JS lock needed, the update doesn't write to the config.
 			err := o.updateConfig(ca.Config)
-			js.mu.Unlock()
 			if err != nil && err != NewJSConsumerNameExistError() {
 				// This is essentially an update that has failed. Respond back to metaleader if we are not recovering.
 				js.mu.RLock()

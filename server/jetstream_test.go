@@ -24281,7 +24281,7 @@ func TestJetStreamInvalidConfigValues(t *testing.T) {
 			name:         "inactive_threshold",
 			setValue:     func(value int) { ccfg.InactiveThreshold = time.Duration(value) },
 			getValue:     func() int { return int(ccfg.InactiveThreshold) },
-			defaultValue: 0,
+			defaultValue: int(JsDeleteWaitTimeDefault),
 		},
 		{
 			name:         "priority_timeout",
