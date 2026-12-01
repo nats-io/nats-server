@@ -83,6 +83,7 @@ type (
 // PDH constants used here
 const (
 	PDH_FMT_DOUBLE   = 0x00000200
+	PDH_FMT_NOCAP100 = 0x00008000
 	PDH_INVALID_DATA = 0xC0000BC6
 	PDH_MORE_DATA    = 0x800007D2
 )
@@ -143,7 +144,9 @@ func pdhCollectQueryData(hQuery PDH_HQUERY) error {
 func pdhGetFormattedCounterArrayDouble(hCounter PDH_HCOUNTER, lpdwBufferSize *uint32, lpdwBufferCount *uint32, itemBuffer *PDH_FMT_COUNTERVALUE_ITEM_DOUBLE) uint32 {
 	ret, _, _ := winPdhGetFormattedCounterArray.Call(
 		uintptr(hCounter),
-		uintptr(PDH_FMT_DOUBLE),
+		// Without PDH_FMT_NOCAP100, PDH caps the processor time of a process using
+		// more than one core at 100, while other platforms report it in core units.
+		uintptr(PDH_FMT_DOUBLE|PDH_FMT_NOCAP100),
 		uintptr(unsafe.Pointer(lpdwBufferSize)),
 		uintptr(unsafe.Pointer(lpdwBufferCount)),
 		uintptr(unsafe.Pointer(itemBuffer)))
