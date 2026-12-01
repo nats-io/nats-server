@@ -6337,13 +6337,12 @@ func (o *consumer) checkPending() {
 			delete(o.pending, seq)
 			delete(o.rdc, seq)
 			o.removeFromRedeliverQueue(seq)
-			shouldUpdateState = true
-			// Check if we need to move ack floors.
-			if seq > o.asflr {
-				o.asflr = seq
-			}
-			if p.Sequence > o.adflr {
-				o.adflr = p.Sequence
+			o.moveAckFloor(p.Sequence, seq)
+			if o.isClustered() {
+				// Replicate the removal of each stale delivery to the consumer followers.
+				o.updateAcks(p.Sequence, seq, _EMPTY_, true)
+			} else {
+				shouldUpdateState = true
 			}
 			continue
 		}
