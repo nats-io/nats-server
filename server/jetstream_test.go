@@ -52,6 +52,53 @@ import (
 	"github.com/nats-io/nuid"
 )
 
+func TestJetStreamEncryptedWorkQueueWindowsStall(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("requires Windows file sharing semantics")
+	}
+
+	opts := DefaultTestOptions
+	opts.Port = -1
+	opts.JetStream = true
+	opts.StoreDir = t.TempDir()
+	opts.JetStreamKey = "test-key"
+	opts.JetStreamCipher = AES
+	opts.SyncInterval = 5 * time.Millisecond
+	s := RunServer(&opts)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name: "WQ", Subjects: []string{"wq"},
+		Storage: nats.FileStorage, Retention: nats.WorkQueuePolicy,
+	})
+	require_NoError(t, err)
+	_, err = js.AddConsumer("WQ", &nats.ConsumerConfig{
+		Durable: "C", AckPolicy: nats.AckExplicitPolicy,
+	})
+	require_NoError(t, err)
+	sub, err := js.PullSubscribe("wq", "C", nats.Bind("WQ", "C"))
+	require_NoError(t, err)
+
+	mset, err := s.GlobalAccount().lookupStream("WQ")
+	require_NoError(t, err)
+	fs := mset.store.(*fileStore)
+	for i := 0; i < 1000; i++ {
+		_, err = js.Publish("wq", []byte("message"), nats.AckWait(3*time.Second))
+		require_NoError(t, err)
+		msgs, err := sub.Fetch(1, nats.MaxWait(3*time.Second))
+		require_NoError(t, err)
+		require_Equal(t, len(msgs), 1)
+		// AckSync is the legacy client's double ACK (wait for the server's ACK).
+		require_NoError(t, msgs[0].AckSync(nats.AckWait(3*time.Second)))
+		fs.mu.RLock()
+		werr := fs.werr
+		fs.mu.RUnlock()
+		require_NoError(t, werr)
+	}
+}
+
 func TestJetStreamLameDuckGracePeriod(t *testing.T) {
 	o := DefaultOptions()
 	o.Cluster = ClusterOpts{}
