@@ -19808,3 +19808,157 @@ func TestFileStoreServerKeyRotationWithConsumers(t *testing.T) {
 	require_NoError(t, err)
 	require_Equal(t, ci.AckFloor.Stream, uint64(10))
 }
+
+func TestConsumerConvertCipherPreservesSeedOnKeyRotation(t *testing.T) {
+	decryptMetaSeed := func(t *testing.T, keyFile string, prf keyGen, sc StoreCipher, ctx []byte) []byte {
+		t.Helper()
+		ekey, err := os.ReadFile(keyFile)
+		require_NoError(t, err)
+		rb, err := prf(ctx)
+		require_NoError(t, err)
+		kek, err := genEncryptionKey(sc, rb)
+		require_NoError(t, err)
+		ns := kek.NonceSize()
+		require_True(t, len(ekey) >= ns)
+		seed, err := kek.Open(nil, ekey[:ns], ekey[ns:], nil)
+		require_NoError(t, err)
+		return seed
+	}
+
+	for _, cipher := range []StoreCipher{ChaCha, AES} {
+		t.Run(cipher.String(), func(t *testing.T) {
+			storeDir := t.TempDir()
+			fcfg := FileStoreConfig{
+				StoreDir:  storeDir,
+				BlockSize: 1024,
+				Cipher:    cipher,
+			}
+			cfg := StreamConfig{
+				Name:     "TEST",
+				Subjects: []string{"foo"},
+				Storage:  FileStorage,
+			}
+			created := time.Now().UTC()
+
+			key1 := func(context []byte) ([]byte, error) {
+				h := sha256.Sum256(append([]byte("first-key:"), context...))
+				return h[:], nil
+			}
+			key2 := func(context []byte) ([]byte, error) {
+				h := sha256.Sum256(append([]byte("second-key:"), context...))
+				return h[:], nil
+			}
+
+			fs, err := newFileStoreWithCreated(fcfg, cfg, created, key1, nil)
+			require_NoError(t, err)
+
+			for i := 0; i < 5; i++ {
+				_, _, err := fs.StoreMsg("foo", nil, []byte("hello"), 0)
+				require_NoError(t, err)
+			}
+
+			cCfg := &ConsumerConfig{Durable: "c1", AckPolicy: AckExplicit}
+			c1, err := fs.ConsumerStore("c1", created, cCfg)
+			require_NoError(t, err)
+			ts := time.Now().UnixNano()
+			for i := uint64(1); i <= 5; i++ {
+				require_NoError(t, c1.UpdateDelivered(i, i, 1, ts))
+			}
+			for i := uint64(1); i <= 3; i++ {
+				require_NoError(t, c1.UpdateAcks(i, i, true))
+			}
+			require_NoError(t, fs.Stop())
+
+			odir := filepath.Join(storeDir, consumerDir, "c1")
+			keyFile := filepath.Join(odir, JetStreamMetaFileKey)
+			stateFile := filepath.Join(odir, consumerState)
+			ctx := []byte("TEST" + tsep + "c1")
+
+			seedBefore := decryptMetaSeed(t, keyFile, key1, cipher, ctx)
+			odatBefore, err := os.ReadFile(stateFile)
+			require_NoError(t, err)
+			require_True(t, len(odatBefore) > 0)
+
+			// Rotate to key2 with prev_encryption_key = key1 (same cipher).
+			fs, err = newFileStoreWithCreated(fcfg, cfg, created, key2, key1)
+			require_NoError(t, err)
+
+			c1, err = fs.ConsumerStore("c1", created, cCfg)
+			require_NoError(t, err)
+			cfs := c1.(*consumerFileStore)
+			require_True(t, cfs.aek != nil)
+
+			// Seed in meta.key must be preserved and rewrapped under key2, and o.dat untouched.
+			seedAfter := decryptMetaSeed(t, keyFile, key2, cipher, ctx)
+			require_Equal(t, string(seedAfter), string(seedBefore))
+			odatAfter, err := os.ReadFile(stateFile)
+			require_NoError(t, err)
+			require_Equal(t, string(odatAfter), string(odatBefore))
+
+			require_NoError(t, fs.Stop())
+
+			// Boot with only key2 (no prev_encryption_key); o.dat remains decryptable.
+			fs, err = newFileStoreWithCreated(fcfg, cfg, created, key2, nil)
+			require_NoError(t, err)
+			defer fs.Stop()
+
+			c1, err = fs.ConsumerStore("c1", created, cCfg)
+			require_NoError(t, err)
+			state, err := c1.State()
+			require_NoError(t, err)
+			require_Equal(t, state.Delivered.Stream, uint64(5))
+			require_Equal(t, state.AckFloor.Stream, uint64(3))
+		})
+	}
+
+	t.Run("corrupt_state_does_not_rewrap_key", func(t *testing.T) {
+		storeDir := t.TempDir()
+		fcfg := FileStoreConfig{
+			StoreDir:  storeDir,
+			BlockSize: 1024,
+			Cipher:    AES,
+		}
+		cfg := StreamConfig{
+			Name:     "TEST",
+			Subjects: []string{"foo"},
+			Storage:  FileStorage,
+		}
+		created := time.Now().UTC()
+
+		key1 := func(context []byte) ([]byte, error) {
+			h := sha256.Sum256(append([]byte("first-key:"), context...))
+			return h[:], nil
+		}
+		key2 := func(context []byte) ([]byte, error) {
+			h := sha256.Sum256(append([]byte("second-key:"), context...))
+			return h[:], nil
+		}
+
+		fs, err := newFileStoreWithCreated(fcfg, cfg, created, key1, nil)
+		require_NoError(t, err)
+		cCfg := &ConsumerConfig{Durable: "c1", AckPolicy: AckExplicit}
+		c1, err := fs.ConsumerStore("c1", created, cCfg)
+		require_NoError(t, err)
+		require_NoError(t, c1.UpdateDelivered(1, 1, 1, time.Now().UnixNano()))
+		require_NoError(t, fs.Stop())
+
+		odir := filepath.Join(storeDir, consumerDir, "c1")
+		keyFile := filepath.Join(odir, JetStreamMetaFileKey)
+		stateFile := filepath.Join(odir, consumerState)
+		ctx := []byte("TEST" + tsep + "c1")
+
+		seedBefore := decryptMetaSeed(t, keyFile, key1, AES, ctx)
+		require_NoError(t, os.WriteFile(stateFile, []byte("corrupt"), defaultFilePerms))
+
+		fs, err = newFileStoreWithCreated(fcfg, cfg, created, key2, key1)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		_, err = fs.ConsumerStore("c1", created, cCfg)
+		require_Error(t, err)
+
+		// Original key1-wrapped seed must remain intact when state decryption fails.
+		seedAfter := decryptMetaSeed(t, keyFile, key1, AES, ctx)
+		require_Equal(t, string(seedAfter), string(seedBefore))
+	})
+}
