@@ -3143,7 +3143,7 @@ func (mset *stream) tryDeleteSourcingConsumer(kind string, source *StreamSource,
 		}
 
 		respCh := make(chan *JSApiConsumerDeleteResponse, 1)
-		reply := s.infoReplySubject(source.External.Domain(), acc.Name, sourceName, consumerName)
+		reply := s.infoReplySubject(acc.Name, sourceName, consumerName)
 		cdSub, err := acc.subscribeInternal(reply, func(sub *subscription, c *client, _ *Account, subject, reply string, rmsg []byte) {
 			_, msg := c.msgParts(rmsg)
 
@@ -3957,7 +3957,7 @@ func (mset *stream) setupMirrorConsumer() error {
 		if durableDeliverSubject != _EMPTY_ {
 			consumer = mirror.cname
 		}
-		reply := mset.srv.infoReplySubject(ext.Domain(), mset.acc.Name, mset.cfg.Mirror.Name, consumer)
+		reply := mset.srv.infoReplySubject(mset.acc.Name, mset.cfg.Mirror.Name, consumer)
 		crSub, err := mset.subscribeInternal(reply, func(sub *subscription, c *client, _ *Account, subject, reply string, rmsg []byte) {
 			_, msg := c.msgParts(rmsg)
 
@@ -4474,7 +4474,7 @@ func (mset *stream) trySetupSourceConsumer(iname string, seq uint64, startTime t
 		if durableDeliverSubject != _EMPTY_ {
 			consumer = si.cname
 		}
-		reply := mset.srv.infoReplySubject(ext.Domain(), mset.acc.Name, si.name, consumer)
+		reply := mset.srv.infoReplySubject(mset.acc.Name, si.name, consumer)
 		crSub, err := mset.subscribeInternal(reply, func(sub *subscription, c *client, _ *Account, subject, reply string, rmsg []byte) {
 			hdr, msg := c.msgParts(rmsg)
 			var ccr JSApiConsumerCreateResponse
