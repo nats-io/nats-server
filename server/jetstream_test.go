@@ -27381,51 +27381,59 @@ func TestJetStreamSourceConsumerUsesScopedAPIReplySubject(t *testing.T) {
 		{"mirror", "consumer create", false, ""},
 		{"mirror", "consumer reset", true, "MIRROR_CONSUMER"},
 	} {
-		t.Run(test.kind+"/"+test.name, func(t *testing.T) {
-			s := RunBasicJetStreamServer(t)
-			defer s.Shutdown()
+		for _, domain := range []string{"LEAF", _EMPTY_} {
+			t.Run(fmt.Sprintf("%s/%s/domain=%q", test.kind, test.name, domain), func(t *testing.T) {
+				s := RunBasicJetStreamServer(t)
+				defer s.Shutdown()
 
-			o := *s.getOpts()
-			o.FeatureFlags = map[string]bool{FeatureFlagJsAPIReplyFormatV2: true}
-			s.setOpts(&o)
+				o := *s.getOpts()
+				o.FeatureFlags = map[string]bool{FeatureFlagJsAPIReplyFormatV2: true}
+				o.JetStreamDomain = domain
+				s.setOpts(&o)
 
-			nc, _ := jsClientConnect(t, s)
-			defer nc.Close()
+				nc, _ := jsClientConnect(t, s)
+				defer nc.Close()
 
-			const apiPrefix = "$JS.CLOUD.API"
-			reqCh := make(chan *nats.Msg, 1)
-			_, err := nc.Subscribe(apiPrefix+".CONSUMER.>", func(m *nats.Msg) { reqCh <- m })
-			require_NoError(t, err)
-			require_NoError(t, nc.Flush())
+				const apiPrefix = "$JS.CLOUD.API"
+				reqCh := make(chan *nats.Msg, 1)
+				_, err := nc.Subscribe(apiPrefix+".CONSUMER.>", func(m *nats.Msg) { reqCh <- m })
+				require_NoError(t, err)
+				require_NoError(t, nc.Flush())
 
-			source := &StreamSource{
-				Name:     "ORIGIN",
-				External: &ExternalStream{ApiPrefix: apiPrefix},
-			}
-			if test.durable {
-				source.Consumer = &StreamConsumerSource{Name: test.consumer, DeliverSubject: "sync"}
-			}
-			cfg := &StreamConfig{Name: "SOURCE", Storage: MemoryStorage}
-			if test.kind == "mirror" {
-				cfg.Mirror = source
-			} else {
-				cfg.Sources = []*StreamSource{source}
-			}
-			addStream(t, nc, cfg)
+				source := &StreamSource{
+					Name:     "ORIGIN",
+					External: &ExternalStream{ApiPrefix: apiPrefix},
+				}
+				if test.durable {
+					source.Consumer = &StreamConsumerSource{Name: test.consumer, DeliverSubject: "sync"}
+				}
+				cfg := &StreamConfig{Name: "SOURCE", Storage: MemoryStorage}
+				if test.kind == "mirror" {
+					cfg.Mirror = source
+				} else {
+					cfg.Sources = []*StreamSource{source}
+				}
+				addStream(t, nc, cfg)
 
-			req := require_ChanRead(t, reqCh, time.Second)
-			consumer := test.consumer
-			if !test.durable {
-				var ccr CreateConsumerRequest
-				require_NoError(t, json.Unmarshal(req.Data, &ccr))
-				consumer = ccr.Config.Name
-			}
-			prefix := fmt.Sprintf("$JSC.R.CLOUD.%s.ORIGIN.%s.", getHash(globalAccountName), consumer)
-			if !strings.HasPrefix(req.Reply, prefix) {
-				t.Fatalf("expected scoped reply prefix %q, got %q", prefix, req.Reply)
-			}
-			require_Equal(t, len(strings.Split(req.Reply, ".")), 7)
-		})
+				req := require_ChanRead(t, reqCh, time.Second)
+				consumer := test.consumer
+				if !test.durable {
+					var ccr CreateConsumerRequest
+					require_NoError(t, json.Unmarshal(req.Data, &ccr))
+					consumer = ccr.Config.Name
+				}
+				// Domain is of the requesting server, not the remote one.
+				dtok := domain
+				if dtok == _EMPTY_ {
+					dtok = "_"
+				}
+				prefix := fmt.Sprintf("$JSC.R.%s.%s.ORIGIN.%s.", dtok, getHash(globalAccountName), consumer)
+				if !strings.HasPrefix(req.Reply, prefix) {
+					t.Fatalf("expected scoped reply prefix %q, got %q", prefix, req.Reply)
+				}
+				require_Equal(t, len(strings.Split(req.Reply, ".")), 7)
+			})
+		}
 	}
 }
 
