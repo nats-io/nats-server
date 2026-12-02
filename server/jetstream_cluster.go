@@ -2113,25 +2113,29 @@ func (ru *recoveryUpdates) updateStream(sa *streamAssignment) {
 	ru.updateStreams[key] = sa
 }
 
-func (ru *recoveryUpdates) removeConsumer(ca *consumerAssignment) {
+// removeConsumer stages the removal of ca, cur is the consumer currently held outside of recovery.
+func (ru *recoveryUpdates) removeConsumer(ca, cur *consumerAssignment) {
 	key := ca.recoveryKey()
 	skey := ca.streamRecoveryKey()
+	consumers := ru.updateConsumers[skey]
+	if nca, ok := consumers[key]; ok {
+		cur = nca
+	} else if _, ok := ru.removeConsumers[skey][key]; ok {
+		// Already removed, so any later removal is a no-op until it's recreated.
+		cur = nil
+	}
+	// A stale removal of an earlier consumer must not drop its recreate, like processConsumerRemoval ignores it.
+	if cur != nil && !cur.Created.Equal(ca.Created) && (cur.Group == nil || ca.Group == nil || cur.Group.Name != ca.Group.Name) {
+		return
+	}
 	if _, ok := ru.removeConsumers[skey]; !ok {
 		ru.removeConsumers[skey] = map[string]*consumerAssignment{}
 	}
-	// Keep the first staged removal; it's for the consumer we hold. Later
-	// removals are for a same-name recreate, and processConsumerRemoval
-	// ignores a removal whose raft group doesn't match ours.
+	// Keep the first staged removal, it's for the consumer from before any staged recreate.
 	if _, ok := ru.removeConsumers[skey][key]; !ok {
 		ru.removeConsumers[skey][key] = ca
 	}
-	if consumers, ok := ru.updateConsumers[skey]; ok {
-		// A stale removal of an earlier consumer must not drop its recreate, like processConsumerRemoval ignores it.
-		if nca, ok := consumers[key]; ok && !nca.Created.Equal(ca.Created) && (nca.Group == nil || ca.Group == nil || nca.Group.Name != ca.Group.Name) {
-			return
-		}
-		delete(consumers, key)
-	}
+	delete(consumers, key)
 }
 
 func (ru *recoveryUpdates) addOrUpdateConsumer(ca *consumerAssignment) {
@@ -2825,7 +2829,8 @@ func (js *jetStream) applyMetaSnapshot(buf []byte, ru *recoveryUpdates, isRecove
 	for _, ca := range caDel {
 		js.setConsumerAssignmentRecovering(ca)
 		if isRecovering {
-			ru.removeConsumer(ca)
+			// This removal is for the consumer we hold.
+			ru.removeConsumer(ca, ca)
 		} else {
 			js.processConsumerRemoval(ca)
 		}
@@ -3025,7 +3030,12 @@ func (js *jetStream) collectStreamAndConsumerChanges(c RaftNodeCheckpoint, strea
 						js.srv.Errorf("JetStream cluster failed to decode consumer assignment: %q", buf[1:])
 						return err
 					}
-					ru.removeConsumer(ca)
+					// The removal is applied by name below, so check it against the last snapshot's consumer.
+					var cur *consumerAssignment
+					if sa := streams[ca.Client.serviceAccount()][ca.Stream]; sa != nil {
+						cur = sa.consumers[ca.Name]
+					}
+					ru.removeConsumer(ca, cur)
 				default:
 					return fmt.Errorf("unknown meta entry op type: %v", entryOp(buf[0]))
 				}
@@ -3954,7 +3964,10 @@ func (js *jetStream) applyMetaEntries(entries []*Entry, ru *recoveryUpdates) (bo
 					} else {
 						js.setConsumerAssignmentRecovering(ca)
 					}
-					ru.removeConsumer(ca)
+					js.mu.RLock()
+					cur := js.consumerAssignment(ca.Client.serviceAccount(), ca.Stream, ca.Name)
+					js.mu.RUnlock()
+					ru.removeConsumer(ca, cur)
 				} else {
 					js.processConsumerRemoval(ca)
 				}
