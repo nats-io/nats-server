@@ -3782,7 +3782,7 @@ func (c *client) msgHeader(subj, reply []byte, sub *subscription) []byte {
 		mh = append(mh, sub.sid...)
 		mh = append(mh, ' ')
 	}
-	if reply != nil {
+	if len(reply) > 0 {
 		mh = append(mh, reply...)
 		mh = append(mh, ' ')
 	}

@@ -1682,25 +1682,29 @@ func (ru *recoveryUpdates) updateStream(sa *streamAssignment) {
 	ru.updateStreams[key] = sa
 }
 
-func (ru *recoveryUpdates) removeConsumer(ca *consumerAssignment) {
+// removeConsumer stages the removal of ca, cur is the consumer currently held outside of recovery.
+func (ru *recoveryUpdates) removeConsumer(ca, cur *consumerAssignment) {
 	key := ca.recoveryKey()
 	skey := ca.streamRecoveryKey()
+	consumers := ru.updateConsumers[skey]
+	if nca, ok := consumers[key]; ok {
+		cur = nca
+	} else if _, ok := ru.removeConsumers[skey][key]; ok {
+		// Already removed, so any later removal is a no-op until it's recreated.
+		cur = nil
+	}
+	// A stale removal of an earlier consumer must not drop its recreate, like processConsumerRemoval ignores it.
+	if cur != nil && !cur.Created.Equal(ca.Created) && (cur.Group == nil || ca.Group == nil || cur.Group.Name != ca.Group.Name) {
+		return
+	}
 	if _, ok := ru.removeConsumers[skey]; !ok {
 		ru.removeConsumers[skey] = map[string]*consumerAssignment{}
 	}
-	// Keep the first staged removal; it's for the consumer we hold. Later
-	// removals are for a same-name recreate, and processConsumerRemoval
-	// ignores a removal whose raft group doesn't match ours.
+	// Keep the first staged removal, it's for the consumer from before any staged recreate.
 	if _, ok := ru.removeConsumers[skey][key]; !ok {
 		ru.removeConsumers[skey][key] = ca
 	}
-	if consumers, ok := ru.updateConsumers[skey]; ok {
-		// A stale removal of an earlier consumer must not drop its recreate, like processConsumerRemoval ignores it.
-		if nca, ok := consumers[key]; ok && !nca.Created.Equal(ca.Created) && (nca.Group == nil || ca.Group == nil || nca.Group.Name != ca.Group.Name) {
-			return
-		}
-		delete(consumers, key)
-	}
+	delete(consumers, key)
 }
 
 func (ru *recoveryUpdates) addOrUpdateConsumer(ca *consumerAssignment) {
@@ -2384,7 +2388,8 @@ func (js *jetStream) applyMetaSnapshot(buf []byte, ru *recoveryUpdates, isRecove
 	for _, ca := range caDel {
 		js.setConsumerAssignmentRecovering(ca)
 		if isRecovering {
-			ru.removeConsumer(ca)
+			// This removal is for the consumer we hold.
+			ru.removeConsumer(ca, ca)
 		} else {
 			js.processConsumerRemoval(ca)
 		}
@@ -2584,7 +2589,12 @@ func (js *jetStream) collectStreamAndConsumerChanges(c RaftNodeCheckpoint, strea
 						js.srv.Errorf("JetStream cluster failed to decode consumer assignment: %q", buf[1:])
 						panic(err)
 					}
-					ru.removeConsumer(ca)
+					// The removal is applied by name below, so check it against the last snapshot's consumer.
+					var cur *consumerAssignment
+					if sa := streams[ca.Client.serviceAccount()][ca.Stream]; sa != nil {
+						cur = sa.consumers[ca.Name]
+					}
+					ru.removeConsumer(ca, cur)
 				default:
 					panic(fmt.Sprintf("JetStream Cluster Unknown meta entry op type: %v", entryOp(buf[0])))
 				}
@@ -3061,7 +3071,10 @@ func (js *jetStream) applyMetaEntries(entries []*Entry, ru *recoveryUpdates) (bo
 					} else {
 						js.setConsumerAssignmentRecovering(ca)
 					}
-					ru.removeConsumer(ca)
+					js.mu.RLock()
+					cur := js.consumerAssignment(ca.Client.serviceAccount(), ca.Stream, ca.Name)
+					js.mu.RUnlock()
+					ru.removeConsumer(ca, cur)
 				} else {
 					js.processConsumerRemoval(ca)
 				}
@@ -6178,6 +6191,11 @@ func (js *jetStream) processConsumerAssignment(ca *consumerAssignment) {
 		}
 	}
 
+	// Normalize before storing, older proposers may not have applied all defaults.
+	if ca.Config != nil && ca.unsupported == nil {
+		normalizeConsumerConfig(ca.Config)
+	}
+
 	// Capture the optional state. We will pass it along if we are a member to apply.
 	// This is only applicable when restoring a stream with consumers.
 	state := ca.State
@@ -6421,10 +6439,8 @@ func (js *jetStream) processClusterCreateConsumer(oca, ca *consumerAssignment, s
 		if isConfigUpdate = !reflect.DeepEqual(&cfg, ca.Config); isConfigUpdate {
 			// Call into update, ignore consumer exists error here since this means an old deliver subject is bound
 			// which can happen on restart etc.
-			// JS lock needed as this can mutate the consumer assignments and race with updateInactivityThreshold.
-			js.mu.Lock()
+			// No JS lock needed, the update doesn't write to the config.
 			err := o.updateConfig(ca.Config)
-			js.mu.Unlock()
 			if err != nil && err != NewJSConsumerNameExistError() {
 				// This is essentially an update that has failed. Respond back to metaleader if we are not recovering.
 				js.mu.RLock()
@@ -6964,9 +6980,10 @@ func (js *jetStream) monitorConsumer(o *consumer, ca *consumerAssignment) {
 
 	var failedSnapshots int
 	doSnapshot := func(force bool) {
-		// Bail if trying too fast and not in a forced situation.
+		shuttingDown := js.isShuttingDown()
+		// During shutdown, take a final snapshot even if we recently took one.
 		// If snapshots have failed, and we're not forced to, we'll wait for the timer since it'll now be forced.
-		if recovering || (!force && (time.Since(lastSnapTime) < minSnapDelta || failedSnapshots > 0)) {
+		if recovering || (!shuttingDown && !force && (time.Since(lastSnapTime) < minSnapDelta || failedSnapshots > 0)) {
 			return
 		}
 
@@ -6974,7 +6991,7 @@ func (js *jetStream) monitorConsumer(o *consumer, ca *consumerAssignment) {
 			// If we had a significant number of failed snapshots, start relaxing Raft-layer checks
 			// to force it through. We might have been catching up a peer for a long period, and this
 			// protects our log size from growing indefinitely.
-			forceSnapshot := failedSnapshots > 4
+			forceSnapshot := shuttingDown || failedSnapshots > 4
 			if err := n.InstallSnapshot(snap, forceSnapshot); err == nil {
 				lastSnapTime = time.Now()
 				// If there was a failed snapshot before, we reduced the timer's interval.
@@ -7030,7 +7047,7 @@ func (js *jetStream) monitorConsumer(o *consumer, ca *consumerAssignment) {
 			// Clean signal from shutdown routine so do best effort attempt to snapshot.
 			// Don't snapshot if not shutting down, monitor goroutine could be going away
 			// on a scale down or a remove for example.
-			if s.isShuttingDown() {
+			if js.isShuttingDown() {
 				doSnapshot(false)
 			}
 			return
@@ -7051,7 +7068,7 @@ func (js *jetStream) monitorConsumer(o *consumer, ca *consumerAssignment) {
 					}
 					continue
 				}
-				if err := js.applyConsumerEntries(o, ce, isLeader); err == nil {
+				if err := js.applyConsumerEntries(o, ce); err == nil {
 					var ne, nb uint64
 					// We can't guarantee writes are flushed while we're shutting down. Just rely on replay during recovery.
 					if !js.isShuttingDown() {
@@ -7216,7 +7233,7 @@ func (o *consumer) isMigrating() bool {
 	return false
 }
 
-func (js *jetStream) applyConsumerEntries(o *consumer, ce *CommittedEntry, isLeader bool) error {
+func (js *jetStream) applyConsumerEntries(o *consumer, ce *CommittedEntry) error {
 	for _, e := range ce.Entries {
 		// Ignore if lower-level catchup is started.
 		// We don't need to optimize during this, all entries are handled as normal.
@@ -7225,35 +7242,33 @@ func (js *jetStream) applyConsumerEntries(o *consumer, ce *CommittedEntry, isLea
 		}
 
 		if e.Type == EntrySnapshot {
-			if !isLeader {
-				// No-op needed?
-				state, err := decodeConsumerState(e.Data)
-				if err != nil {
-					if mset, node := o.streamAndNode(); mset != nil && node != nil {
-						s := js.srv
-						s.Errorf("JetStream cluster could not decode consumer snapshot for '%s > %s > %s' [%s]",
-							mset.account(), mset.name(), o, node.Group())
-					}
-					panic(err.Error())
+			// Always apply, an older snapshot is ignored by the store.
+			state, err := decodeConsumerState(e.Data)
+			if err != nil {
+				if mset, node := o.streamAndNode(); mset != nil && node != nil {
+					s := js.srv
+					s.Errorf("JetStream cluster could not decode consumer snapshot for '%s > %s > %s' [%s]",
+						mset.account(), mset.name(), o, node.Group())
 				}
+				return err
+			}
 
-				if err = o.store.Update(state); err != nil && err != ErrStoreOldUpdate {
-					o.mu.RLock()
-					s, acc, mset, name := o.srv, o.acc, o.mset, o.name
-					o.mu.RUnlock()
-					if s != nil && mset != nil {
-						s.Warnf("Consumer '%s > %s > %s' error on store update from snapshot entry: %v", acc, mset.name(), name, err)
-					}
+			if err = o.store.Update(state); err != nil && err != ErrStoreOldUpdate {
+				o.mu.RLock()
+				s, acc, mset, name := o.srv, o.acc, o.mset, o.name
+				o.mu.RUnlock()
+				if s != nil && mset != nil {
+					s.Warnf("Consumer '%s > %s > %s' error on store update from snapshot entry: %v", acc, mset.name(), name, err)
 				}
-				// Check our interest state if applicable.
-				if mset := o.getStream(); mset != nil {
-					var ss StreamState
-					mset.store.FastState(&ss)
-					// We used to register preacks here if our ack floor was higher than the last sequence.
-					// Now when streams catch up they properly call checkInterestState() and periodically run this as well.
-					// If our states drift this could have allocated lots of pre-acks.
-					o.checkStateForInterestStream(&ss)
-				}
+			}
+			// Check our interest state if applicable.
+			if mset := o.getStream(); mset != nil {
+				var ss StreamState
+				mset.store.FastState(&ss)
+				// We used to register preacks here if our ack floor was higher than the last sequence.
+				// Now when streams catch up they properly call checkInterestState() and periodically run this as well.
+				// If our states drift this could have allocated lots of pre-acks.
+				o.checkStateForInterestStream(&ss)
 			}
 
 		} else if e.Type == EntryRemovePeer {
@@ -10115,6 +10130,7 @@ func (s *Server) jsClusteredConsumerRequest(ci *ClientInfo, acc *Account, subjec
 		setStaticConsumerMetadata(cfg)
 	}
 
+	workQueue := sa.Config.Retention == WorkQueuePolicy && !cfg.Direct && !cfg.Sourcing
 	// If this is new consumer.
 	if ca == nil {
 		if action == ActionUpdate {
@@ -10167,9 +10183,7 @@ func (s *Server) jsClusteredConsumerRequest(ci *ClientInfo, acc *Account, subjec
 			}
 		}
 
-		// Check if we are work queue policy.
-		// We will do pre-checks here to avoid thrashing meta layer.
-		if sa.Config.Retention == WorkQueuePolicy && !cfg.Direct && !cfg.Sourcing {
+		if workQueue {
 			if cfg.AckPolicy != AckExplicit && cfg.AckPolicy != AckFlowControl {
 				resp.Error = NewJSConsumerWQRequiresExplicitAckError()
 				s.sendAPIErrResponse(ci, acc, subject, reply, string(rmsg), s.jsonResponse(&resp))
@@ -10179,26 +10193,6 @@ func (s *Server) jsClusteredConsumerRequest(ci *ClientInfo, acc *Account, subjec
 				resp.Error = NewJSConsumerWQConsumerNotDeliverAllError()
 				s.sendAPIErrResponse(ci, acc, subject, reply, string(rmsg), s.jsonResponse(&resp))
 				return
-			}
-			subjects := gatherSubjectFilters(cfg.FilterSubject, cfg.FilterSubjects)
-			for oca := range js.consumerAssignmentsOrInflightSeq(acc.Name, stream) {
-				if oca.Name == oname || oca.Config.Direct || oca.Config.Sourcing {
-					continue
-				}
-				if len(subjects) == 0 {
-					resp.Error = NewJSConsumerWQMultipleUnfilteredError()
-					s.sendAPIErrResponse(ci, acc, subject, reply, string(rmsg), s.jsonResponse(&resp))
-					return
-				}
-				for _, psubj := range gatherSubjectFilters(oca.Config.FilterSubject, oca.Config.FilterSubjects) {
-					for _, subj := range subjects {
-						if SubjectsCollide(subj, psubj) {
-							resp.Error = NewJSConsumerWQConsumerNotUniqueError()
-							s.sendAPIErrResponse(ci, acc, subject, reply, string(rmsg), s.jsonResponse(&resp))
-							return
-						}
-					}
-				}
 			}
 		}
 
@@ -10302,6 +10296,34 @@ func (s *Server) jsClusteredConsumerRequest(ci *ClientInfo, acc *Account, subjec
 		nca.Subject = subject
 		nca.Reply = reply
 		ca = nca
+	}
+
+	// Work queue partitions must be unique for both creates and updates.
+	if workQueue {
+		subjects := gatherSubjectFilters(cfg.FilterSubject, cfg.FilterSubjects)
+		for oca := range js.consumerAssignmentsOrInflightSeq(acc.Name, stream) {
+			if oca.Name == ca.Name || oca.Config.Direct || oca.Config.Sourcing {
+				continue
+			}
+			if len(subjects) == 0 {
+				resp.Error = NewJSConsumerWQMultipleUnfilteredError()
+				s.sendAPIErrResponse(ci, acc, subject, reply, string(rmsg), s.jsonResponse(&resp))
+				return
+			}
+			otherSubjects := gatherSubjectFilters(oca.Config.FilterSubject, oca.Config.FilterSubjects)
+			if len(otherSubjects) == 0 {
+				otherSubjects = []string{fwcs}
+			}
+			for _, psubj := range otherSubjects {
+				for _, subj := range subjects {
+					if SubjectsCollide(subj, psubj) {
+						resp.Error = NewJSConsumerWQConsumerNotUniqueError()
+						s.sendAPIErrResponse(ci, acc, subject, reply, string(rmsg), s.jsonResponse(&resp))
+						return
+					}
+				}
+			}
+		}
 	}
 
 	// Do formal proposal.

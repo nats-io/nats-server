@@ -588,6 +588,20 @@ const (
 	JsDefaultPinnedTTL = 2 * time.Minute
 )
 
+// normalizeConsumerConfig sets the defaults that only depend on the config itself,
+// so they can also be applied to replicated consumer assignments.
+func normalizeConsumerConfig(config *ConsumerConfig) {
+	// Ephemerals always have an inactive threshold.
+	if config.InactiveThreshold == 0 && !isDurableConsumer(config) {
+		config.InactiveThreshold = JsDeleteWaitTimeDefault
+	}
+	// Always store PauseUntil in UTC, only replaced if needed so normalized configs aren't written to.
+	if config.PauseUntil != nil && config.PauseUntil.Location() != time.UTC {
+		utc := config.PauseUntil.UTC()
+		config.PauseUntil = &utc
+	}
+}
+
 // Helper function to set consumer config defaults from above.
 func setConsumerConfigDefaults(config *ConsumerConfig, streamCfg *StreamConfig, lim *JSLimitOpts, accLim *JetStreamAccountLimits, pedantic bool) *ApiError {
 	// Setup default of -1, meaning no limit for MaxDeliver.
@@ -674,6 +688,7 @@ func setConsumerConfigDefaults(config *ConsumerConfig, streamCfg *StreamConfig, 
 		}
 		config.InactiveThreshold = streamCfg.ConsumerLimits.InactiveThreshold
 	}
+	normalizeConsumerConfig(config)
 	// Set proper default for max ack pending if we are ack explicit and none has been set.
 	if config.MaxAckPending == 0 && config.AckPolicy != AckNone {
 		ackPending := JsDefaultMaxAckPending
@@ -1101,8 +1116,12 @@ func (mset *stream) addConsumerWithAssignment(config *ConsumerConfig, oname stri
 				}
 			}
 			// Check for overlapping subjects if we are a workqueue
-			if cfg.Retention == WorkQueuePolicy {
+			if cfg.Retention == WorkQueuePolicy && !config.Direct && !config.Sourcing {
 				subjects := gatherSubjectFilters(config.FilterSubject, config.FilterSubjects)
+				if len(subjects) == 0 && mset.numLimitableConsumers() > 1 {
+					mset.mu.Unlock()
+					return nil, NewJSConsumerWQMultipleUnfilteredError()
+				}
 				if !mset.partitionUnique(cName, subjects) {
 					mset.mu.Unlock()
 					return nil, NewJSConsumerWQConsumerNotUniqueError()
@@ -1473,20 +1492,16 @@ func (mset *stream) addConsumerWithAssignment(config *ConsumerConfig, oname stri
 	return o, nil
 }
 
-// Updates the consumer `dthresh` delete timer duration and set
-// cfg.InactiveThreshold to JsDeleteWaitTimeDefault for ephemerals
-// if not explicitly already specified by the user.
+// Updates the consumer `dthresh` delete timer duration.
 // Lock should be held.
 func (o *consumer) updateInactiveThreshold(cfg *ConsumerConfig) {
 	// Ephemerals will always have inactive thresholds.
 	if !o.isDurable() && cfg.InactiveThreshold <= 0 {
 		// Add in 1 sec of jitter above and beyond the default of 5s.
 		o.dthresh = JsDeleteWaitTimeDefault + 100*time.Millisecond + time.Duration(rand.Int64N(900))*time.Millisecond
-		// Only stamp config with default sans jitter.
-		cfg.InactiveThreshold = JsDeleteWaitTimeDefault
 	} else if cfg.InactiveThreshold > 0 {
-		// Add in up to 1 sec of jitter if pull mode.
-		if o.isPullMode() {
+		// Add in up to 1 sec of jitter if pull mode or an ephemeral with the default threshold.
+		if o.isPullMode() || (!o.isDurable() && cfg.InactiveThreshold == JsDeleteWaitTimeDefault) {
 			o.dthresh = cfg.InactiveThreshold + 100*time.Millisecond + time.Duration(rand.Int64N(900))*time.Millisecond
 		} else {
 			o.dthresh = cfg.InactiveThreshold
@@ -1555,9 +1570,8 @@ func (o *consumer) monitorQuitC() <-chan struct{} {
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	// Recreate if a prior monitor routine was stopped.
 	if o.mqch == nil {
-		o.mqch = make(chan struct{})
+		return closedMonitorQuitC
 	}
 	return o.mqch
 }
@@ -2590,12 +2604,6 @@ func (o *consumer) updateConfig(cfg *ConsumerConfig) error {
 
 	if err := o.acc.checkNewConsumerConfig(&o.cfg, cfg); err != nil {
 		return err
-	}
-
-	// Make sure we always store PauseUntil in UTC.
-	if cfg.PauseUntil != nil {
-		utc := (*cfg.PauseUntil).UTC()
-		cfg.PauseUntil = &utc
 	}
 
 	if o.store != nil {
@@ -5067,7 +5075,7 @@ func (o *consumer) getNextMsg() (*jsPubMsg, uint64, error) {
 		return nil, 0, errMaxAckPending
 	}
 
-	if o.hasSkipListPending() {
+	for o.hasSkipListPending() {
 		seq := o.lss.seqs[0]
 		if len(o.lss.seqs) == 1 {
 			o.sseq = o.lss.resume
@@ -5084,6 +5092,9 @@ func (o *consumer) getNextMsg() (*jsPubMsg, uint64, error) {
 			pmsg = nil
 		}
 		o.sseq++
+		if err == ErrStoreMsgNotFound || err == errDeletedMsg {
+			continue
+		}
 		return pmsg, 1, err
 	}
 
@@ -6218,13 +6229,12 @@ func (o *consumer) checkPending() {
 			delete(o.pending, seq)
 			delete(o.rdc, seq)
 			o.removeFromRedeliverQueue(seq)
-			shouldUpdateState = true
-			// Check if we need to move ack floors.
-			if seq > o.asflr {
-				o.asflr = seq
-			}
-			if p.Sequence > o.adflr {
-				o.adflr = p.Sequence
+			o.moveAckFloor(p.Sequence, seq)
+			if o.node != nil {
+				// Replicate the removal of each stale delivery to the consumer followers.
+				o.updateAcks(p.Sequence, seq, _EMPTY_, true)
+			} else {
+				shouldUpdateState = true
 			}
 			continue
 		}
@@ -7042,6 +7052,8 @@ func deliveryFormsCycle(cfg *StreamConfig, deliverySubject string) bool {
 func (o *consumer) switchToEphemeral() {
 	o.mu.Lock()
 	o.cfg.Durable = _EMPTY_
+	// Recovered as a durable, so the ephemeral defaults weren't applied yet.
+	normalizeConsumerConfig(&o.cfg)
 	store, ok := o.store.(*consumerFileStore)
 	interest := o.acc.sl.HasInterest(o.cfg.DeliverSubject)
 	// Setup dthresh.
@@ -7196,9 +7208,12 @@ func (o *consumer) shouldStartMonitor() bool {
 	defer o.monitorMu.Unlock()
 
 	o.mu.Lock()
-	if o.inMonitor {
+	if o.closed || o.inMonitor {
 		o.mu.Unlock()
 		return false
+	}
+	if o.mqch == nil {
+		o.mqch = make(chan struct{})
 	}
 	o.inMonitor = true
 	o.mu.Unlock()
