@@ -1271,10 +1271,15 @@ func protoSnippet(start, max int, buf []byte) string {
 	return fmt.Sprintf("%q", buf[start:stop])
 }
 
-// Check if the length of buffer `arg` is over the max control line limit `mcl`.
-// If so, an error is sent to the client and the connection is closed.
-// The error ErrMaxControlLine is returned.
+// overMaxControlLineLimit sends ErrMaxControlLine and closes the connection
+// if arg exceeds the applicable limit.
 func (c *client) overMaxControlLineLimit(arg []byte, mcl int32) error {
+	opt := "max_control_line"
+	if c.state == CONNECT_ARG {
+		if cmcl := atomic.LoadInt32(&c.cmcl); cmcl > 0 {
+			mcl, opt = cmcl, "max_connect_control_line"
+		}
+	}
 	// Widen to int64 so mcl*16 cannot overflow for large configured values.
 	effective := int64(mcl)
 	if c.kind != CLIENT {
@@ -1286,8 +1291,8 @@ func (c *client) overMaxControlLineLimit(arg []byte, mcl int32) error {
 		effective *= 16
 	}
 	if int64(len(arg)) > effective {
-		err := NewErrorCtx(ErrMaxControlLine, "State %d, max_control_line %d, Buffer len %d (snip: %s...)",
-			c.state, int(mcl), len(c.argBuf), protoSnippet(0, MAX_CONTROL_LINE_SNIPPET_SIZE, arg))
+		err := NewErrorCtx(ErrMaxControlLine, "State %d, %s %d, Buffer len %d (snip: %s...)",
+			c.state, opt, int(mcl), len(c.argBuf), protoSnippet(0, MAX_CONTROL_LINE_SNIPPET_SIZE, arg))
 		c.sendErr(err.Error())
 		c.closeConnection(MaxControlLineExceeded)
 		return err

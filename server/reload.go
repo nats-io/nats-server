@@ -660,6 +660,23 @@ func (m *maxControlLineOption) Apply(server *Server) {
 	server.Noticef("Reloaded: max_control_line = %d", mcl)
 }
 
+// maxConnectControlLineOption implements the option interface for the
+// `max_connect_control_line` setting.
+type maxConnectControlLineOption struct {
+	noopOption
+	newValue int32
+}
+
+// Apply the setting by updating each client.
+func (m *maxConnectControlLineOption) Apply(server *Server) {
+	server.mu.Lock()
+	for _, client := range server.clients {
+		atomic.StoreInt32(&client.cmcl, m.newValue)
+	}
+	server.mu.Unlock()
+	server.Noticef("Reloaded: max_connect_control_line = %d", m.newValue)
+}
+
 // maxPayloadOption implements the option interface for the `max_payload`
 // setting.
 type maxPayloadOption struct {
@@ -1888,6 +1905,8 @@ func diffOptions(s *Server, oldOpts, newOpts *Options) ([]option, error) {
 			diffOpts = append(diffOpts, &portsFileDirOption{newValue: newValue.(string), oldValue: oldValue.(string)})
 		case "maxcontrolline":
 			diffOpts = append(diffOpts, &maxControlLineOption{newValue: newValue.(int32)})
+		case "maxconnectcontrolline":
+			diffOpts = append(diffOpts, &maxConnectControlLineOption{newValue: newValue.(int32)})
 		case "maxpayload":
 			diffOpts = append(diffOpts, &maxPayloadOption{newValue: newValue.(int32)})
 		case "pinginterval":

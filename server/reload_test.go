@@ -34,6 +34,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -4218,6 +4219,33 @@ func TestConfigReloadMaxControlLineWithClients(t *testing.T) {
 		t.Fatalf("Expected snapshot in client for mcl to be same as new opts.MaxControlLine, got %d vs %d",
 			mcl, opts.MaxControlLine)
 	}
+}
+
+func TestConfigReloadMaxConnectControlLine(t *testing.T) {
+	const listen = "listen: 127.0.0.1:-1"
+	conf := createConfFile(t, []byte(listen))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	longName := nats.Name(strings.Repeat("x", MAX_CONTROL_LINE_SIZE+100))
+	nc := natsConnect(t, s.ClientURL())
+	defer nc.Close()
+	cid, err := nc.GetClientID()
+	require_NoError(t, err)
+	c := s.getClient(cid)
+	require_NotNil(t, c)
+	require_Equal(t, atomic.LoadInt32(&c.cmcl), 0)
+
+	reloadUpdateConfig(t, s, conf, listen+"; max_connect_control_line: 8192")
+	require_Equal(t, atomic.LoadInt32(&c.cmcl), 8192)
+	require_Equal(t, atomic.LoadInt32(&c.mcl), MAX_CONTROL_LINE_SIZE)
+
+	natsConnect(t, s.ClientURL(), longName).Close()
+
+	reloadUpdateConfig(t, s, conf, listen)
+	require_Equal(t, atomic.LoadInt32(&c.cmcl), 0)
+	_, err = nats.Connect(s.ClientURL(), longName)
+	require_Error(t, err)
 }
 
 type testCustomAuth struct{}

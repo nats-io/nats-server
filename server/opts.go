@@ -469,6 +469,7 @@ type Options struct {
 	HTTPSPort                  int           `json:"https_port"`
 	AuthTimeout                float64       `json:"auth_timeout"`
 	MaxControlLine             int32         `json:"max_control_line"`
+	MaxConnectControlLine      int32         `json:"max_connect_control_line,omitempty"`
 	MaxPayload                 int32         `json:"max_payload"`
 	MaxPending                 int64         `json:"max_pending"`
 	NoFastProducerStall        bool          `json:"-"`
@@ -1380,6 +1381,14 @@ func (o *Options) processConfigFileLine(k string, v any, errors *[]error, warnin
 			return
 		}
 		o.MaxControlLine = int32(v.(int64))
+	case "max_connect_control_line":
+		limit := v.(int64)
+		if limit < 0 || limit > 1<<31-1 {
+			err := &configErr{tk, fmt.Sprintf("%s value is out of range", k)}
+			*errors = append(*errors, err)
+			return
+		}
+		o.MaxConnectControlLine = int32(limit)
 	case "max_payload":
 		if v.(int64) > 1<<31-1 {
 			err := &configErr{tk, fmt.Sprintf("%s value is too big", k)}

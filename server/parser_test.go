@@ -1039,6 +1039,44 @@ func TestMaxControlLine(t *testing.T) {
 	}
 }
 
+func TestMaxConnectControlLine(t *testing.T) {
+	connect := []byte(`CONNECT {"verbose":false,"name":"my-client"}` + "\r\n")
+	pub := []byte("PUB foo.bar.baz.quux 2\r\nok\r\n")
+
+	for _, test := range []struct {
+		name       string
+		mcl, cmcl  int32
+		connectErr bool
+	}{
+		{"default", 16, 0, true},
+		{"larger", 16, 64, false},
+		{"smaller", 64, 16, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			for _, split := range []int{0, 12, len(connect) - 3} {
+				t.Run(fmt.Sprintf("split-%d", split), func(t *testing.T) {
+					c := dummyClient()
+					c.setNoReconnect()
+					c.mcl, c.cmcl = test.mcl, test.cmcl
+
+					err := c.parse(connect[:split])
+					if err == nil {
+						err = c.parse(connect[split:])
+					}
+					if test.connectErr {
+						require_Error(t, err, ErrMaxControlLine)
+						return
+					}
+					require_NoError(t, err)
+					require_Equal(t, c.state, OP_START)
+
+					require_Error(t, c.parse(pub), ErrMaxControlLine)
+				})
+			}
+		})
+	}
+}
+
 func TestMaxControlLineNonClientUpperBound(t *testing.T) {
 	for _, test := range []struct {
 		name string

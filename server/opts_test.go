@@ -2651,6 +2651,23 @@ func TestLargeMaxControlLine(t *testing.T) {
 	}
 }
 
+func TestMaxConnectControlLineConfig(t *testing.T) {
+	confFileName := createConfFile(t, []byte(`
+		max_control_line = 1024
+		max_connect_control_line = 16384
+	`))
+	opts, err := ProcessConfigFile(confFileName)
+	require_NoError(t, err)
+	require_Equal(t, opts.MaxControlLine, 1024)
+	require_Equal(t, opts.MaxConnectControlLine, 16384)
+
+	for _, v := range []string{"-1", "3000000000"} {
+		confFileName = createConfFile(t, []byte("max_connect_control_line = "+v))
+		_, err = ProcessConfigFile(confFileName)
+		require_Error(t, err)
+	}
+}
+
 func TestLargeMaxPayload(t *testing.T) {
 	confFileName := createConfFile(t, []byte(`
 		max_payload = 3000000000
