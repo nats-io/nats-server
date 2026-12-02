@@ -14528,6 +14528,17 @@ func TestJetStreamClusterApplyMetaSnapshotRecreateDetection(t *testing.T) {
 			_, added := ru.updateConsumers[skey][ckey]
 			require_True(t, added)
 		})
+
+		t.Run("removal/"+test.name, func(t *testing.T) {
+			ru := &recoveryUpdates{
+				removeConsumers: make(map[string]map[string]*consumerAssignment),
+				updateConsumers: make(map[string]map[string]*consumerAssignment),
+			}
+			// A removal of an earlier consumer than the one we hold is stale, so isn't staged.
+			ru.removeConsumer(mkConsumer(test.nCreated, test.nGroup), mkConsumer(created, test.group))
+			_, removed := ru.removeConsumers[skey][ckey]
+			require_Equal(t, removed, !test.recreated)
+		})
 	}
 }
 
