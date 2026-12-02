@@ -15231,10 +15231,13 @@ func syncReplySubject() string {
 // API request. With js_api_reply_v2 enabled, it scopes the subject to the
 // requested API resource so leafnode permissions do not need to grant access
 // to every opaque $JSC.R reply.
-func (s *Server) infoReplySubject(domain, account, stream, consumer string) string {
-	if !s.getOpts().getFeatureFlag(FeatureFlagJsAPIReplyFormatV2) {
+func (s *Server) infoReplySubject(account, stream, consumer string) string {
+	opts := s.getOpts()
+	if !opts.getFeatureFlag(FeatureFlagJsAPIReplyFormatV2) {
 		return syncSubject("$JSC.R")
 	}
+	// Domain and account are of the requesting server, the remote account isn't known when sending.
+	domain := opts.JetStreamDomain
 	if domain == _EMPTY_ {
 		domain = "_"
 	}

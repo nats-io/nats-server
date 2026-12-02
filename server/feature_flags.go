@@ -47,6 +47,9 @@ var featureFlags = map[string]bool{
 	// - v1: $JSC.R.<uid>
 	// - v2: $JSC.R.<domain>.<account hash>.<stream name>.<consumer name>.<uid>
 	//
+	// Domain ("_" if unset) and account are the requesting server's, stream and
+	// consumer are the remote's. The remote account isn't known when sending.
+	//
 	// The reply subject is opaque to the remote API server, so this is safe to
 	// enable independently on the server issuing the request.
 	FeatureFlagJsAPIReplyFormatV2: true,
