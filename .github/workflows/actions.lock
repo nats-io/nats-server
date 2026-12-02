@@ -9,6 +9,7 @@ workflows:
         - 'actions/setup-go@v7.0.0'
         - 'coverallsapp/github-action@v2.3.8'
         - 'jandelgado/gcov2lcov-action@v1.2.0'
+    '.github/workflows/issue-template.yaml': []
     '.github/workflows/long-tests.yaml':
         - 'actions/checkout@v7.0.1'
         - 'actions/setup-go@v7.0.0'

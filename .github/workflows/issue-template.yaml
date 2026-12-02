@@ -1,0 +1,24 @@
+name: Issue Template
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    # Every issue template ends with this acknowledgment, the API and gh CLI skip templates.
+    if: >-
+      !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association) &&
+      !contains(github.event.issue.body, '- [X] I am a human being writing in my own words')
+
+    steps:
+      - name: Close issues not filed with a template
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.issue.number }}
+          REPO: ${{ github.repository }}
+          COMMENT: 'This issue has been automatically closed as it was not filed using an issue template. Please review the `CONTRIBUTING.md` guide and use a template: https://github.com/${{ github.repository }}/issues/new/choose'
+        run: gh issue close "$NUMBER" --repo "$REPO" --reason "not planned" --comment "$COMMENT"
