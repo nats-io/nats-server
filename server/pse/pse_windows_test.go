@@ -21,7 +21,9 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func checkValues(t *testing.T, pcpu, tPcpu float64, rss, tRss int64) {
@@ -117,5 +119,48 @@ func TestPSEmulationWinInitFailureClosesQuery(t *testing.T) {
 	if pcHandle != 0 {
 		pdhCloseQuery(pcHandle)
 		t.Fatal("Expected the query to be closed after initCounters failed")
+	}
+}
+
+func TestPSEmulationWinCPUAboveOneCore(t *testing.T) {
+	if runtime.NumCPU() < 2 {
+		t.Skip("needs at least 2 CPUs")
+	}
+	busy := min(runtime.NumCPU(), 4)
+
+	// Keep several cores busy while two samples are taken, each after the 2 second
+	// sample cache has expired, so the interval between them is busy throughout.
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < busy; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+			}
+		}()
+	}
+	defer func() {
+		close(done)
+		wg.Wait()
+	}()
+
+	var pcpu float64
+	var rss, vss int64
+	for i := 0; i < 2; i++ {
+		time.Sleep(2500 * time.Millisecond)
+		if err := ProcUsage(&pcpu, &rss, &vss); err != nil {
+			t.Fatalf("Error: %v", err)
+		}
+	}
+
+	// 100 is one core. Capping at 100 hides the rest of the load.
+	if pcpu <= 100 {
+		t.Fatalf("Expected CPU above 100%% with %d busy cores, got %f", busy, pcpu)
 	}
 }

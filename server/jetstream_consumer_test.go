@@ -544,7 +544,7 @@ func TestJetStreamConsumerActions(t *testing.T) {
 	}, ActionCreate, false)
 	require_NoError(t, err)
 
-	// Trying to create it again right away. Should error as it already exists (and hasn't been cleaned up yet)
+	// Create it again right away. Should be ok as the config is exactly the same.
 	_, err = mset.addConsumerWithAction(&ConsumerConfig{
 		Name:           "EPH",
 		FilterSubjects: []string{"one"},
@@ -552,7 +552,7 @@ func TestJetStreamConsumerActions(t *testing.T) {
 		DeliverPolicy:  DeliverAll,
 		AckWait:        time.Second * 30,
 	}, ActionCreate, false)
-	require_Error(t, err)
+	require_NoError(t, err)
 }
 
 func TestJetStreamConsumerActionsOnWorkQueuePolicyStream(t *testing.T) {
@@ -628,6 +628,20 @@ func TestJetStreamConsumerActionsOnWorkQueuePolicyStream(t *testing.T) {
 	if !IsNatsErr(err, JSConsumerWQConsumerNotUniqueErr) {
 		t.Errorf("want error %q, got %q", ApiErrors[JSConsumerWQConsumerNotUniqueErr], err)
 	}
+
+	t.Run("reject removing all filters while other consumers exist", func(t *testing.T) {
+		_, err := mset.addConsumerWithAction(&ConsumerConfig{
+			Durable:   "C4",
+			AckPolicy: AckExplicit,
+		}, ActionCreate, false)
+		require_Error(t, err, NewJSConsumerWQMultipleUnfilteredError())
+
+		_, err = mset.addConsumerWithAction(&ConsumerConfig{
+			Durable:   "C3",
+			AckPolicy: AckExplicit,
+		}, ActionUpdate, false)
+		require_Error(t, err, NewJSConsumerWQMultipleUnfilteredError())
+	})
 }
 
 func TestJetStreamConsumerActionsViaAPI(t *testing.T) {
@@ -717,7 +731,7 @@ func TestJetStreamConsumerActionsViaAPI(t *testing.T) {
 	err = json.Unmarshal(resp.Data, &ccResp)
 	require_NoError(t, err)
 
-	// re-create existing consumer - which should be an error.
+	// re-create existing consumer with the same config - which should be fine.
 	ccResp.Error = nil
 	request, err = json.Marshal(&CreateConsumerRequest{
 		Action: ActionCreate,
@@ -732,8 +746,8 @@ func TestJetStreamConsumerActionsViaAPI(t *testing.T) {
 	require_NoError(t, err)
 	err = json.Unmarshal(resp.Data, &ccResp)
 	require_NoError(t, err)
-	if ccResp.Error == nil {
-		t.Fatalf("expected err, got nil")
+	if ccResp.Error != nil {
+		t.Fatalf("expected nil, got %v", ccResp.Error)
 	}
 }
 
@@ -13544,6 +13558,113 @@ func TestJetStreamConsumerCheckRedeliveredUpdatesRdc(t *testing.T) {
 	require_Equal(t, rdcLen, 0)
 }
 
+func TestJetStreamConsumerDiscardOldCleanupIsReplicated(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name: "TEST", Subjects: []string{"foo"}, Replicas: 3,
+		Storage: nats.FileStorage, Retention: nats.WorkQueuePolicy,
+		Discard: nats.DiscardOld, MaxBytes: 120_000,
+	})
+	require_NoError(t, err)
+	sub, err := js.PullSubscribe("foo", "C", nats.BindStream("TEST"), nats.AckExplicit(), nats.AckWait(time.Second))
+	require_NoError(t, err)
+
+	for range 12 {
+		_, err := js.Publish("foo", make([]byte, 9_000))
+		require_NoError(t, err)
+	}
+	msgs, err := sub.Fetch(12, nats.MaxWait(time.Second))
+	require_NoError(t, err)
+	require_Len(t, len(msgs), 12)
+	checkDiscardOldPending(t, c, 12, SequencePair{})
+
+	// Force whole-block eviction while the first twelve deliveries are pending.
+	_, err = js.Publish("foo", make([]byte, 115_000))
+	require_NoError(t, err)
+	si, err := js.StreamInfo("TEST")
+	require_NoError(t, err)
+	require_Equal(t, si.State.FirstSeq, uint64(13))
+	msgs, err = sub.Fetch(1, nats.MaxWait(time.Second))
+	require_NoError(t, err)
+	require_Len(t, len(msgs), 1)
+	require_NoError(t, msgs[0].AckSync())
+	checkFor(t, 5*time.Second, 20*time.Millisecond, func() error {
+		si, err := js.StreamInfo("TEST")
+		if err != nil {
+			return err
+		}
+		if si.State.Msgs != 0 {
+			return fmt.Errorf("stream has %d messages, want 0", si.State.Msgs)
+		}
+		return nil
+	})
+	checkDiscardOldPending(t, c, 0, SequencePair{Consumer: 13, Stream: 13})
+}
+
+func TestJetStreamConsumerDiscardOldCleanupWithPendingGap(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name: "TEST", Subjects: []string{"foo.*"}, Replicas: 3,
+		Storage: nats.FileStorage, Retention: nats.WorkQueuePolicy,
+		Discard: nats.DiscardOld, MaxBytes: 120_000,
+	})
+	require_NoError(t, err)
+	sub, err := js.PullSubscribe("foo.match", "C", nats.BindStream("TEST"), nats.AckExplicit(), nats.AckWait(time.Second))
+	require_NoError(t, err)
+
+	payload := make([]byte, 9_000)
+	for seq := 1; seq <= 12; seq++ {
+		subject := "foo.skip"
+		switch seq {
+		case 1, 3, 5, 7, 9, 12:
+			subject = "foo.match"
+		}
+		_, err := js.Publish(subject, payload)
+		require_NoError(t, err)
+	}
+	msgs, err := sub.Fetch(6, nats.MaxWait(time.Second))
+	require_NoError(t, err)
+	require_Len(t, len(msgs), 6)
+	checkDiscardOldPending(t, c, 6, SequencePair{})
+
+	// Evict the first five deliveries, leaving stream sequence 12 (delivery 6) pending.
+	_, err = js.Publish("foo.skip", make([]byte, 108_000))
+	require_NoError(t, err)
+	si, err := js.StreamInfo("TEST")
+	require_NoError(t, err)
+	require_Equal(t, si.State.FirstSeq, uint64(12))
+	checkDiscardOldPending(t, c, 1, SequencePair{Consumer: 5, Stream: 11})
+}
+
+func checkDiscardOldPending(t *testing.T, c *cluster, want int, floor SequencePair) {
+	t.Helper()
+	checkFor(t, 5*time.Second, 20*time.Millisecond, func() error {
+		for _, s := range c.servers {
+			mset, err := s.globalAccount().lookupStream("TEST")
+			if err != nil {
+				return err
+			}
+			o := mset.lookupConsumer("C")
+			if o == nil {
+				return fmt.Errorf("consumer missing on %s", s.Name())
+			}
+			info := o.info()
+			if info.NumAckPending != want || info.AckFloor.Consumer != floor.Consumer || info.AckFloor.Stream != floor.Stream {
+				return fmt.Errorf("%s: pending=%d floor=(consumer=%d stream=%d), want %d (%+v)", s.Name(), info.NumAckPending, info.AckFloor.Consumer, info.AckFloor.Stream, want, floor)
+			}
+		}
+		return nil
+	})
+}
+
 func TestJetStreamConsumerPurgeCleanupIsReplicated(t *testing.T) {
 	c := createJetStreamClusterExplicit(t, "R3S", 3)
 	defer c.shutdown()
@@ -15140,4 +15261,157 @@ func TestJetStreamConsumerLookupNotBlockedByStreamLock(t *testing.T) {
 	ci, err := js.ConsumerInfo("TEST", "CONSUMER", nats.MaxWait(2*time.Second))
 	require_NoError(t, err)
 	require_Equal(t, ci.Name, "CONSUMER")
+}
+
+// A deliver-last-per-subject consumer snapshots the last sequence of each subject when it
+// is created. If some of those messages are removed before they are delivered, e.g. by a
+// purge of deleted KV keys, delivery must skip them rather than stalling on each one until
+// the next new message or heartbeat wakes the consumer.
+func TestJetStreamConsumerLastPerSubjectSkipsRemovedSkipListEntries(t *testing.T) {
+	for _, st := range []nats.StorageType{nats.FileStorage, nats.MemoryStorage} {
+		t.Run(st.String(), func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+
+			nc, js := jsClientConnect(t, s)
+			defer nc.Close()
+
+			_, err := js.AddStream(&nats.StreamConfig{
+				Name:              "KV",
+				Subjects:          []string{"kv.>"},
+				Storage:           st,
+				MaxMsgsPerSubject: 5,
+			})
+			require_NoError(t, err)
+
+			// Interleave kept and purged subjects so that purged entries sit between
+			// kept ones in the consumer's skip list.
+			const n = 20
+			for i := 0; i < n; i++ {
+				_, err = js.Publish(fmt.Sprintf("kv.keep.%d", i), []byte("ok"))
+				require_NoError(t, err)
+				_, err = js.Publish(fmt.Sprintf("kv.gone.%d", i), []byte("ok"))
+				require_NoError(t, err)
+			}
+
+			// A pull consumer delivers nothing until it is fetched from, so the skip
+			// list is built now and the purge below happens before any delivery.
+			_, err = js.AddConsumer("KV", &nats.ConsumerConfig{
+				Durable:       "C",
+				DeliverPolicy: nats.DeliverLastPerSubjectPolicy,
+				FilterSubject: "kv.>",
+				AckPolicy:     nats.AckNonePolicy,
+			})
+			require_NoError(t, err)
+
+			for i := 0; i < n; i++ {
+				require_NoError(t, js.PurgeStream("KV", &nats.StreamPurgeRequest{Subject: fmt.Sprintf("kv.gone.%d", i)}))
+			}
+
+			sub, err := js.PullSubscribe("kv.>", "C", nats.Bind("KV", "C"))
+			require_NoError(t, err)
+			defer sub.Unsubscribe()
+
+			// No new messages are published and the consumer has no heartbeat, so
+			// without skipping removed entries this fetch only returns the first one.
+			msgs, err := sub.Fetch(n, nats.MaxWait(2*time.Second))
+			require_NoError(t, err)
+			require_Len(t, len(msgs), n)
+			for i, m := range msgs {
+				require_Equal(t, m.Subject, fmt.Sprintf("kv.keep.%d", i))
+			}
+		})
+	}
+}
+
+// Like the test above, but with the skip list ending in removed entries, so it's exhausted
+// by skipping rather than by a delivery. The consumer must still move past the end of the
+// skip list and deliver new messages as normal.
+func TestJetStreamConsumerLastPerSubjectSkipListEndsInRemovedEntries(t *testing.T) {
+	for _, st := range []nats.StorageType{nats.FileStorage, nats.MemoryStorage} {
+		t.Run(st.String(), func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+
+			nc, js := jsClientConnect(t, s)
+			defer nc.Close()
+
+			_, err := js.AddStream(&nats.StreamConfig{
+				Name:              "KV",
+				Subjects:          []string{"kv.>"},
+				Storage:           st,
+				MaxMsgsPerSubject: 5,
+			})
+			require_NoError(t, err)
+
+			// The purged subjects are written last, so they're at the end of the skip list.
+			const keep, gone = 10, 5
+			for i := 0; i < keep; i++ {
+				_, err = js.Publish(fmt.Sprintf("kv.keep.%d", i), []byte("ok"))
+				require_NoError(t, err)
+			}
+			for i := 0; i < gone; i++ {
+				_, err = js.Publish(fmt.Sprintf("kv.gone.%d", i), []byte("ok"))
+				require_NoError(t, err)
+			}
+			si, err := js.StreamInfo("KV")
+			require_NoError(t, err)
+			lastSeq := si.State.LastSeq
+
+			_, err = js.AddConsumer("KV", &nats.ConsumerConfig{
+				Durable:       "C",
+				DeliverPolicy: nats.DeliverLastPerSubjectPolicy,
+				FilterSubject: "kv.>",
+				AckPolicy:     nats.AckNonePolicy,
+			})
+			require_NoError(t, err)
+
+			for i := 0; i < gone; i++ {
+				require_NoError(t, js.PurgeStream("KV", &nats.StreamPurgeRequest{Subject: fmt.Sprintf("kv.gone.%d", i)}))
+			}
+
+			sub, err := js.PullSubscribe("kv.>", "C", nats.Bind("KV", "C"))
+			require_NoError(t, err)
+			defer sub.Unsubscribe()
+
+			// Ask for one more than is left, so the request is still open when the consumer
+			// reaches the removed entries at the end of the skip list.
+			msgs, err := sub.Fetch(keep+1, nats.MaxWait(time.Second))
+			if err != nil && !errors.Is(err, nats.ErrTimeout) {
+				require_NoError(t, err)
+			}
+			require_Len(t, len(msgs), keep)
+			for i, m := range msgs {
+				require_Equal(t, m.Subject, fmt.Sprintf("kv.keep.%d", i))
+			}
+
+			// The skip list is used up and the consumer has moved past the last message
+			// that existed when it was created.
+			acc, err := s.lookupAccount(globalAccountName)
+			require_NoError(t, err)
+			mset, err := acc.lookupStream("KV")
+			require_NoError(t, err)
+			o := mset.lookupConsumer("C")
+			require_NotNil(t, o)
+			checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+				o.mu.RLock()
+				defer o.mu.RUnlock()
+				if o.hasSkipListPending() {
+					return fmt.Errorf("skip list still has %d entries", len(o.lss.seqs))
+				}
+				if o.sseq != lastSeq+1 {
+					return fmt.Errorf("expected sseq %d, got %d", lastSeq+1, o.sseq)
+				}
+				return nil
+			})
+
+			// The next publish is delivered.
+			_, err = js.Publish("kv.new", []byte("ok"))
+			require_NoError(t, err)
+			msgs, err = sub.Fetch(1, nats.MaxWait(2*time.Second))
+			require_NoError(t, err)
+			require_Len(t, len(msgs), 1)
+			require_Equal(t, msgs[0].Subject, "kv.new")
+		})
+	}
 }

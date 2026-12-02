@@ -2176,12 +2176,19 @@ func (jsa *jsAccount) remoteUpdateUsage(sub *subscription, c *client, _ *Account
 		return
 	}
 
-	// Capture the meta group before the usage lock so we do not invert lock ordering.
-	meta := jsa.js.getMetaGroup()
 	jsa.usageMu.Lock()
 	defer jsa.usageMu.Unlock()
 
+	var meta RaftNode
 	rUsage, ok := jsa.rusage[rnode]
+	if !ok {
+		// Capture the meta group without the usage lock so we do not invert lock ordering.
+		// Only new entries need it, steady-state updates must not wait on the JetStream lock.
+		jsa.usageMu.Unlock()
+		meta = jsa.js.getMetaGroup()
+		jsa.usageMu.Lock()
+		rUsage, ok = jsa.rusage[rnode]
+	}
 	if !ok {
 		// Once a server has been removed from the meta group, a usage update that
 		// was already in flight must not recreate its remote usage entry. Only do

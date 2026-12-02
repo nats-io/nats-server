@@ -52,6 +52,53 @@ import (
 	"github.com/nats-io/nuid"
 )
 
+func TestJetStreamEncryptedWorkQueueWindowsStall(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("requires Windows file sharing semantics")
+	}
+
+	opts := DefaultTestOptions
+	opts.Port = -1
+	opts.JetStream = true
+	opts.StoreDir = t.TempDir()
+	opts.JetStreamKey = "test-key"
+	opts.JetStreamCipher = AES
+	opts.SyncInterval = 5 * time.Millisecond
+	s := RunServer(&opts)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name: "WQ", Subjects: []string{"wq"},
+		Storage: nats.FileStorage, Retention: nats.WorkQueuePolicy,
+	})
+	require_NoError(t, err)
+	_, err = js.AddConsumer("WQ", &nats.ConsumerConfig{
+		Durable: "C", AckPolicy: nats.AckExplicitPolicy,
+	})
+	require_NoError(t, err)
+	sub, err := js.PullSubscribe("wq", "C", nats.Bind("WQ", "C"))
+	require_NoError(t, err)
+
+	mset, err := s.GlobalAccount().lookupStream("WQ")
+	require_NoError(t, err)
+	fs := mset.store.(*fileStore)
+	for i := 0; i < 1000; i++ {
+		_, err = js.Publish("wq", []byte("message"), nats.AckWait(3*time.Second))
+		require_NoError(t, err)
+		msgs, err := sub.Fetch(1, nats.MaxWait(3*time.Second))
+		require_NoError(t, err)
+		require_Equal(t, len(msgs), 1)
+		// AckSync is the legacy client's double ACK (wait for the server's ACK).
+		require_NoError(t, msgs[0].AckSync(nats.AckWait(3*time.Second)))
+		fs.mu.RLock()
+		werr := fs.werr
+		fs.mu.RUnlock()
+		require_NoError(t, werr)
+	}
+}
+
 func TestJetStreamLameDuckGracePeriod(t *testing.T) {
 	o := DefaultOptions()
 	o.Cluster = ClusterOpts{}
@@ -24234,7 +24281,7 @@ func TestJetStreamInvalidConfigValues(t *testing.T) {
 			name:         "inactive_threshold",
 			setValue:     func(value int) { ccfg.InactiveThreshold = time.Duration(value) },
 			getValue:     func() int { return int(ccfg.InactiveThreshold) },
-			defaultValue: 0,
+			defaultValue: int(JsDeleteWaitTimeDefault),
 		},
 		{
 			name:         "priority_timeout",
@@ -25157,7 +25204,7 @@ func TestJetStreamScheduledMessageNotDeactivated(t *testing.T) {
 	}
 }
 
-func TestJetStreamScheduledMessageDeliveryPreservesTargetSchedule(t *testing.T) {
+func TestJetStreamScheduledMessageDeliveryReplacesTargetSchedule(t *testing.T) {
 	for _, storageType := range []StorageType{FileStorage, MemoryStorage} {
 		t.Run(storageType.String(), func(t *testing.T) {
 			s := RunBasicJetStreamServer(t)
@@ -25185,26 +25232,29 @@ func TestJetStreamScheduledMessageDeliveryPreservesTargetSchedule(t *testing.T) 
 			_, err = js.PublishMsg(mA)
 			require_NoError(t, err)
 
-			// Independent schedule on foo.B fires later and delivers onto foo.C.
-			// Storing the fired delivery from foo.A onto foo.B must not tear
-			// down foo.B's own schedule.
+			// Schedule on foo.B would fire later and deliver onto foo.C.
 			mB := nats.NewMsg("foo.B")
 			mB.Header.Set("Nats-Schedule", delay(2*time.Second))
 			mB.Header.Set("Nats-Schedule-Target", "foo.C")
 			_, err = js.PublishMsg(mB)
 			require_NoError(t, err)
+			firesAt := time.Now().Add(2 * time.Second)
 
-			// Wait for the foo.A schedule to fire onto foo.B.
+			// Wait for the foo.A schedule to deliver onto foo.B.
 			checkFor(t, 2*time.Second, 200*time.Millisecond, func() error {
-				_, err = js.GetLastMsg("TEST", "foo.B")
-				return err
+				rsm, err := js.GetLastMsg("TEST", "foo.B")
+				if err != nil {
+					return err
+				} else if scheduler := rsm.Header.Get(JSScheduler); scheduler != "foo.A" {
+					return fmt.Errorf("expected delivery from foo.A, got scheduler %q", scheduler)
+				}
+				return nil
 			})
 
-			// foo.B's schedule must still fire onto foo.C.
-			checkFor(t, 4*time.Second, 200*time.Millisecond, func() error {
-				_, err = js.GetLastMsg("TEST", "foo.C")
-				return err
-			})
+			// The delivery is now the last message on foo.B, so it replaced foo.B's schedule.
+			time.Sleep(time.Until(firesAt.Add(time.Second)))
+			_, err = js.GetLastMsg("TEST", "foo.C")
+			require_Error(t, err, nats.ErrMsgNotFound)
 		})
 	}
 }
@@ -27334,51 +27384,59 @@ func TestJetStreamSourceConsumerUsesScopedAPIReplySubject(t *testing.T) {
 		{"mirror", "consumer create", false, ""},
 		{"mirror", "consumer reset", true, "MIRROR_CONSUMER"},
 	} {
-		t.Run(test.kind+"/"+test.name, func(t *testing.T) {
-			s := RunBasicJetStreamServer(t)
-			defer s.Shutdown()
+		for _, domain := range []string{"LEAF", _EMPTY_} {
+			t.Run(fmt.Sprintf("%s/%s/domain=%q", test.kind, test.name, domain), func(t *testing.T) {
+				s := RunBasicJetStreamServer(t)
+				defer s.Shutdown()
 
-			o := *s.getOpts()
-			o.FeatureFlags = map[string]bool{FeatureFlagJsAPIReplyFormatV2: true}
-			s.setOpts(&o)
+				o := *s.getOpts()
+				o.FeatureFlags = map[string]bool{FeatureFlagJsAPIReplyFormatV2: true}
+				o.JetStreamDomain = domain
+				s.setOpts(&o)
 
-			nc, _ := jsClientConnect(t, s)
-			defer nc.Close()
+				nc, _ := jsClientConnect(t, s)
+				defer nc.Close()
 
-			const apiPrefix = "$JS.CLOUD.API"
-			reqCh := make(chan *nats.Msg, 1)
-			_, err := nc.Subscribe(apiPrefix+".CONSUMER.>", func(m *nats.Msg) { reqCh <- m })
-			require_NoError(t, err)
-			require_NoError(t, nc.Flush())
+				const apiPrefix = "$JS.CLOUD.API"
+				reqCh := make(chan *nats.Msg, 1)
+				_, err := nc.Subscribe(apiPrefix+".CONSUMER.>", func(m *nats.Msg) { reqCh <- m })
+				require_NoError(t, err)
+				require_NoError(t, nc.Flush())
 
-			source := &StreamSource{
-				Name:     "ORIGIN",
-				External: &ExternalStream{ApiPrefix: apiPrefix},
-			}
-			if test.durable {
-				source.Consumer = &StreamConsumerSource{Name: test.consumer, DeliverSubject: "sync"}
-			}
-			cfg := &StreamConfig{Name: "SOURCE", Storage: MemoryStorage}
-			if test.kind == "mirror" {
-				cfg.Mirror = source
-			} else {
-				cfg.Sources = []*StreamSource{source}
-			}
-			addStream(t, nc, cfg)
+				source := &StreamSource{
+					Name:     "ORIGIN",
+					External: &ExternalStream{ApiPrefix: apiPrefix},
+				}
+				if test.durable {
+					source.Consumer = &StreamConsumerSource{Name: test.consumer, DeliverSubject: "sync"}
+				}
+				cfg := &StreamConfig{Name: "SOURCE", Storage: MemoryStorage}
+				if test.kind == "mirror" {
+					cfg.Mirror = source
+				} else {
+					cfg.Sources = []*StreamSource{source}
+				}
+				addStream(t, nc, cfg)
 
-			req := require_ChanRead(t, reqCh, time.Second)
-			consumer := test.consumer
-			if !test.durable {
-				var ccr CreateConsumerRequest
-				require_NoError(t, json.Unmarshal(req.Data, &ccr))
-				consumer = ccr.Config.Name
-			}
-			prefix := fmt.Sprintf("$JSC.R.CLOUD.%s.ORIGIN.%s.", getHash(globalAccountName), consumer)
-			if !strings.HasPrefix(req.Reply, prefix) {
-				t.Fatalf("expected scoped reply prefix %q, got %q", prefix, req.Reply)
-			}
-			require_Equal(t, len(strings.Split(req.Reply, ".")), 7)
-		})
+				req := require_ChanRead(t, reqCh, time.Second)
+				consumer := test.consumer
+				if !test.durable {
+					var ccr CreateConsumerRequest
+					require_NoError(t, json.Unmarshal(req.Data, &ccr))
+					consumer = ccr.Config.Name
+				}
+				// Domain is of the requesting server, not the remote one.
+				dtok := domain
+				if dtok == _EMPTY_ {
+					dtok = "_"
+				}
+				prefix := fmt.Sprintf("$JSC.R.%s.%s.ORIGIN.%s.", dtok, getHash(globalAccountName), consumer)
+				if !strings.HasPrefix(req.Reply, prefix) {
+					t.Fatalf("expected scoped reply prefix %q, got %q", prefix, req.Reply)
+				}
+				require_Equal(t, len(strings.Split(req.Reply, ".")), 7)
+			})
+		}
 	}
 }
 
