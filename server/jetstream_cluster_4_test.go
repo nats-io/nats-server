@@ -13121,3 +13121,152 @@ func TestJetStreamClusterR1StreamWriteErrFailsHealthz(t *testing.T) {
 	require_Equal(t, hs.StatusCode, 503)
 	require_Contains(t, hs.Error, "'$G > TEST'", "stream write error", "mock write error")
 }
+
+func TestJetStreamClusterRemoteUsageNoMetaLockWait(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Replicas: 3, Storage: nats.MemoryStorage})
+	require_NoError(t, err)
+	sl := c.streamLeader(globalAccountName, "TEST")
+
+	// Wait for the remote usage entries to exist, so updates are steady-state.
+	_, err = js.Publish("foo", nil)
+	require_NoError(t, err)
+	jsa := sl.getJetStream().lookupAccount(sl.globalAccount())
+	require_NotNil(t, jsa)
+	checkFor(t, 5*time.Second, 100*time.Millisecond, func() error {
+		jsa.usageMu.RLock()
+		defer jsa.usageMu.RUnlock()
+		if n := len(jsa.rusage); n != len(c.servers)-1 {
+			return fmt.Errorf("expected %d remote usage entries, got %d", len(c.servers)-1, n)
+		}
+		return nil
+	})
+
+	// Hold the JetStream lock on the stream leader, usage updates read on the routes must not wait on it.
+	const ackWait = 2 * time.Second
+	sjs := sl.getJetStream()
+	sjs.mu.Lock()
+	released := make(chan struct{})
+	go func() {
+		defer close(released)
+		time.Sleep(usageTick + ackWait + time.Second)
+		sjs.mu.Unlock()
+	}()
+	defer func() { <-released }()
+
+	// After a usage update came in over the routes, Raft traffic on them must still be read.
+	time.Sleep(usageTick + 500*time.Millisecond)
+	_, err = js.Publish("foo", nil, nats.AckWait(ackWait))
+	require_NoError(t, err)
+}
+
+func TestJetStreamClusterConsumerUpdateNoJSLock(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo.>"}, Replicas: 3})
+	require_NoError(t, err)
+
+	// Paused, since applying a pause used to write to the config.
+	pause := time.Now().Add(time.Hour)
+	cfg := ConsumerConfig{Name: "CONSUMER", AckPolicy: AckExplicit, FilterSubject: "foo.a", PauseUntil: &pause}
+	jsTestPause_CreateOrUpdateConsumer(t, nc, ActionCreate, "TEST", cfg)
+
+	// Updates don't hold the JS lock, so -race reports if they write to the configs read here.
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	for _, s := range c.servers {
+		sjs := s.getJetStream()
+		wg.Go(func() {
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				sjs.mu.RLock()
+				if ca := sjs.consumerAssignment(globalAccountName, "TEST", "CONSUMER"); ca != nil {
+					_, _ = json.Marshal(ca.Config)
+				}
+				sjs.mu.RUnlock()
+			}
+		})
+	}
+	// The response is only sent once the update is applied.
+	cfg.FilterSubject = "foo.b"
+	jsTestPause_CreateOrUpdateConsumer(t, nc, ActionUpdate, "TEST", cfg)
+	close(done)
+	wg.Wait()
+}
+
+func TestJetStreamClusterConsumerAssignmentNormalizedOnApply(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Replicas: 3})
+	require_NoError(t, err)
+	pause := time.Now().Add(time.Hour).UTC()
+	jsTestPause_CreateOrUpdateConsumer(t, nc, ActionCreate, "TEST", ConsumerConfig{Name: "CONSUMER", PauseUntil: &pause})
+
+	// Re-propose the assignment like an older meta leader would, without the ephemeral
+	// inactive threshold and with a non-UTC pause.
+	mjs := c.leader().getJetStream()
+	mjs.mu.Lock()
+	var nca *consumerAssignment
+	if ca := mjs.consumerAssignment(globalAccountName, "TEST", "CONSUMER"); ca != nil {
+		nca = ca.copyGroup()
+	}
+	cc := mjs.cluster
+	meta, term := cc.meta, cc.term
+	mjs.mu.Unlock()
+	require_NotNil(t, nca)
+
+	ncfg := *nca.Config
+	npause := pause.In(time.FixedZone("UTC+1", 3600))
+	ncfg.Description, ncfg.InactiveThreshold, ncfg.PauseUntil = "old", 0, &npause
+	nca.Config = &ncfg
+	require_NoError(t, meta.Propose(term, encodeAddConsumerAssignment(nca)))
+
+	checkFor(t, 2*time.Second, 50*time.Millisecond, func() error {
+		for _, s := range c.servers {
+			sjs := s.getJetStream()
+			sjs.mu.RLock()
+			var ccfg ConsumerConfig
+			if ca := sjs.consumerAssignment(globalAccountName, "TEST", "CONSUMER"); ca != nil {
+				ccfg = *ca.Config
+			}
+			sjs.mu.RUnlock()
+			if ccfg.Description != "old" {
+				return fmt.Errorf("re-proposed assignment not applied on %s", s)
+			}
+			if ccfg.InactiveThreshold != JsDeleteWaitTimeDefault {
+				return fmt.Errorf("expected inactive threshold %v on %s, got %v", JsDeleteWaitTimeDefault, s, ccfg.InactiveThreshold)
+			}
+			if ccfg.PauseUntil == nil || ccfg.PauseUntil.Location() != time.UTC {
+				return fmt.Errorf("expected pause in UTC on %s, got %v", s, ccfg.PauseUntil)
+			}
+			// The server running the consumer must have the same config, so it isn't updated again.
+			mset, err := s.globalAccount().lookupStream("TEST")
+			if err != nil {
+				return err
+			}
+			if o := mset.lookupConsumer("CONSUMER"); o != nil {
+				if ocfg := o.config(); !reflect.DeepEqual(&ocfg, &ccfg) {
+					return fmt.Errorf("consumer assignment config differs from consumer config on %s", s)
+				}
+			}
+		}
+		return nil
+	})
+}
