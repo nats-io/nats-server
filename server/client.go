@@ -3444,7 +3444,7 @@ func (c *client) addShadowSub(sub *subscription, ime *ime) (*subscription, error
 		// this function already takes care of not sending to a spoke leafnode since
 		// the `nsub` here is already from a spoke leafnode, but to be explicit, we
 		// use this version that updates only leafnodes that connect to this server.
-		im.acc.updateLeafNodesEx(&nsub, 1, true)
+		im.acc.updateLeafNodesEx(&nsub, 1, true, nil)
 	}
 
 	return &nsub, nil
@@ -3601,7 +3601,7 @@ func (c *client) unsubscribe(acc *Account, sub *subscription, force, remove bool
 		if updateRoute {
 			c.srv.updateRemoteSubscription(nsub.im.acc, nsub, -1)
 		} else if isSpokeLeaf {
-			nsub.im.acc.updateLeafNodesEx(nsub, -1, true)
+			nsub.im.acc.updateLeafNodesEx(nsub, -1, true, nil)
 		}
 	}
 

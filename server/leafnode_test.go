@@ -15234,8 +15234,9 @@ func TestLeafNodeInterestLeakOnGatewayClose(t *testing.T) {
 	// down, where its re-created subscriptions would be real interest.
 	ncb := natsConnect(t, b.ClientURL(), nats.NoReconnect())
 	defer ncb.Close()
+	var last *nats.Subscription
 	for i := range numSubjects {
-		natsSubSync(t, ncb, fmt.Sprintf("foo.%d", i))
+		last = natsSubSync(t, ncb, fmt.Sprintf("foo.%d", i))
 		natsQueueSubSync(t, ncb, fmt.Sprintf("bar.%d", i), "workers")
 	}
 	natsFlush(t, ncb)
@@ -15248,6 +15249,11 @@ func TestLeafNodeInterestLeakOnGatewayClose(t *testing.T) {
 	}
 	natsFlush(t, nca)
 	checkFor(t, 5*time.Second, 25*time.Millisecond, func() error { return checkInterest(true) })
+
+	// A single RS- from the gateway must reach the leafnode on its own.
+	natsUnsub(t, last)
+	natsFlush(t, ncb)
+	checkSubNoInterest(t, ln, globalAccountName, last.Subject, time.Second)
 
 	b.Shutdown()
 	waitForOutboundGateways(t, a, 0, 2*time.Second)

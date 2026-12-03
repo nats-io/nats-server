@@ -1831,7 +1831,7 @@ func (s *Server) removeRemoteGatewayConnection(c *client) {
 			for key, sub := range subs {
 				// The key is "<account> <subject>[ <queue>]".
 				if accName, _, ok := strings.Cut(key, " "); ok {
-					s.updateInterestForAccountOnGateway(accName, sub, -1)
+					s.updateInterestForAccountOnGateway(accName, sub, -1, nil)
 				}
 			}
 		}
@@ -1957,7 +1957,7 @@ func (c *client) processGatewayRUnsub(arg []byte) error {
 	// If callUpdate is true, srv and sub will be not nil.
 	defer func() {
 		if callUpdate {
-			srv.updateInterestForAccountOnGateway(accName, sub, -1)
+			srv.updateInterestForAccountOnGateway(accName, sub, -1, c)
 		}
 	}()
 
@@ -2067,7 +2067,7 @@ func (c *client) processGatewayRSub(arg []byte) error {
 	// If callUpdate is true, srv and sub will be not nil.
 	defer func() {
 		if callUpdate {
-			srv.updateInterestForAccountOnGateway(string(accName), sub, 1)
+			srv.updateInterestForAccountOnGateway(string(accName), sub, 1, c)
 		}
 	}()
 
