@@ -2743,6 +2743,27 @@ func TestFlushOutboundPartialWriteKeepsPoolBufferCapacity(t *testing.T) {
 	}
 }
 
+func TestFlushOutboundRouteSlowConsumerCountedOnce(t *testing.T) {
+	opts := DefaultOptions()
+	s := &Server{opts: opts}
+
+	fakeConn := &testConnPartialWriteTimeout{maxWrite: 10}
+	c := &client{srv: s, kind: ROUTER, nc: fakeConn}
+	c.initClient()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	// Each flush times out after a partial write, the route stays a slow consumer.
+	c.queueOutbound(make([]byte, 100))
+	for range 2 {
+		c.flushOutbound()
+	}
+	require_False(t, c.isClosed())
+	require_Equal(t, atomic.LoadInt64(&s.slowConsumers), 1)
+	require_Equal(t, s.scStats.routes.Load(), 1)
+}
+
 type captureNoticeLogger struct {
 	DummyLogger
 	notices []string

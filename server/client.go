@@ -2048,8 +2048,12 @@ func (c *client) handleWriteTimeout(written, attempted int64, numChunks int) boo
 		scState = "State"
 	}
 
-	// Aggregate slow consumers.
-	atomic.AddInt64(&c.srv.slowConsumers, 1)
+	// Aggregate slow consumers, a route only counts each Slow Consumer event once.
+	var count int64
+	if c.kind != ROUTER || !alreadySC {
+		count = 1
+	}
+	atomic.AddInt64(&c.srv.slowConsumers, count)
 	switch c.kind {
 	case CLIENT:
 		c.srv.scStats.clients.Add(1)
@@ -2065,7 +2069,7 @@ func (c *client) handleWriteTimeout(written, attempted int64, numChunks int) boo
 	}
 	if c.acc != nil {
 		c.acc.stats.Lock()
-		c.acc.stats.slowConsumers++
+		c.acc.stats.slowConsumers += count
 		c.acc.stats.Unlock()
 	}
 	c.Noticef("Slow Consumer %s: WriteDeadline of %v exceeded with %d chunks of %d total bytes.",
