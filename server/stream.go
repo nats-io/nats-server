@@ -7472,10 +7472,15 @@ func (mset *stream) processJetStreamMsgWithBatch(subject, reply string, hdr, msg
 			return err
 		}
 
-		switch err {
-		case ErrMaxMsgs, ErrMaxBytes, ErrMaxMsgsPerSubject, ErrMsgTooLarge:
+		switch {
+		case err == ErrMaxMsgs, err == ErrMaxBytes, err == ErrMaxMsgsPerSubject, err == ErrMsgTooLarge:
 			s.RateLimitDebugf("JetStream failed to store a msg on stream '%s > %s': %v", accName, name, err)
-		case ErrStoreClosed:
+		case err == ErrStoreClosed:
+		case isTransientWriteError(err):
+			s.RateLimitWarnf("JetStream transient error storing msg on stream '%s > %s': %v", accName, name, err)
+			if isClustered {
+				return err
+			}
 		default:
 			// We don't want to respond back to the user, and definitely not up CLFS either.
 			// This was likely an IO issue, so only log and return the error. This will stop
@@ -9842,8 +9847,8 @@ func (mset *stream) setWriteErrLocked(err error) {
 	if mset.werr != nil {
 		return
 	}
-	// Ignore non-write errors.
-	if err == ErrStoreClosed {
+	// Ignore non-write and transient OS resource errors.
+	if err == ErrStoreClosed || isTransientWriteError(err) {
 		return
 	}
 	mset.srv.Errorf("JetStream stream '%s > %s' critical write error: %v", mset.acc.Name, mset.cfg.Name, err)

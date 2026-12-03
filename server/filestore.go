@@ -281,7 +281,8 @@ type msgBlock struct {
 	schedules   uint64 // How many msgs have schedules?
 
 	// Used to mock write failures.
-	mockWriteErr bool
+	mockWriteErr   bool
+	mockWriteErrFn func() error
 }
 
 // Write through caching layer that is also used on loading messages.
@@ -5442,7 +5443,7 @@ func (fs *fileStore) newMsgBlockForWrite() (*msgBlock, error) {
 			return nil, err
 		}
 		_ = mb.dirtyCloseWithRemove(true)
-		return nil, fmt.Errorf("Error creating msg block file: %v", err)
+		return nil, fmt.Errorf("Error creating msg block file: %w", err)
 	}
 	mb.mfd = mfd
 
@@ -5772,6 +5773,10 @@ func (fs *fileStore) setWriteErr(err error) {
 			"err":   err,
 			"stack": string(debug.Stack()),
 		})
+		return
+	}
+	if isTransientWriteError(err) {
+		fs.rateLimitWarn("Transient write error: %v", err)
 		return
 	}
 	fs.error("Critical write error: %v", err)
@@ -7895,7 +7900,7 @@ func (mb *msgBlock) enableForWriting(fip bool) error {
 	mfd, err := os.OpenFile(mb.mfn, os.O_CREATE|os.O_RDWR, defaultFilePerms)
 	mb.fs.dios.release()
 	if err != nil {
-		return fmt.Errorf("error opening msg block file [%q]: %v", mb.mfn, err)
+		return fmt.Errorf("error opening msg block file [%q]: %w", mb.mfn, err)
 	}
 	mb.mfd = mfd
 
@@ -7949,6 +7954,9 @@ func (mb *msgBlock) writeMsgRecordLocked(rl, seq uint64, subj string, mhdr, msg 
 					"err":      rerr,
 					"stack":    string(debug.Stack()),
 				})
+				return
+			}
+			if isTransientWriteError(rerr) {
 				return
 			}
 			mb.werr = rerr
@@ -8102,12 +8110,24 @@ func (mb *msgBlock) writeMsgRecordLocked(rl, seq uint64, subj string, mhdr, msg 
 	// If we should be flushing, or had a write error, do so here.
 	if flush && mb.fs.fip {
 		ld, err := mb.flushPendingMsgsLocked()
+		if err != nil {
+			if isTransientWriteError(err) {
+				if mb.msgs == 0 && seq&tbit == 0 {
+					s := seq &^ ebit
+					atomic.StoreUint64(&mb.first.seq, s)
+					mb.first.ts = 0
+					atomic.StoreUint64(&mb.last.seq, s-1)
+					mb.last.ts = 0
+				}
+			} else if ld != nil {
+				// We have the mb lock here, this needs the mb locks so do in its own go routine.
+				go mb.fs.rebuildState(ld)
+			}
+			return err
+		}
 		if ld != nil {
 			// We have the mb lock here, this needs the mb locks so do in its own go routine.
 			go mb.fs.rebuildState(ld)
-		}
-		if err != nil {
-			return err
 		}
 	} else if kick {
 		// Kick the flusher here.
@@ -9055,6 +9075,11 @@ func (mb *msgBlock) flushPendingMsgs() error {
 // Lock should held.
 func (mb *msgBlock) writeAt(buf []byte, woff int64) (int, error) {
 	// Used to mock write failures.
+	if mb.mockWriteErrFn != nil {
+		if err := mb.mockWriteErrFn(); err != nil {
+			return 0, err
+		}
+	}
 	if mb.mockWriteErr {
 		// Reset on trip.
 		mb.mockWriteErr = false
@@ -9064,6 +9089,29 @@ func (mb *msgBlock) writeAt(buf []byte, woff int64) (int, error) {
 	n, err := mb.mfd.WriteAt(buf, woff)
 	mb.fs.dios.release()
 	return n, err
+}
+
+// Write function for actual data with bounded retries on transient OS resource errors.
+// mb.mfd should not be nil.
+// Lock should be held.
+func (mb *msgBlock) writeAtWithRetry(buf []byte, woff int64) (int, error) {
+	const maxAttempts = 4
+	backoff := 10 * time.Millisecond
+	var written int
+	for attempt := 1; ; attempt++ {
+		n, err := mb.writeAt(buf, woff)
+		written += n
+		if err == nil || !isTransientWriteError(err) || attempt >= maxAttempts {
+			return written, err
+		}
+		buf = buf[n:]
+		woff += int64(n)
+		if len(buf) == 0 {
+			return written, nil
+		}
+		time.Sleep(backoff)
+		backoff *= 2
+	}
 }
 
 // flushPendingMsgsLocked writes out any messages for this message block.
@@ -9114,11 +9162,15 @@ func (mb *msgBlock) flushPendingMsgsLocked() (*LostStreamData, error) {
 
 	// Append new data to the message block file.
 	for lbb := lob; lbb > 0; lbb = len(buf) {
-		n, err := mb.writeAt(buf, wp)
+		n, err := mb.writeAtWithRetry(buf, wp)
 		if err != nil {
 			// Ignore the errors here, we'll try reloading just to figure out and return the lost data if we can.
 			_ = mb.dirtyCloseWithRemove(false)
 			ld, _, _ := mb.rebuildStateLocked()
+			if isTransientWriteError(err) {
+				mb.fs.rateLimitWarn("Transient write error on msg block [%d]: %v", mb.index, err)
+				return ld, err
+			}
 			mb.werr = err
 			assert.Unreachable("Filestore msg block encountered flush error", map[string]any{
 				"name":     mb.fs.cfg.Name,
@@ -9144,6 +9196,11 @@ func (mb *msgBlock) flushPendingMsgsLocked() (*LostStreamData, error) {
 	// Check if we are in sync always mode.
 	if mb.fs.syncAlways.Load() {
 		if err = mb.mfd.Sync(); err != nil {
+			if isTransientWriteError(err) {
+				mb.needSync = true
+				mb.fs.rateLimitWarn("Transient sync error on msg block [%d]: %v", mb.index, err)
+				return nil, err
+			}
 			mb.werr = err
 			assert.Unreachable("Filestore msg block encountered sync error", map[string]any{
 				"name":     mb.fs.cfg.Name,

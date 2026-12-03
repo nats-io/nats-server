@@ -38,6 +38,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -29916,4 +29917,183 @@ func TestJetStreamDirectGetGenHeader(t *testing.T) {
 		// The stored header must not be modified.
 		require_Equal(t, string(hdr), string(orig))
 	}
+}
+
+func TestJetStreamR1TransientWriteErrorRecovery(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("requires Windows ERROR_NO_SYSTEM_RESOURCES semantics")
+	}
+
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:     "TEST",
+		Subjects: []string{"foo"},
+		Storage:  nats.FileStorage,
+		Replicas: 1,
+	})
+	require_NoError(t, err)
+
+	_, err = js.Publish("foo", []byte("before"))
+	require_NoError(t, err)
+
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+
+	fs := mset.store.(*fileStore)
+	fs.mu.RLock()
+	lmb := fs.lmb
+	fs.mu.RUnlock()
+	require_NotNil(t, lmb)
+
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		if lmb.pendingWriteSize() != 0 {
+			return fmt.Errorf("initial message still pending flush")
+		}
+		return nil
+	})
+
+	var attempts atomic.Int32
+	lmb.mu.Lock()
+	lmb.mockWriteErrFn = func() error {
+		if attempts.Add(1) <= 2 {
+			return &os.PathError{
+				Op:   "write",
+				Path: lmb.mfn,
+				Err:  syscall.Errno(1450),
+			}
+		}
+		return nil
+	}
+	lmb.mu.Unlock()
+
+	_, err = js.Publish("foo", []byte("during-transient-error"))
+	require_NoError(t, err)
+
+	checkFor(t, 5*time.Second, 20*time.Millisecond, func() error {
+		if attempts.Load() != 3 {
+			return fmt.Errorf("expected 3 WriteAt attempts (2 failures + 1 retry), got %d", attempts.Load())
+		}
+		if lmb.pendingWriteSize() != 0 {
+			return fmt.Errorf("expected pending writes to drain")
+		}
+		return nil
+	})
+
+	// After the mocked transient error clears, future publishes must succeed rather than time out.
+	_, err = js.Publish("foo", []byte("after-recovery"), nats.AckWait(250*time.Millisecond))
+	require_NoError(t, err)
+	require_NoError(t, mset.getWriteErr())
+
+	fs.mu.RLock()
+	fswerr := fs.werr
+	fs.mu.RUnlock()
+	require_NoError(t, fswerr)
+
+	si, err := js.StreamInfo("TEST")
+	require_NoError(t, err)
+	require_Equal(t, si.State.Msgs, uint64(3))
+
+	// When transient errors outlast the inline retry budget, the failed publish errors cleanly
+	// without poisoning the stream, and subsequent publishes succeed once memory recovers.
+	attempts.Store(0)
+	lmb.mu.Lock()
+	lmb.mockWriteErrFn = func() error {
+		if attempts.Add(1) <= 5 {
+			return &os.PathError{
+				Op:   "write",
+				Path: lmb.mfn,
+				Err:  syscall.Errno(1450),
+			}
+		}
+		return nil
+	}
+	lmb.mu.Unlock()
+
+	_, err = js.Publish("foo", []byte("exhausted-retries"), nats.AckWait(250*time.Millisecond))
+	require_Error(t, err)
+	require_Equal(t, attempts.Load(), int32(4))
+	require_NoError(t, mset.getWriteErr())
+
+	lmb.mu.Lock()
+	lmb.mockWriteErrFn = nil
+	lmb.mu.Unlock()
+
+	_, err = js.Publish("foo", []byte("after-exhausted-recovery"), nats.AckWait(250*time.Millisecond))
+	require_NoError(t, err)
+
+	si, err = js.StreamInfo("TEST")
+	require_NoError(t, err)
+	require_Equal(t, si.State.Msgs, uint64(4))
+
+	m, err := js.GetMsg("TEST", 4)
+	require_NoError(t, err)
+	require_Equal(t, string(m.Data), "after-exhausted-recovery")
+
+	// Also verify AsyncPersistMode (background flushLoop) recovers from transient write errors.
+	_, err = jsStreamCreate(t, nc, &StreamConfig{
+		Name:        "TEST_ASYNC",
+		Subjects:    []string{"bar"},
+		Storage:     FileStorage,
+		Replicas:    1,
+		PersistMode: AsyncPersistMode,
+	})
+	require_NoError(t, err)
+
+	_, err = js.Publish("bar", []byte("async-before"))
+	require_NoError(t, err)
+
+	msetAsync, err := s.globalAccount().lookupStream("TEST_ASYNC")
+	require_NoError(t, err)
+	fsAsync := msetAsync.store.(*fileStore)
+	fsAsync.mu.RLock()
+	lmbAsync := fsAsync.lmb
+	fsAsync.mu.RUnlock()
+	require_NotNil(t, lmbAsync)
+
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		if lmbAsync.pendingWriteSize() != 0 {
+			return fmt.Errorf("initial async message still pending flush")
+		}
+		return nil
+	})
+
+	var asyncAttempts atomic.Int32
+	lmbAsync.mu.Lock()
+	lmbAsync.mockWriteErrFn = func() error {
+		if asyncAttempts.Add(1) <= 2 {
+			return &os.PathError{
+				Op:   "write",
+				Path: lmbAsync.mfn,
+				Err:  syscall.Errno(1450),
+			}
+		}
+		return nil
+	}
+	lmbAsync.mu.Unlock()
+
+	_, err = js.Publish("bar", []byte("async-during-transient"))
+	require_NoError(t, err)
+
+	checkFor(t, 5*time.Second, 20*time.Millisecond, func() error {
+		if asyncAttempts.Load() != 3 {
+			return fmt.Errorf("expected 3 async WriteAt attempts, got %d", asyncAttempts.Load())
+		}
+		if lmbAsync.pendingWriteSize() != 0 {
+			return fmt.Errorf("expected async pending writes to drain")
+		}
+		return nil
+	})
+
+	_, err = js.Publish("bar", []byte("async-after-recovery"), nats.AckWait(250*time.Millisecond))
+	require_NoError(t, err)
+	require_NoError(t, msetAsync.getWriteErr())
+
+	siAsync, err := js.StreamInfo("TEST_ASYNC")
+	require_NoError(t, err)
+	require_Equal(t, siAsync.State.Msgs, uint64(3))
 }
