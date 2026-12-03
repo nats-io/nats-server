@@ -2788,21 +2788,24 @@ func (s *Server) initLeafNodeSmapAndSendSubs(c *client) {
 }
 
 // updateInterestForAccountOnGateway called from gateway code when processing RS+ and RS-.
-func (s *Server) updateInterestForAccountOnGateway(accName string, sub *subscription, delta int32) {
+// If `pc` is set, the updated leafnodes are added to its pending flushes.
+func (s *Server) updateInterestForAccountOnGateway(accName string, sub *subscription, delta int32, pc *client) {
 	// Since we're in the gateway's readLoop, and we would otherwise block, don't allow fetching.
 	acc, err := s.lookupOrFetchAccount(accName, false)
 	if acc == nil || err != nil {
 		s.Debugf("No or bad account for %q, failed to update interest from gateway", accName)
 		return
 	}
-	acc.updateLeafNodes(sub, delta)
+	acc.updateLeafNodesEx(sub, delta, false, pc)
 }
 
 // updateLeafNodesEx will make sure to update the account smap for the subscription.
 // Will also forward to all leaf nodes as needed.
 // If `hubOnly` is true, then will update only leaf nodes that connect to this server
 // (that is, for which this server acts as a hub to them).
-func (acc *Account) updateLeafNodesEx(sub *subscription, delta int32, hubOnly bool) {
+// If `pc` is set, the updated leafnodes are added to its pending flushes instead
+// of being signaled for each update, its readLoop or the caller flushes them.
+func (acc *Account) updateLeafNodesEx(sub *subscription, delta int32, hubOnly bool, pc *client) {
 	if acc == nil || sub == nil {
 		return
 	}
@@ -2883,8 +2886,16 @@ func (acc *Account) updateLeafNodesEx(sub *subscription, delta int32, hubOnly bo
 			// for the connection. Recheck canSubscribe here since permissions
 			// can change, and to initializes mperms for wildcard subscriptions
 			// that collide with deny rules.
-			if isLDS || delta <= 0 || ln.canSubscribe(subject) {
-				ln.updateSmap(sub, key, delta, isLDS)
+			if (isLDS || delta <= 0 || ln.canSubscribe(subject)) && ln.updateSmap(sub, key, delta, isLDS) {
+				if pc != nil {
+					pc.addToPCD(ln)
+					// The writeLoop doesn't wait for the flush with a full buffer pending.
+					if ln.out.pb >= maxBufSize {
+						ln.flushSignal()
+					}
+				} else {
+					ln.flushSignal()
+				}
 			}
 			ln.mu.Unlock()
 		}
@@ -2894,22 +2905,23 @@ func (acc *Account) updateLeafNodesEx(sub *subscription, delta int32, hubOnly bo
 // updateLeafNodes will make sure to update the account smap for the subscription.
 // Will also forward to all leaf nodes as needed.
 func (acc *Account) updateLeafNodes(sub *subscription, delta int32) {
-	acc.updateLeafNodesEx(sub, delta, false)
+	acc.updateLeafNodesEx(sub, delta, false, nil)
 }
 
 // This will make an update to our internal smap and determine if we should send out
 // an interest update to the remote side. The key is keyFromSub(sub).
+// Returns true if an update was queued, the caller then signals the flush.
 // Lock should be held.
-func (c *client) updateSmap(sub *subscription, key string, delta int32, isLDS bool) {
+func (c *client) updateSmap(sub *subscription, key string, delta int32, isLDS bool) bool {
 	if c.leaf.smap == nil {
-		return
+		return false
 	}
 
 	// If we are solicited make sure this is a local client or a non-solicited leaf node
 	skind := sub.client.kind
 	updateClient := skind == CLIENT || skind == SYSTEM || skind == JETSTREAM || skind == ACCOUNT
 	if !isLDS && c.isSpokeLeafNode() && !(updateClient || (skind == LEAF && !sub.client.isSpokeLeafNode())) {
-		return
+		return false
 	}
 
 	// For additions, check if that sub has just been processed during initLeafNodeSmapAndSendSubs
@@ -2921,13 +2933,13 @@ func (c *client) updateSmap(sub *subscription, key string, delta int32, isLDS bo
 				c.leaf.tsubt.Stop()
 				c.leaf.tsubt = nil
 			}
-			return
+			return false
 		}
 	}
 
 	n, ok := c.leaf.smap[key]
 	if delta < 0 && !ok {
-		return
+		return false
 	}
 
 	// We will update if its a queue, if count is zero (or negative), or we were 0 and are N > 0.
@@ -2939,9 +2951,7 @@ func (c *client) updateSmap(sub *subscription, key string, delta int32, isLDS bo
 	} else {
 		delete(c.leaf.smap, key)
 	}
-	if update {
-		c.sendLeafNodeSubUpdate(key, n)
-	}
+	return update && c.queueLeafNodeSubUpdate(key, n)
 }
 
 // Used to force add subjects to the subject map.
@@ -2986,6 +2996,18 @@ func (c *client) forceRemoveFromSmap(subj string) {
 // Send the subscription interest change to the other side.
 // Lock should be held.
 func (c *client) sendLeafNodeSubUpdate(key string, n int64) {
+	if c.queueLeafNodeSubUpdate(key, n) {
+		c.flushSignal()
+	}
+}
+
+// Queue the subscription interest change to the other side, without signaling
+// the writeLoop. Returns true if it was queued.
+// Lock should be held.
+func (c *client) queueLeafNodeSubUpdate(key string, n int64) bool {
+	if c.isClosed() {
+		return false
+	}
 	// If we are a spoke, we need to check if we are allowed to send this subscription over to the hub.
 	if c.isSpokeLeafNode() {
 		checkPerms := true
@@ -3004,7 +3026,7 @@ func (c *client) sendLeafNodeSubUpdate(key string, n int64) {
 				subject = key
 			}
 			if !c.canSubscribe(subject) {
-				return
+				return false
 			}
 		}
 	}
@@ -3012,7 +3034,8 @@ func (c *client) sendLeafNodeSubUpdate(key string, n int64) {
 	_b := [256]byte{}
 	b := bytes.NewBuffer(_b[:0])
 	c.writeLeafSub(b, key, n)
-	c.enqueueProto(b.Bytes())
+	c.queueOutbound(b.Bytes())
+	return true
 }
 
 // Helper function to build the key.
