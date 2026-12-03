@@ -19,6 +19,6 @@ When writing code:
 
 When writing unit tests:
 
-* New files must never be created for unit tests. A unit test must always be placed in one of the existing test files, following the existing naming conventions for tests. (Tests that don't follow naming conventions will likely not run in CI, see @tests/runTestsOnTravis.sh)
+* New files must never be created for unit tests. A unit test must always be placed in one of the existing test files, following the existing naming conventions for tests. (Tests that don't follow naming conventions will likely not run in CI, see @scripts/runTestsOnTravis.sh)
 * There are a number of `require_` helpers in @jetstream_helpers_test.go, new or modified unit tests are expected to use them instead of writing assertions by hand.
 * Unit tests must be written in a way that they are self-explanatory. Do not add paragraphs of comments unless essential to do so.
