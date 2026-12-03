@@ -2621,6 +2621,10 @@ func (jsa *jsAccount) configUpdateCheckLocked(old, new *StreamConfig, s *Server,
 	if !cfg.Sealed && old.Sealed {
 		return nil, NewJSStreamInvalidConfigError(fmt.Errorf("stream configuration update can not unseal a sealed stream"))
 	}
+	// Can not lower max msgs per subject on a sealed stream, since that would remove messages.
+	if old.Sealed && cfg.MaxMsgsPer > 0 && (old.MaxMsgsPer <= 0 || cfg.MaxMsgsPer < old.MaxMsgsPer) {
+		return nil, NewJSStreamInvalidConfigError(fmt.Errorf("stream configuration update can not lower max messages per subject on a sealed stream"))
+	}
 	// Can not change from true to false.
 	if !cfg.DenyDelete && old.DenyDelete {
 		return nil, NewJSStreamInvalidConfigError(fmt.Errorf("stream configuration update can not cancel deny message deletes"))
