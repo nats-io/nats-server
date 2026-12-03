@@ -390,6 +390,37 @@ type Server struct {
 	proxiedConns    map[string]map[uint64]*client
 }
 
+func getSystemAccountIssuer(operators []*jwt.OperatorClaims, systemAccount string) string {
+	// Return an issuer that the operator may use for account JWTs. Strict
+	// operators must use a signing key; all others may use their identity key.
+	accountIssuer := func(op *jwt.OperatorClaims) string {
+		if op.StrictSigningKeyUsage {
+			if len(op.SigningKeys) > 0 {
+				return op.SigningKeys[0]
+			}
+			return _EMPTY_
+		}
+		return op.Subject
+	}
+	// Prefer an operator that explicitly declares the selected system account.
+	for _, op := range operators {
+		if op.SystemAccount == systemAccount {
+			if issuer := accountIssuer(op); issuer != _EMPTY_ {
+				return issuer
+			}
+		}
+	}
+	// An explicitly configured system account may not be declared by any
+	// operator, so fall back to the first usable issuer in the flat trust set.
+	for _, op := range operators {
+		if issuer := accountIssuer(op); issuer != _EMPTY_ {
+			return issuer
+		}
+	}
+	// Validation will report the absence of any trusted operator key.
+	return _EMPTY_
+}
+
 // For tracking JS nodes.
 type nodeInfo struct {
 	name            string
@@ -940,7 +971,7 @@ func NewServer(opts *Options) (*Server, error) {
 	// For other resolver:
 	// In operator mode, when the account resolver depends on an external system and
 	// the system account can't be fetched, inject a temporary one.
-	if ar := s.accResolver; len(opts.TrustedOperators) == 1 && ar != nil &&
+	if ar := s.accResolver; len(opts.TrustedOperators) > 0 && ar != nil &&
 		opts.SystemAccount != _EMPTY_ && opts.SystemAccount != DEFAULT_SYSTEM_ACCOUNT {
 		if _, ok := ar.(*MemAccResolver); !ok {
 			s.mu.Unlock()
@@ -952,7 +983,7 @@ func NewServer(opts *Options) (*Server, error) {
 			s.mu.Lock()
 			if a == nil {
 				sac := NewAccount(opts.SystemAccount)
-				sac.Issuer = opts.TrustedOperators[0].Issuer
+				sac.Issuer = getSystemAccountIssuer(opts.TrustedOperators, opts.SystemAccount)
 				sac.signingKeys = map[string]jwt.Scope{}
 				sac.signingKeys[opts.SystemAccount] = nil
 				s.registerAccountNoLock(sac)
@@ -2437,7 +2468,7 @@ func (s *Server) Start() {
 		}
 		// In operator mode, when the account resolver depends on an external system and
 		// the system account is the bootstrapping account, start fetching it.
-		if len(opts.TrustedOperators) == 1 && opts.SystemAccount != _EMPTY_ && opts.SystemAccount != DEFAULT_SYSTEM_ACCOUNT {
+		if len(opts.TrustedOperators) > 0 && opts.SystemAccount != _EMPTY_ && opts.SystemAccount != DEFAULT_SYSTEM_ACCOUNT {
 			opts := s.getOpts()
 			_, isMemResolver := ar.(*MemAccResolver)
 			if v, ok := s.accounts.Load(opts.SystemAccount); !isMemResolver && ok && v.(*Account).claimJWT == _EMPTY_ {
