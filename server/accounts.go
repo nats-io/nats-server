@@ -4477,24 +4477,25 @@ func handleDeleteRequest(store *DirJWTStore, s *Server, msg []byte, reply string
 	}
 }
 
-func getOperatorKeys(s *Server) (string, map[string]struct{}, bool, error) {
-	var op string
-	var strict bool
+func getOperatorKeys(s *Server) (map[string]struct{}, error) {
 	keys := make(map[string]struct{})
-	if opts := s.getOpts(); opts != nil && len(opts.TrustedOperators) > 0 {
-		op = opts.TrustedOperators[0].Subject
-		strict = opts.TrustedOperators[0].StrictSigningKeyUsage
-		if !strict {
-			keys[opts.TrustedOperators[0].Subject] = struct{}{}
-		}
-		for _, key := range opts.TrustedOperators[0].SigningKeys {
-			keys[key] = struct{}{}
+	if opts := s.getOpts(); opts != nil {
+		for _, op := range opts.TrustedOperators {
+			// Encode strict signing key usage in the trusted key set. A strict
+			// operator's identity key is excluded, while all of its signing keys
+			// remain trusted. This supports operators with different strictness.
+			if !op.StrictSigningKeyUsage {
+				keys[op.Subject] = struct{}{}
+			}
+			for _, key := range op.SigningKeys {
+				keys[key] = struct{}{}
+			}
 		}
 	}
 	if len(keys) == 0 {
-		return _EMPTY_, nil, false, fmt.Errorf("no operator key found")
+		return nil, fmt.Errorf("no operator key found")
 	}
-	return op, keys, strict, nil
+	return keys, nil
 }
 
 func claimValidate(claim *jwt.AccountClaims) error {
@@ -4618,7 +4619,7 @@ func removeCb(s *Server, pubKey string) {
 }
 
 func (dr *DirAccResolver) Start(s *Server) error {
-	op, opKeys, strict, err := getOperatorKeys(s)
+	opKeys, err := getOperatorKeys(s)
 	if err != nil {
 		return err
 	}
@@ -4672,8 +4673,8 @@ func (dr *DirAccResolver) Start(s *Server) error {
 			} else if claim.Subject != pubKey {
 				err := errors.New("subject does not match jwt content")
 				respondToUpdate(s, resp, pubKey, "jwt update resulted in error", err)
-			} else if claim.Issuer == op && strict {
-				err := errors.New("operator requires issuer to be a signing key")
+			} else if _, ok := opKeys[claim.Issuer]; !ok {
+				err := errors.New("account JWT issuer is not trusted")
 				respondToUpdate(s, resp, pubKey, "jwt update resulted in error", err)
 			} else if err := dr.save(pubKey, string(msg)); err != nil {
 				respondToUpdate(s, resp, pubKey, "jwt update resulted in error", err)
@@ -4690,8 +4691,8 @@ func (dr *DirAccResolver) Start(s *Server) error {
 		_, msg = c.msgParts(msg)
 		if claim, err := jwt.DecodeAccountClaims(string(msg)); err != nil {
 			respondToUpdate(s, resp, "n/a", "jwt update resulted in error", err)
-		} else if claim.Issuer == op && strict {
-			err := errors.New("operator requires issuer to be a signing key")
+		} else if _, ok := opKeys[claim.Issuer]; !ok {
+			err := errors.New("account JWT issuer is not trusted")
 			respondToUpdate(s, resp, claim.Subject, "jwt update resulted in error", err)
 		} else if err := claimValidate(claim); err != nil {
 			respondToUpdate(s, resp, claim.Subject, "jwt validation failed", err)
@@ -4958,7 +4959,7 @@ func NewCacheDirAccResolver(path string, limit int64, ttl time.Duration, opts ..
 }
 
 func (dr *CacheDirAccResolver) Start(s *Server) error {
-	op, opKeys, strict, err := getOperatorKeys(s)
+	opKeys, err := getOperatorKeys(s)
 	if err != nil {
 		return err
 	}
@@ -4995,8 +4996,8 @@ func (dr *CacheDirAccResolver) Start(s *Server) error {
 			} else if claim.Subject != pubKey {
 				err := errors.New("subject does not match jwt content")
 				respondToUpdate(s, resp, pubKey, "jwt update cache resulted in error", err)
-			} else if claim.Issuer == op && strict {
-				err := errors.New("operator requires issuer to be a signing key")
+			} else if _, ok := opKeys[claim.Issuer]; !ok {
+				err := errors.New("account JWT issuer is not trusted")
 				respondToUpdate(s, resp, pubKey, "jwt update cache resulted in error", err)
 			} else if _, ok := s.accounts.Load(pubKey); !ok {
 				respondToUpdate(s, resp, pubKey, "jwt update cache skipped", nil)
@@ -5017,8 +5018,8 @@ func (dr *CacheDirAccResolver) Start(s *Server) error {
 		_, msg = c.msgParts(msg)
 		if claim, err := jwt.DecodeAccountClaims(string(msg)); err != nil {
 			respondToUpdate(s, resp, "n/a", "jwt update cache resulted in error", err)
-		} else if claim.Issuer == op && strict {
-			err := errors.New("operator requires issuer to be a signing key")
+		} else if _, ok := opKeys[claim.Issuer]; !ok {
+			err := errors.New("account JWT issuer is not trusted")
 			respondToUpdate(s, resp, claim.Subject, "jwt update cache resulted in error", err)
 		} else if _, ok := s.accounts.Load(claim.Subject); !ok {
 			respondToUpdate(s, resp, claim.Subject, "jwt update cache skipped", nil)
