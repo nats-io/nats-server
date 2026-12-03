@@ -6871,7 +6871,7 @@ func (o *consumer) purge(sseq uint64, slseq uint64, isWider bool) {
 		o.rdq = nil
 		o.rdqi.Empty()
 		for _, sseq := range rdq {
-			if sseq >= o.sseq {
+			if _, ok := o.pending[sseq]; ok || (o.cfg.AckPolicy == AckNone && sseq >= o.sseq) {
 				o.addToRedeliverQueue(sseq)
 			}
 		}
