@@ -16,6 +16,7 @@ package server
 import (
 	"bufio"
 	"bytes"
+	crand "crypto/rand"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
@@ -4790,6 +4791,237 @@ func TestClientFlushOutboundWriteTimeoutPolicy(t *testing.T) {
 					return fmt.Errorf("client not in correct state yet")
 				}
 			})
+		})
+	}
+}
+
+func TestClientFlushOutboundTLSWriteTimeoutPolicy(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		policy    WriteTimeoutPolicy
+		readLimit int64 // Bytes the peer reads before it stops reading, all if 0, none if -1.
+		closing   bool  // Closes the connection instead of flushing everything.
+		closed    bool
+		compress  bool // Compressed into one buffer, written to TLS in pieces.
+	}{
+		{"retry_slow_reader", WriteTimeoutPolicyRetry, 0, false, false, false},
+		{"retry_slow_reader_compressed", WriteTimeoutPolicyRetry, 0, false, false, true},
+		{"retry_stalled_reader", WriteTimeoutPolicyRetry, -1, false, true, false},
+		{"retry_reader_stops", WriteTimeoutPolicyRetry, 256 * 1024, false, true, false},
+		{"retry_closing", WriteTimeoutPolicyRetry, 0, true, true, false},
+		{"close_slow_reader", WriteTimeoutPolicyClose, 0, false, true, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := RunServer(DefaultOptions())
+			defer s.Shutdown()
+			l := &captureNoticeLogger{}
+			s.SetLogger(l, false, false)
+
+			// The peer reads slowly, and stops reading at its limit while keeping the connection open.
+			nc, rc := net.Pipe()
+			defer nc.Close()
+			done := make(chan struct{})
+			defer close(done)
+			var received atomic.Int64
+			// Compressed bytes are kept and decompressed at the end, so they're read slowly too.
+			var rawMu sync.Mutex
+			var raw []byte
+			go func() {
+				defer rc.Close()
+				tc := tls.Client(rc, &tls.Config{InsecureSkipVerify: true})
+				if err := tc.Handshake(); err != nil {
+					return
+				}
+				buf := make([]byte, 1024)
+				for test.readLimit == 0 || received.Load() < test.readLimit {
+					n, err := tc.Read(buf)
+					if test.compress {
+						rawMu.Lock()
+						raw = append(raw, buf[:n]...)
+						rawMu.Unlock()
+					}
+					received.Add(int64(n))
+					if err != nil {
+						return
+					}
+					time.Sleep(time.Millisecond)
+				}
+				<-done
+			}()
+
+			tlsConfig, err := GenTLSConfig(&TLSConfigOpts{
+				CertFile: "../test/configs/certs/server-cert.pem",
+				KeyFile:  "../test/configs/certs/server-key.pem",
+			})
+			require_NoError(t, err)
+
+			c := &client{srv: s, kind: GATEWAY, nc: nc}
+			c.initClient()
+			c.mu.Lock()
+			c.out.wtp = test.policy
+			c.out.wdl = 100 * time.Millisecond
+			_, err = c.doTLSHandshake("gateway", false, nil, tlsConfig, _EMPTY_, 2, nil)
+			c.clearTlsToTimer()
+			payload := make([]byte, 512*1024)
+			if test.compress {
+				// Random, so it stays larger than a piece when compressed.
+				crand.Read(payload)
+				c.out.cw = s2.NewWriter(nil, s2.WriterConcurrency(1))
+			}
+			c.queueOutbound(payload)
+			if test.closing {
+				// Without a writeLoop this flushes once with a low deadline, the write doesn't keep going.
+				start := time.Now()
+				c.markConnAsClosed(ClientClosed)
+				if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+					t.Fatalf("closing took %v", elapsed)
+				}
+			}
+			for err == nil && c.out.pb > 0 && !c.isClosed() {
+				c.flushOutbound()
+			}
+			closed, slowConsumer := c.isClosed(), c.flags.isSet(isSlowConsumer)
+			c.mu.Unlock()
+			require_NoError(t, err)
+			require_Equal(t, closed, test.closed)
+			if !test.closed {
+				// Each write timeout was reported but the peer got everything, so it recovered.
+				require_False(t, slowConsumer)
+				require_True(t, s.scStats.gateways.Load() > 1)
+				checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+					n := received.Load()
+					if test.compress {
+						rawMu.Lock()
+						decoded, err := io.ReadAll(s2.NewReader(bytes.NewReader(raw)))
+						rawMu.Unlock()
+						if err != nil {
+							return err
+						}
+						n = int64(len(decoded))
+					}
+					if n != int64(len(payload)) {
+						return fmt.Errorf("received %d of %d bytes", n, len(payload))
+					}
+					return nil
+				})
+			}
+			if test.readLimit > 0 {
+				// TLS can't be written to anymore, so it's closed in the same flush and reported once.
+				l.Lock()
+				defer l.Unlock()
+				var reports []string
+				for _, n := range l.notices {
+					if strings.Contains(n, "Slow Consumer Detected") || strings.Contains(n, "Slow Consumer State") {
+						reports = append(reports, n)
+					}
+				}
+				require_Len(t, len(reports), 1)
+				require_Contains(t, reports[0], "times")
+			}
+		})
+	}
+}
+
+// Records each write, and times out once limit bytes are written, if set.
+type testRecordWriteConn struct {
+	net.Conn
+	limit  int
+	total  int
+	writes []int
+}
+
+func (c *testRecordWriteConn) Write(b []byte) (int, error) {
+	n, err := len(b), error(nil)
+	if c.limit > 0 && c.total+n > c.limit {
+		n, err = c.limit-c.total, testTimeoutError{}
+	}
+	c.total += n
+	c.writes = append(c.writes, n)
+	return n, err
+}
+
+func TestClientWriteTLSPieces(t *testing.T) {
+	newBuffers := func() net.Buffers {
+		return net.Buffers{make([]byte, 100*1024), make([]byte, 10*1024), make([]byte, 200*1024)}
+	}
+
+	// Each piece is a separate write of at most a large buffer.
+	c := &testRecordWriteConn{}
+	v := newBuffers()
+	n, err := writeTLSPieces(c, &v)
+	require_NoError(t, err)
+	require_Equal(t, n, 310*1024)
+	require_Len(t, len(v), 0)
+	require_True(t, slices.Equal(c.writes, []int{64 * 1024, 36 * 1024, 10 * 1024, 64 * 1024, 64 * 1024, 64 * 1024, 8 * 1024}))
+
+	// A timeout leaves the remainder like net.Buffers.WriteTo does.
+	for _, limit := range []int{1000, 64 * 1024, 70 * 1024, 105 * 1024, 200 * 1024} {
+		pv, wv := newBuffers(), newBuffers()
+		pn, perr := writeTLSPieces(&testRecordWriteConn{limit: limit}, &pv)
+		wn, werr := wv.WriteTo(&testRecordWriteConn{limit: limit})
+		require_Equal(t, pn, wn)
+		require_Error(t, perr)
+		require_Error(t, werr)
+		require_Len(t, len(pv), len(wv))
+		for i := range pv {
+			require_Len(t, len(pv[i]), len(wv[i]))
+		}
+	}
+}
+
+// Writes the scripted number of bytes per write, all of them if -1,
+// otherwise it times out after those bytes.
+type testScriptedWriteConn struct {
+	net.Conn
+	writes []int
+}
+
+func (c *testScriptedWriteConn) Write(b []byte) (int, error) {
+	n := c.writes[0]
+	c.writes = c.writes[1:]
+	if n < 0 {
+		return len(b), nil
+	}
+	return n, testTimeoutError{}
+}
+
+func (c *testScriptedWriteConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestClientProgressWriteConnTimeoutWindows(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		calls    int   // Writes of 10 bytes to the progressWriteConn.
+		reset    bool  // Sets a new deadline before each write, like each flush does.
+		writes   []int // Below it, see testScriptedWriteConn.
+		n        int   // Returned by the last write.
+		timeout  bool  // The last write returned a timeout.
+		timeouts int64 // Timeouts the writes kept going after.
+	}{
+		{"no_bytes_before_deadline", 1, false, []int{0}, 0, true, 0},
+		{"bytes_then_no_bytes", 1, false, []int{5, 0}, 5, true, 1},
+		{"bytes_then_done", 1, false, []int{5, -1}, 10, false, 1},
+		{"bytes_twice_then_done", 1, false, []int{5, 3, -1}, 10, false, 2},
+		{"bytes_in_earlier_write_then_done", 2, false, []int{-1, 0, -1}, 10, false, 1},
+		{"bytes_in_earlier_write_then_no_bytes", 2, false, []int{-1, 0, 0}, 0, true, 1},
+		{"bytes_before_new_deadline_then_no_bytes", 2, true, []int{-1, 0}, 0, true, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			sc := &testScriptedWriteConn{writes: test.writes}
+			pwc := &progressWriteConn{Conn: sc}
+			pwc.retry.Store(true)
+			require_NoError(t, pwc.SetWriteDeadline(time.Now().Add(time.Second)))
+			var n int
+			var err error
+			for i := range test.calls {
+				if test.reset && i > 0 {
+					require_NoError(t, pwc.SetWriteDeadline(time.Now().Add(time.Second)))
+				}
+				n, err = pwc.Write(make([]byte, 10))
+			}
+			require_Equal(t, n, test.n)
+			require_Equal(t, err != nil, test.timeout)
+			require_Equal(t, pwc.timeouts.Load(), test.timeouts)
+			require_Len(t, len(sc.writes), 0)
 		})
 	}
 }

@@ -359,6 +359,7 @@ type outbound struct {
 	lft time.Duration      // Last flush time for Write.
 	stc chan struct{}      // Stall chan we create to slow down producers on overrun, e.g. fan-in.
 	cw  *s2.Writer
+	pwc *progressWriteConn // Below TLS, retries write timeouts that made progress.
 }
 
 const nbMaxVectorSize = 1024 // == IOV_MAX on Linux/Darwin and most other Unices (except Solaris/AIX)
@@ -1823,6 +1824,7 @@ func (c *client) flushOutbound() bool {
 
 	// In case it goes away after releasing the lock.
 	nc := c.nc
+	pwc := c.out.pwc
 
 	// Capture this (we change the value in some tests)
 	wdl := c.out.wdl
@@ -1903,7 +1905,11 @@ func (c *client) flushOutbound() bool {
 		// rather than the total write, such that the configured deadline
 		// can be tuned to a known maximum quantity (64MB).
 		nc.SetWriteDeadline(time.Now().Add(wdl))
-		wn, err = wnb.WriteTo(nc)
+		if pwc != nil {
+			wn, err = writeTLSPieces(nc, &wnb)
+		} else {
+			wn, err = wnb.WriteTo(nc)
+		}
 
 		// Update accounting, move wnb slice onwards if needed, or stop
 		// if a write error was reported that wasn't a short write.
@@ -1969,13 +1975,24 @@ func (c *client) flushOutbound() bool {
 		c.out.wnb = nil
 	}
 
+	// Timeouts a TLS write kept going after, reported like those on a plain conn.
+	var timeouts int64
+	if pwc != nil {
+		timeouts = pwc.timeouts.Swap(0)
+	}
+
 	// Ignore ErrShortWrite errors, they will be handled as partials.
 	var gotWriteTimeout bool
 	if err != nil && err != io.ErrShortWrite {
 		// Handle timeout error (slow consumer) differently
 		if ne, ok := err.(net.Error); ok && ne.Timeout() {
 			gotWriteTimeout = true
-			if closed := c.handleWriteTimeout(n, attempted, len(orig)); closed {
+			if closed := c.handleWriteTimeout(n, attempted, len(orig), timeouts+1); closed {
+				return true
+			}
+			// TLS can't be written to after a write timed out.
+			if pwc != nil {
+				c.markConnAsClosed(SlowConsumerWriteDeadline)
 				return true
 			}
 		} else {
@@ -1987,6 +2004,11 @@ func (c *client) flushOutbound() bool {
 			}
 			report("Error flushing: %v", err)
 			c.markConnAsClosed(WriteError)
+			return true
+		}
+	} else if timeouts > 0 {
+		// The write still finished, so it recovers in this flush, like the next flush on a plain conn.
+		if closed := c.handleWriteTimeout(n, attempted, len(orig), timeouts); closed {
 			return true
 		}
 	}
@@ -2022,9 +2044,10 @@ func (c *client) flushOutbound() bool {
 }
 
 // This is invoked from flushOutbound() for io/timeout error (slow consumer).
+// The number of timeouts is more than 1 if a TLS write kept going after them.
 // Returns a boolean to indicate if the connection has been closed or not.
 // Lock is held on entry.
-func (c *client) handleWriteTimeout(written, attempted int64, numChunks int) bool {
+func (c *client) handleWriteTimeout(written, attempted int64, numChunks int, timeouts int64) bool {
 	if tlsConn, ok := c.nc.(*tls.Conn); ok {
 		if !tlsConn.ConnectionState().HandshakeComplete {
 			// Likely a TLSTimeout error instead...
@@ -2050,30 +2073,37 @@ func (c *client) handleWriteTimeout(written, attempted int64, numChunks int) boo
 
 	// Aggregate slow consumers, a route only counts each Slow Consumer event once.
 	var count int64
-	if c.kind != ROUTER || !alreadySC {
+	if c.kind != ROUTER {
+		count = timeouts
+	} else if !alreadySC {
 		count = 1
 	}
 	atomic.AddInt64(&c.srv.slowConsumers, count)
 	switch c.kind {
 	case CLIENT:
-		c.srv.scStats.clients.Add(1)
+		c.srv.scStats.clients.Add(uint64(timeouts))
 	case ROUTER:
 		// Only count each Slow Consumer event once.
 		if !alreadySC {
 			c.srv.scStats.routes.Add(1)
 		}
 	case GATEWAY:
-		c.srv.scStats.gateways.Add(1)
+		c.srv.scStats.gateways.Add(uint64(timeouts))
 	case LEAF:
-		c.srv.scStats.leafs.Add(1)
+		c.srv.scStats.leafs.Add(uint64(timeouts))
 	}
 	if c.acc != nil {
 		c.acc.stats.Lock()
 		c.acc.stats.slowConsumers += count
 		c.acc.stats.Unlock()
 	}
-	c.Noticef("Slow Consumer %s: WriteDeadline of %v exceeded with %d chunks of %d total bytes.",
-		scState, c.out.wdl, numChunks, attempted)
+	if timeouts > 1 {
+		c.Noticef("Slow Consumer %s: WriteDeadline of %v exceeded %d times with %d chunks of %d total bytes.",
+			scState, c.out.wdl, timeouts, numChunks, attempted)
+	} else {
+		c.Noticef("Slow Consumer %s: WriteDeadline of %v exceeded with %d chunks of %d total bytes.",
+			scState, c.out.wdl, numChunks, attempted)
+	}
 
 	// We always close CLIENT connections, or when nothing was written at all...
 	if c.out.wtp == WriteTimeoutPolicyClose || written == 0 {
@@ -2122,6 +2152,10 @@ func (c *client) markConnAsClosed(reason ClosedState) {
 		return
 	}
 	c.flags.set(connMarkedClosed)
+	// A closing TLS conn gets a single write deadline, like a plain conn.
+	if c.out.pwc != nil {
+		c.out.pwc.retry.Store(false)
+	}
 	// For a websocket client, unless we are told not to flush, enqueue
 	// a websocket CloseMessage based on the reason.
 	if !skipFlush && c.isWebsocket() && !c.ws.closeSent {
@@ -7008,6 +7042,82 @@ func (c *client) doTLSClientHandshake(typ string, url *url.URL, tlsConfig *tls.C
 	return c.doTLSHandshake(typ, true, url, tlsConfig, tlsName, timeout, pCerts)
 }
 
+// Sits below TLS, which can't be written to after a write timed out.
+type progressWriteConn struct {
+	net.Conn
+	retry    atomic.Bool  // Retries write timeouts that made progress, writes pass through if not set.
+	wdl      atomic.Int64 // Write deadline as a duration, 0 if not set.
+	wrote    atomic.Bool  // Bytes were written since the deadline was set.
+	timeouts atomic.Int64 // Deadlines that passed after bytes were written, the write kept going.
+}
+
+func (p *progressWriteConn) setWriteDeadline(t time.Time) {
+	var wdl time.Duration
+	if !t.IsZero() {
+		wdl = time.Until(t)
+	}
+	p.wdl.Store(int64(wdl))
+	p.wrote.Store(false)
+}
+
+func (p *progressWriteConn) SetWriteDeadline(t time.Time) error {
+	p.setWriteDeadline(t)
+	return p.Conn.SetWriteDeadline(t)
+}
+
+func (p *progressWriteConn) SetDeadline(t time.Time) error {
+	p.setWriteDeadline(t)
+	return p.Conn.SetDeadline(t)
+}
+
+func (p *progressWriteConn) Write(b []byte) (int, error) {
+	var total int
+	for {
+		n, err := p.Conn.Write(b)
+		total += n
+		b = b[n:]
+		if n > 0 {
+			p.wrote.Store(true)
+		}
+		wdl := time.Duration(p.wdl.Load())
+		if ne, ok := err.(net.Error); !ok || !ne.Timeout() || wdl <= 0 {
+			return total, err
+		}
+		// No bytes written before the deadline, like a flush writing 0 bytes.
+		// Or the conn is closing and gets no new deadline.
+		if !p.wrote.Swap(false) || !p.retry.Load() {
+			return total, err
+		}
+		// Otherwise keep writing with a new deadline, like the next flush.
+		p.timeouts.Add(1)
+		p.Conn.SetWriteDeadline(time.Now().Add(wdl))
+	}
+}
+
+// Writes to TLS in pieces of at most a large buffer, consuming v like net.Buffers.WriteTo.
+// Each TLS write holds a lock a read needs to reply, and a retried write can last long.
+func writeTLSPieces(nc net.Conn, v *net.Buffers) (int64, error) {
+	var n int64
+	for len(*v) > 0 {
+		b := (*v)[0]
+		if len(b) > nbPoolSizeLarge {
+			b = b[:nbPoolSizeLarge]
+		}
+		wn, err := nc.Write(b)
+		n += int64(wn)
+		if wn < len((*v)[0]) {
+			(*v)[0] = (*v)[0][wn:]
+		} else {
+			(*v)[0] = nil
+			*v = (*v)[1:]
+		}
+		if err != nil {
+			return n, err
+		}
+	}
+	return n, nil
+}
+
 // Performs either server or client side (if solicit is true) TLS Handshake.
 // On error, the TLS handshake error has been logged and the connection
 // has been closed.
@@ -7020,6 +7130,14 @@ func (c *client) doTLSHandshake(typ string, solicit bool, url *url.URL, tlsConfi
 
 	// Capture kind for some debug/error statements.
 	kind := c.kind
+
+	// TLS can't be written to after a write timed out, so to retry on a write
+	// timeout the deadline is handled below TLS.
+	if c.out.wtp == WriteTimeoutPolicyRetry {
+		c.out.pwc = &progressWriteConn{Conn: c.nc}
+		c.out.pwc.retry.Store(true)
+		c.nc = c.out.pwc
+	}
 
 	// If we solicited, we will act like the client, otherwise the server.
 	if solicit {
