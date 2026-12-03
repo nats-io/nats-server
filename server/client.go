@@ -28,6 +28,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"runtime"
 	"slices"
@@ -359,6 +360,7 @@ type outbound struct {
 	lft time.Duration      // Last flush time for Write.
 	stc chan struct{}      // Stall chan we create to slow down producers on overrun, e.g. fan-in.
 	cw  *s2.Writer
+	pwc *progressWriteConn // Below TLS, retries write timeouts that made progress.
 }
 
 const nbMaxVectorSize = 1024 // == IOV_MAX on Linux/Darwin and most other Unices (except Solaris/AIX)
@@ -1823,9 +1825,15 @@ func (c *client) flushOutbound() bool {
 
 	// In case it goes away after releasing the lock.
 	nc := c.nc
+	pwc := c.out.pwc
 
 	// Capture this (we change the value in some tests)
 	wdl := c.out.wdl
+
+	// A closing TLS conn isn't extended, so it gets a single write deadline.
+	if pwc != nil && !c.isClosed() {
+		pwc.setFlushDeadline(wdl)
+	}
 
 	// Check for compression
 	cw := c.out.cw
@@ -1902,8 +1910,13 @@ func (c *client) flushOutbound() bool {
 		// Actual write to the socket. The deadline applies to each batch
 		// rather than the total write, such that the configured deadline
 		// can be tuned to a known maximum quantity (64MB).
-		nc.SetWriteDeadline(time.Now().Add(wdl))
-		wn, err = wnb.WriteTo(nc)
+		dl := time.Now().Add(wdl)
+		nc.SetWriteDeadline(dl)
+		if pwc != nil {
+			wn, err = writeTLSPieces(nc, dl, &wnb)
+		} else {
+			wn, err = wnb.WriteTo(nc)
+		}
 
 		// Update accounting, move wnb slice onwards if needed, or stop
 		// if a write error was reported that wasn't a short write.
@@ -1917,6 +1930,10 @@ func (c *client) flushOutbound() bool {
 	// The deadline is overwritten at the start of each iteration anyway,
 	// so only needed to clear the write deadline once after the loop.
 	nc.SetWriteDeadline(time.Time{})
+	// Writes outside a flush, like replies from reads, aren't extended.
+	if pwc != nil {
+		pwc.setFlushDeadline(0)
+	}
 
 	lft := time.Since(start)
 
@@ -2122,6 +2139,10 @@ func (c *client) markConnAsClosed(reason ClosedState) {
 		return
 	}
 	c.flags.set(connMarkedClosed)
+	// A closing TLS conn gets a single write deadline, like a plain conn.
+	if c.out.pwc != nil {
+		c.out.pwc.setFlushDeadline(0)
+	}
 	// For a websocket client, unless we are told not to flush, enqueue
 	// a websocket CloseMessage based on the reason.
 	if !skipFlush && c.isWebsocket() && !c.ws.closeSent {
@@ -7008,6 +7029,77 @@ func (c *client) doTLSClientHandshake(typ string, url *url.URL, tlsConfig *tls.C
 	return c.doTLSHandshake(typ, true, url, tlsConfig, tlsName, timeout, pCerts)
 }
 
+// Sits below TLS, which can't be written to after a write timed out.
+type progressWriteConn struct {
+	net.Conn
+	wdl   atomic.Int64 // Write deadline a flush extends after progress, writes pass through if 0.
+	wrote atomic.Bool  // Bytes were written since the deadline was set.
+}
+
+// Extends the flush's write deadline by wdl after progress, or stops extending if 0.
+func (p *progressWriteConn) setFlushDeadline(wdl time.Duration) {
+	p.wdl.Store(int64(wdl))
+}
+
+// Each new deadline, like each batch of a flush, needs its own progress to be extended.
+func (p *progressWriteConn) SetWriteDeadline(t time.Time) error {
+	p.wrote.Store(false)
+	return p.Conn.SetWriteDeadline(t)
+}
+
+func (p *progressWriteConn) SetDeadline(t time.Time) error {
+	p.wrote.Store(false)
+	return p.Conn.SetDeadline(t)
+}
+
+// Retries a timed out write with a new deadline if bytes went through since the last one.
+func (p *progressWriteConn) Write(b []byte) (int, error) {
+	var total int
+	for {
+		n, err := p.Conn.Write(b)
+		total += n
+		b = b[n:]
+		if n > 0 {
+			p.wrote.Store(true)
+		}
+		wdl := time.Duration(p.wdl.Load())
+		if ne, ok := err.(net.Error); !ok || !ne.Timeout() || wdl <= 0 {
+			return total, err
+		}
+		// No bytes written before the deadline, like a flush writing 0 bytes.
+		if !p.wrote.Swap(false) {
+			return total, err
+		}
+		// Otherwise TLS needs this write to finish, keep writing with a new deadline.
+		p.Conn.SetWriteDeadline(time.Now().Add(wdl))
+	}
+}
+
+// Like wnb.WriteTo, but in pieces so a read replying doesn't wait long on the TLS write lock.
+// Times out after a piece once the deadline has passed, like a write on a plain conn.
+func writeTLSPieces(nc net.Conn, dl time.Time, wnb *net.Buffers) (int64, error) {
+	var n int64
+	for len(*wnb) > 0 {
+		b := (*wnb)[0]
+		wn, err := nc.Write(b[:min(len(b), nbPoolSizeLarge)])
+		n += int64(wn)
+		if wn < len(b) {
+			(*wnb)[0] = b[wn:]
+		} else {
+			(*wnb)[0] = nil
+			*wnb = (*wnb)[1:]
+		}
+		if err != nil {
+			return n, err
+		}
+		// TLS can still be written to, the next flush continues with a new deadline.
+		if time.Now().After(dl) {
+			return n, os.ErrDeadlineExceeded
+		}
+	}
+	return n, nil
+}
+
 // Performs either server or client side (if solicit is true) TLS Handshake.
 // On error, the TLS handshake error has been logged and the connection
 // has been closed.
@@ -7020,6 +7112,13 @@ func (c *client) doTLSHandshake(typ string, solicit bool, url *url.URL, tlsConfi
 
 	// Capture kind for some debug/error statements.
 	kind := c.kind
+
+	// TLS can't be written to after a write timed out, so to retry on a write
+	// timeout the deadline is handled below TLS.
+	if c.out.wtp == WriteTimeoutPolicyRetry {
+		c.out.pwc = &progressWriteConn{Conn: c.nc}
+		c.nc = c.out.pwc
+	}
 
 	// If we solicited, we will act like the client, otherwise the server.
 	if solicit {
