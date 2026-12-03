@@ -1562,9 +1562,19 @@ func (o *Options) processConfigFileLine(k string, v any, errors *[]error, warnin
 					o.AccountResolver, _ = NewURLAccResolver(accUrl.String() + "/accounts")
 				}
 			}
-			// In case "system_account" is defined as well, it takes precedence
-			if o.SystemAccount == _EMPTY_ {
-				o.SystemAccount = o.TrustedOperators[0].SystemAccount
+		}
+		// In case "system_account" is defined as well, it takes precedence.
+		// Multiple operators may share a system account, but they must agree on it.
+		if o.SystemAccount == _EMPTY_ {
+			for _, op := range o.TrustedOperators {
+				if op.SystemAccount == _EMPTY_ {
+					continue
+				}
+				if o.SystemAccount != _EMPTY_ && op.SystemAccount != o.SystemAccount {
+					o.SystemAccount = _EMPTY_
+					break
+				}
+				o.SystemAccount = op.SystemAccount
 			}
 		}
 	case "resolver", "account_resolver", "accounts_resolver":

@@ -100,23 +100,23 @@ func validateTrustedOperators(o *Options) error {
 	if len(o.TrustedOperators) > 0 && len(o.TrustedKeys) > 0 {
 		return fmt.Errorf("conflicting options for 'TrustedKeys' and 'TrustedOperators'")
 	}
-	if o.SystemAccount != _EMPTY_ {
-		foundSys := false
-		foundNonEmpty := false
-		for _, op := range o.TrustedOperators {
-			if op.SystemAccount != _EMPTY_ {
-				foundNonEmpty = true
-			}
-			if op.SystemAccount == o.SystemAccount {
-				foundSys = true
-				break
-			}
+	operatorSystemAccount := _EMPTY_
+	for _, op := range o.TrustedOperators {
+		if op.SystemAccount == _EMPTY_ {
+			continue
 		}
-		if foundNonEmpty && !foundSys {
-			return fmt.Errorf("system_account in config and operator JWT must be identical")
+		if operatorSystemAccount != _EMPTY_ && op.SystemAccount != operatorSystemAccount {
+			return fmt.Errorf("system_account in operator JWTs must be identical")
 		}
-	} else if o.TrustedOperators[0].SystemAccount == _EMPTY_ {
-		// In case the system account is neither defined in config nor in the first operator.
+		operatorSystemAccount = op.SystemAccount
+	}
+	if o.SystemAccount != _EMPTY_ && operatorSystemAccount != _EMPTY_ && o.SystemAccount != operatorSystemAccount {
+		return fmt.Errorf("system_account in config and operator JWT must be identical")
+	} else if o.SystemAccount == _EMPTY_ {
+		o.SystemAccount = operatorSystemAccount
+	}
+	if o.SystemAccount == _EMPTY_ {
+		// In case the system account is not defined in config or shared by all operators.
 		// If it would be needed due to the nats account resolver, raise an error.
 		switch o.AccountResolver.(type) {
 		case *DirAccResolver, *CacheDirAccResolver:

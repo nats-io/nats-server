@@ -6407,6 +6407,94 @@ func TestJWTStrictSigningKeys(t *testing.T) {
 	})
 }
 
+func TestJWTMultipleOperatorResolverTrust(t *testing.T) {
+	sysKP, err := nkeys.CreateAccount()
+	require_NoError(t, err)
+	sysPub, err := sysKP.PublicKey()
+	require_NoError(t, err)
+	sysCreds := newUserEx(t, sysKP, false, sysPub)
+
+	op1, err := nkeys.CreateOperator()
+	require_NoError(t, err)
+	op1Pub, err := op1.PublicKey()
+	require_NoError(t, err)
+	op1Claim := jwt.NewOperatorClaims(op1Pub)
+	op1JWT, err := op1Claim.Encode(op1)
+	require_NoError(t, err)
+
+	op2, err := nkeys.CreateOperator()
+	require_NoError(t, err)
+	op2Pub, err := op2.PublicKey()
+	require_NoError(t, err)
+	op2SigningKey, err := nkeys.CreateOperator()
+	require_NoError(t, err)
+	op2SigningKeyPub, err := op2SigningKey.PublicKey()
+	require_NoError(t, err)
+	op2Claim := jwt.NewOperatorClaims(op2Pub)
+	op2Claim.SystemAccount = sysPub
+	op2Claim.StrictSigningKeyUsage = true
+	op2Claim.SigningKeys.Add(op2SigningKeyPub)
+	op2JWT, err := op2Claim.Encode(op2)
+	require_NoError(t, err)
+	require_Equal(t, getSystemAccountIssuer([]*jwt.OperatorClaims{op1Claim, op2Claim}, sysPub), op2SigningKeyPub)
+
+	// A strict operator without signing keys cannot issue an account JWT. Verify
+	// that issuer selection falls through to a usable operator instead.
+	strictWithoutSigningKeys := jwt.NewOperatorClaims(op2Pub)
+	strictWithoutSigningKeys.StrictSigningKeyUsage = true
+	require_Equal(t, getSystemAccountIssuer([]*jwt.OperatorClaims{strictWithoutSigningKeys, op1Claim}, sysPub), op1Pub)
+
+	// The second operator names the system account. Verify that it is inferred and
+	// can bootstrap an empty full resolver without an explicit system_account.
+	dir := t.TempDir()
+	conf := createConfFile(t, fmt.Appendf(nil, `
+		listen: 127.0.0.1:-1
+		operator: [%s, %s]
+		resolver: {
+			type: full
+			dir: '%s'
+			allow_delete: true
+		}
+	`, op1JWT, op2JWT, dir))
+	s, opts := RunServerWithConfig(conf)
+	defer s.Shutdown()
+	require_Equal(t, opts.SystemAccount, sysPub)
+	require_Equal(t, s.SystemAccount().Issuer, op2SigningKeyPub)
+
+	// A signing key belonging to the strict second operator is trusted for pushes.
+	accountKP, err := nkeys.CreateAccount()
+	require_NoError(t, err)
+	accountPub, err := accountKP.PublicKey()
+	require_NoError(t, err)
+	accountClaim := jwt.NewAccountClaims(accountPub)
+	accountJWT, err := accountClaim.Encode(op2SigningKey)
+	require_NoError(t, err)
+	require_Equal(t, updateJwt(t, s.ClientURL(), sysCreds, accountJWT, 1), 1)
+
+	// An unrelated operator must not be able to replace the stored account JWT.
+	untrustedOperator, err := nkeys.CreateOperator()
+	require_NoError(t, err)
+	untrustedClaim := jwt.NewAccountClaims(accountPub)
+	untrustedClaim.IssuedAt = time.Now().Add(time.Second).Unix()
+	untrustedJWT, err := untrustedClaim.Encode(untrustedOperator)
+	require_NoError(t, err)
+	require_Equal(t, updateJwt(t, s.ClientURL(), sysCreds, untrustedJWT, 1), 0)
+	storedJWT, err := s.AccountResolver().(*DirAccResolver).LoadAcc(accountPub)
+	require_NoError(t, err)
+	require_Equal(t, storedJWT, accountJWT)
+
+	// The second operator's signing key is also trusted for account deletion.
+	nc := natsConnect(t, s.ClientURL(), nats.UserCredentials(sysCreds))
+	defer nc.Close()
+	deleteClaim := jwt.NewGenericClaims(op2SigningKeyPub)
+	deleteClaim.Data["accounts"] = []string{accountPub}
+	deleteJWT, err := deleteClaim.Encode(op2SigningKey)
+	require_NoError(t, err)
+	resp, err := nc.Request(accDeleteReqSubj, []byte(deleteJWT), time.Second)
+	require_NoError(t, err)
+	require_Contains(t, string(resp.Data), "deleted 1 accounts")
+}
+
 func TestJWTAccountProtectedImport(t *testing.T) {
 	srvFmt := `
 		port: -1
