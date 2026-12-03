@@ -2817,8 +2817,9 @@ func (acc *Account) updateLeafNodesEx(sub *subscription, delta int32, hubOnly bo
 	acc.lmu.RLock()
 	defer acc.lmu.RUnlock()
 
-	// Do this once.
+	// Do these once, not for every leafnode.
 	subject := string(sub.subject)
+	key := keyFromSub(sub)
 
 	// Walk the connected leafnodes from a random starting point to avoid
 	// concurrent callers all contending over leafs in the same order.
@@ -2858,7 +2859,7 @@ func (acc *Account) updateLeafNodesEx(sub *subscription, delta int32, hubOnly bo
 			// can change, and to initializes mperms for wildcard subscriptions
 			// that collide with deny rules.
 			if isLDS || delta <= 0 || ln.canSubscribe(subject) {
-				ln.updateSmap(sub, delta, isLDS)
+				ln.updateSmap(sub, key, delta, isLDS)
 			}
 			ln.mu.Unlock()
 		}
@@ -2872,9 +2873,9 @@ func (acc *Account) updateLeafNodes(sub *subscription, delta int32) {
 }
 
 // This will make an update to our internal smap and determine if we should send out
-// an interest update to the remote side.
+// an interest update to the remote side. The key is keyFromSub(sub).
 // Lock should be held.
-func (c *client) updateSmap(sub *subscription, delta int32, isLDS bool) {
+func (c *client) updateSmap(sub *subscription, key string, delta int32, isLDS bool) {
 	if c.leaf.smap == nil {
 		return
 	}
@@ -2899,7 +2900,6 @@ func (c *client) updateSmap(sub *subscription, delta int32, isLDS bool) {
 		}
 	}
 
-	key := keyFromSub(sub)
 	n, ok := c.leaf.smap[key]
 	if delta < 0 && !ok {
 		return
@@ -2984,7 +2984,7 @@ func (c *client) sendLeafNodeSubUpdate(key string, n int64) {
 		}
 	}
 	// If we are here we can send over to the other side.
-	_b := [64]byte{}
+	_b := [256]byte{}
 	b := bytes.NewBuffer(_b[:0])
 	c.writeLeafSub(b, key, n)
 	c.enqueueProto(b.Bytes())
@@ -3045,7 +3045,8 @@ func (c *client) writeLeafSub(w *bytes.Buffer, key string, n int64) {
 		return
 	}
 	if n > 0 {
-		w.WriteString("LS+ " + key)
+		w.WriteString("LS+ ")
+		w.WriteString(key)
 		// Check for queue semantics, if found write n.
 		if strings.Contains(key, " ") {
 			w.WriteString(" ")
@@ -3065,7 +3066,8 @@ func (c *client) writeLeafSub(w *bytes.Buffer, key string, n int64) {
 			c.traceOutOp("LS+", []byte(key))
 		}
 	} else {
-		w.WriteString("LS- " + key)
+		w.WriteString("LS- ")
+		w.WriteString(key)
 		if c.trace {
 			c.traceOutOp("LS-", []byte(key))
 		}
