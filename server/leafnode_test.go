@@ -12689,6 +12689,100 @@ func BenchmarkLeafNodeIsolatedSpokeInitialSubs(b *testing.B) {
 	}
 }
 
+func BenchmarkLeafNodeGatewayInterestUpdates(b *testing.B) {
+	for _, test := range []struct {
+		leafs int
+		close bool // Measures the gateway close that undoes the RS+, instead of the RS+.
+		late  bool // Leafnodes connect after the RS+, building their interest from the gateway.
+	}{{10, false, false}, {10, true, false}, {50, false, false}, {50, true, false}, {50, true, true}} {
+		b.Run(fmt.Sprintf("Leafs=%d/Close=%v/Late=%v", test.leafs, test.close, test.late), func(b *testing.B) {
+			o := DefaultOptions()
+			o.LeafNode.Host = "127.0.0.1"
+			o.LeafNode.Port = -1
+			s := RunServer(o)
+			defer s.Shutdown()
+
+			// Leafnode connections that drain everything sent to them.
+			connectLeafs := func() {
+				for i := range test.leafs {
+					lc, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", o.LeafNode.Port))
+					require_NoError(b, err)
+					b.Cleanup(func() { lc.Close() })
+					br := bufio.NewReader(lc)
+					_, err = br.ReadString('\n')
+					require_NoError(b, err)
+					_, err = fmt.Fprintf(lc, "CONNECT {\"verbose\":false,\"pedantic\":false,\"name\":\"leaf%d\",\"headers\":true}\r\n", i)
+					require_NoError(b, err)
+					go func() {
+						for {
+							l, err := br.ReadSlice('\n')
+							if err != nil && err != bufio.ErrBufferFull {
+								return
+							}
+							if string(l) == "PING\r\n" {
+								lc.Write([]byte("PONG\r\n"))
+							}
+						}
+					}()
+				}
+				checkLeafNodeConnectedCount(b, s, test.leafs)
+				checkFor(b, 5*time.Second, 10*time.Millisecond, func() error {
+					s.mu.RLock()
+					defer s.mu.RUnlock()
+					for _, ln := range s.leafs {
+						ln.mu.RLock()
+						ready := ln.leaf.smap != nil
+						ln.mu.RUnlock()
+						if !ready {
+							return fmt.Errorf("leafnode not ready")
+						}
+					}
+					return nil
+				})
+			}
+			if !test.late {
+				connectLeafs()
+			}
+
+			// An outbound gateway in interest-only mode, receiving RS+ with long subjects.
+			nc, rc := net.Pipe()
+			defer nc.Close()
+			defer rc.Close()
+			gwc := &client{srv: s, kind: GATEWAY, nc: nc, gw: &gateway{outbound: true, outsim: &sync.Map{}}}
+			gwc.initClient()
+			gwc.gw.outsim.Store(globalAccountName, &outsie{mode: InterestOnly, ni: make(map[string]struct{}), sl: NewSublistForServer(s)})
+			// Registered so late leafnodes pick up its interest, like a connected gateway.
+			s.gateway.Lock()
+			s.gateway.outo = append(s.gateway.outo, gwc)
+			s.gateway.Unlock()
+			var buf []byte
+			for i := range b.N {
+				buf = fmt.Appendf(buf, "RS+ %s svc.BudgetThresholdBreachStatus.%036d.*\r\n", globalAccountName, i)
+			}
+			// Parse and flush the leafnodes per read, like the gateway readLoop.
+			b.ReportAllocs()
+			b.ResetTimer()
+			if test.close {
+				b.StopTimer()
+			}
+			for len(buf) > 0 {
+				n := min(len(buf), maxBufSize)
+				require_NoError(b, gwc.parse(buf[:n]))
+				gwc.flushClients(0)
+				buf = buf[n:]
+			}
+			if test.late {
+				connectLeafs()
+			}
+			if test.close {
+				// Undo every RS+ for the leafnodes, like the gateway closing does.
+				b.StartTimer()
+				s.removeRemoteGatewayConnection(gwc)
+			}
+		})
+	}
+}
+
 func TestLeafNodeClusterIsolatedLeafSubjectPropagation(t *testing.T) {
 	spokeTmpl := `
 		port: -1
@@ -15164,8 +15258,9 @@ func TestLeafNodeInterestLeakOnGatewayClose(t *testing.T) {
 	// down, where its re-created subscriptions would be real interest.
 	ncb := natsConnect(t, b.ClientURL(), nats.NoReconnect())
 	defer ncb.Close()
+	var last *nats.Subscription
 	for i := range numSubjects {
-		natsSubSync(t, ncb, fmt.Sprintf("foo.%d", i))
+		last = natsSubSync(t, ncb, fmt.Sprintf("foo.%d", i))
 		natsQueueSubSync(t, ncb, fmt.Sprintf("bar.%d", i), "workers")
 	}
 	natsFlush(t, ncb)
@@ -15178,6 +15273,11 @@ func TestLeafNodeInterestLeakOnGatewayClose(t *testing.T) {
 	}
 	natsFlush(t, nca)
 	checkFor(t, 5*time.Second, 25*time.Millisecond, func() error { return checkInterest(true) })
+
+	// A single RS- from the gateway must reach the leafnode on its own.
+	natsUnsub(t, last)
+	natsFlush(t, ncb)
+	checkSubNoInterest(t, ln, globalAccountName, last.Subject, time.Second)
 
 	b.Shutdown()
 	waitForOutboundGateways(t, a, 0, 2*time.Second)
