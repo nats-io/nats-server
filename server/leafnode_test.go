@@ -12689,6 +12689,76 @@ func BenchmarkLeafNodeIsolatedSpokeInitialSubs(b *testing.B) {
 	}
 }
 
+func BenchmarkLeafNodeGatewayInterestUpdates(b *testing.B) {
+	for _, numLeafs := range []int{10, 50} {
+		b.Run(fmt.Sprintf("Leafs=%d", numLeafs), func(b *testing.B) {
+			o := DefaultOptions()
+			o.LeafNode.Host = "127.0.0.1"
+			o.LeafNode.Port = -1
+			s := RunServer(o)
+			defer s.Shutdown()
+
+			// Leafnode connections that drain everything sent to them.
+			for i := range numLeafs {
+				lc, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", o.LeafNode.Port))
+				require_NoError(b, err)
+				defer lc.Close()
+				br := bufio.NewReader(lc)
+				_, err = br.ReadString('\n')
+				require_NoError(b, err)
+				_, err = fmt.Fprintf(lc, "CONNECT {\"verbose\":false,\"pedantic\":false,\"name\":\"leaf%d\",\"headers\":true}\r\n", i)
+				require_NoError(b, err)
+				go func() {
+					for {
+						l, err := br.ReadSlice('\n')
+						if err != nil && err != bufio.ErrBufferFull {
+							return
+						}
+						if string(l) == "PING\r\n" {
+							lc.Write([]byte("PONG\r\n"))
+						}
+					}
+				}()
+			}
+			checkLeafNodeConnectedCount(b, s, numLeafs)
+			checkFor(b, 5*time.Second, 10*time.Millisecond, func() error {
+				s.mu.RLock()
+				defer s.mu.RUnlock()
+				for _, ln := range s.leafs {
+					ln.mu.RLock()
+					ready := ln.leaf.smap != nil
+					ln.mu.RUnlock()
+					if !ready {
+						return fmt.Errorf("leafnode not ready")
+					}
+				}
+				return nil
+			})
+
+			// An outbound gateway in interest-only mode, receiving RS+ with long subjects.
+			nc, rc := net.Pipe()
+			defer nc.Close()
+			defer rc.Close()
+			gwc := &client{srv: s, kind: GATEWAY, nc: nc, gw: &gateway{outsim: &sync.Map{}}}
+			gwc.initClient()
+			gwc.gw.outsim.Store(globalAccountName, &outsie{mode: InterestOnly, ni: make(map[string]struct{}), sl: NewSublistForServer(s)})
+			var buf []byte
+			for i := range b.N {
+				buf = fmt.Appendf(buf, "RS+ %s svc.BudgetThresholdBreachStatus.%036d.*\r\n", globalAccountName, i)
+			}
+			// Parse and flush the leafnodes per read, like the gateway readLoop.
+			b.ReportAllocs()
+			b.ResetTimer()
+			for len(buf) > 0 {
+				n := min(len(buf), maxBufSize)
+				require_NoError(b, gwc.parse(buf[:n]))
+				gwc.flushClients(0)
+				buf = buf[n:]
+			}
+		})
+	}
+}
+
 func TestLeafNodeClusterIsolatedLeafSubjectPropagation(t *testing.T) {
 	spokeTmpl := `
 		port: -1
