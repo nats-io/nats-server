@@ -758,8 +758,12 @@ func (c *client) initClient() {
 			c.out.wtp = WriteTimeoutPolicyClose
 		}
 	}
-	// TLS conns accepted on the websocket port have a progressWriteConn below TLS.
-	if tc, ok := c.nc.(*tls.Conn); ok && c.out.wtp == WriteTimeoutPolicyRetry {
+	// TLS conns accepted on the websocket port, or to an HTTPS proxy, have a progressWriteConn below TLS.
+	nc := c.nc
+	if pc, ok := nc.(*proxyTunnelConn); ok {
+		nc = pc.Conn
+	}
+	if tc, ok := nc.(*tls.Conn); ok && c.out.wtp == WriteTimeoutPolicyRetry {
 		if pwc, ok := tc.NetConn().(*progressWriteConn); ok {
 			c.out.pwc = pwc
 		}
@@ -7121,7 +7125,8 @@ func (c *client) doTLSHandshake(typ string, solicit bool, url *url.URL, tlsConfi
 
 	// TLS can't be written to after a write timed out, so to retry on a write
 	// timeout the deadline is handled below TLS.
-	if c.out.wtp == WriteTimeoutPolicyRetry {
+	// Over an HTTPS proxy's TLS, the one below that is used.
+	if c.out.wtp == WriteTimeoutPolicyRetry && c.out.pwc == nil {
 		c.out.pwc = &progressWriteConn{Conn: c.nc}
 		c.nc = c.out.pwc
 	}
