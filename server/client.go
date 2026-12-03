@@ -757,6 +757,13 @@ func (c *client) initClient() {
 			c.out.wtp = WriteTimeoutPolicyClose
 		}
 	}
+	// TLS conns accepted on the websocket port have a progressWriteConn below TLS.
+	if tc, ok := c.nc.(*tls.Conn); ok && c.out.wtp == WriteTimeoutPolicyRetry {
+		if pwc, ok := tc.NetConn().(*progressWriteConn); ok {
+			pwc.retry.Store(true)
+			c.out.pwc = pwc
+		}
+	}
 	c.out.mp = opts.MaxPending
 	// Snapshot max control line since currently can not be changed on reload and we
 	// were checking it on each call to parse. If this changes and we allow MaxControlLine
