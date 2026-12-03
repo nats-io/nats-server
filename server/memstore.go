@@ -1994,8 +1994,14 @@ func (ms *memStore) LoadNextMsgMulti(sl *gsl.SimpleSublist, start uint64, smp *S
 	fseq, lseq := start, ms.state.LastSeq
 
 	for nseq := fseq; nseq <= lseq; nseq++ {
-		sm, ok := ms.msgs[nseq]
-		if !ok {
+		sm := ms.msgs[nseq]
+		if sm == nil {
+			if end, deleted := ms.dmap.SpanEnd(nseq); deleted {
+				if end >= lseq {
+					break
+				}
+				nseq = end
+			}
 			continue
 		}
 		if sl.HasInterest(sm.subj) {
@@ -2126,7 +2132,17 @@ func (ms *memStore) loadNextMsgLocked(filter string, wc bool, start uint64, smp 
 	}
 
 	for nseq := fseq; nseq <= lseq; nseq++ {
-		if sm, ok := ms.msgs[nseq]; ok && (isAll || eq(sm.subj, filter)) {
+		sm := ms.msgs[nseq]
+		if sm == nil {
+			if end, deleted := ms.dmap.SpanEnd(nseq); deleted {
+				if end >= lseq {
+					break
+				}
+				nseq = end
+			}
+			continue
+		}
+		if isAll || eq(sm.subj, filter) {
 			if smp == nil {
 				smp = new(StoreMsg)
 			}

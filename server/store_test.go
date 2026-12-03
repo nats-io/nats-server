@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -143,6 +144,67 @@ func TestStoreLoadNextMsgWildcardStartBeforeFirstMatch(t *testing.T) {
 			_, nseq, err = fs.LoadNextMsg("foo.*", true, nseq+1, &smv)
 			require_Error(t, err)
 			require_Equal(t, nseq, uint64(101))
+		},
+	)
+}
+
+func TestStoreLoadNextMsgDeletedSpan(t *testing.T) {
+	testAllStoreAllPermutations(
+		t, false,
+		StreamConfig{Name: "TEST", Subjects: []string{"foo.*", "bar"}},
+		func(t *testing.T, store StreamStore) {
+			for _, subj := range []string{"bar", "foo.a", "bar", "bar", "bar", "bar", "foo.a"} {
+				_, _, err := store.StoreMsg(subj, nil, nil, 0)
+				require_NoError(t, err)
+			}
+			for _, seq := range []uint64{1, 3, 4, 5} {
+				removed, err := store.RemoveMsg(seq)
+				require_NoError(t, err)
+				require_True(t, removed)
+			}
+			require_NoError(t, store.SkipMsgs(8, 1))
+
+			for _, tc := range []struct {
+				filters []string
+				start   uint64
+				wantSeq uint64
+				wantErr error
+			}{
+				{[]string{">"}, 1, 2, nil},
+				{[]string{">"}, 4, 6, nil},
+				{[]string{"bar"}, 4, 6, nil},
+				{[]string{"foo.a"}, 4, 7, nil},
+				{[]string{"foo.*"}, 4, 7, nil},
+				{[]string{">"}, 8, 8, ErrStoreEOF},
+				{[]string{">"}, 9, 8, ErrStoreEOF},
+				{[]string{"foo.*", "bar"}, 4, 6, nil},
+				{[]string{"foo.*", "absent"}, 4, 7, nil},
+				{[]string{"foo.*", "bar"}, 8, 8, ErrStoreEOF},
+			} {
+				t.Run(fmt.Sprintf("%s/from_%d", strings.Join(tc.filters, "+"), tc.start), func(t *testing.T) {
+					var sm *StoreMsg
+					var seq uint64
+					var err error
+					if len(tc.filters) == 1 {
+						filter := tc.filters[0]
+						sm, seq, err = store.LoadNextMsg(filter, subjectHasWildcard(filter), tc.start, nil)
+					} else {
+						sl := gsl.NewSimpleSublist()
+						for _, filter := range tc.filters {
+							require_NoError(t, sl.Insert(filter, struct{}{}))
+						}
+						sm, seq, err = store.LoadNextMsgMulti(sl, tc.start, nil)
+					}
+					require_Equal(t, err, tc.wantErr)
+					require_Equal(t, seq, tc.wantSeq)
+					if tc.wantErr == nil {
+						require_NotNil(t, sm)
+						require_Equal(t, sm.seq, tc.wantSeq)
+					} else {
+						require_Equal(t, sm, nil)
+					}
+				})
+			}
 		},
 	)
 }
@@ -1769,6 +1831,68 @@ func TestStoreFilteredStateFirstAndLast(t *testing.T) {
 			)
 		})
 	}
+}
+
+func Benchmark_StoreLoadNextMsgLargeHistory(b *testing.B) {
+	const (
+		history = 500_000_000
+		live    = 1_000_000
+	)
+	run := func(b *testing.B, store StreamStore, start uint64, gap int) {
+		// Keep sequence 1 live so the skipped history is an interior gap.
+		_, _, err := store.StoreMsg("foo", nil, nil, 0)
+		require_NoError(b, err)
+		require_NoError(b, store.SkipMsgs(0, history))
+
+		var last uint64
+		for i := range live {
+			if gap > 0 && i%gap == 0 {
+				require_NoError(b, store.SkipMsgs(0, uint64(min(gap, live-i))))
+			}
+			last, _, err = store.StoreMsg("foo", nil, nil, 0)
+			require_NoError(b, err)
+		}
+
+		var sm StoreMsg
+		b.ReportAllocs()
+		for b.Loop() {
+			next := start
+			for range live {
+				_, seq, err := store.LoadNextMsg("foo", false, next, &sm)
+				if err != nil {
+					b.Fatal(err)
+				}
+				next = seq + 1
+			}
+			require_Equal(b, next, last+1)
+		}
+	}
+
+	runCase := func(name string, start uint64, gap int) {
+		b.Run(name, func(b *testing.B) {
+			cfg := StreamConfig{Name: "TEST", Subjects: []string{"foo"}}
+			b.Run("Memory", func(b *testing.B) {
+				cfg := cfg
+				cfg.Storage = MemoryStorage
+				ms, err := newMemStore(&cfg)
+				require_NoError(b, err)
+				defer ms.Stop()
+				run(b, ms, start, gap)
+			})
+			b.Run("File", func(b *testing.B) {
+				cfg := cfg
+				cfg.Storage = FileStorage
+				fs, err := newFileStore(FileStoreConfig{StoreDir: b.TempDir()}, cfg)
+				require_NoError(b, err)
+				defer fs.Stop()
+				run(b, fs, start, gap)
+			})
+		})
+	}
+	for _, gap := range []int{0, 1, 2, 3, 4, 256, 512, 1024} {
+		runCase(fmt.Sprintf("Gap=%d", gap), history+2, gap)
+	}
+	runCase("InitialGap", 2, 0)
 }
 
 // Resolving last sequences for many subjects whose last messages are spread
