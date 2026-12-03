@@ -2863,44 +2863,37 @@ func (acc *Account) updateLeafNodesEx(sub *subscription, delta int32, hubOnly bo
 		if ln == sub.client {
 			continue
 		}
-		ln.mu.RLock()
+		ln.mu.Lock()
 		// Don't advertise interest from leafnodes to this isolated leafnode connection.
 		if (sub.client.kind == LEAF || sub.leaf) && ln.isIsolatedLeafNode() {
-			ln.mu.RUnlock()
+			ln.mu.Unlock()
 			continue
 		}
 		// If `hubOnly` is true, it means that we want to update only leafnodes
 		// that connect to this server (so isHubLeafNode() would return `true`).
 		if hubOnly && !ln.isHubLeafNode() {
-			ln.mu.RUnlock()
+			ln.mu.Unlock()
 			continue
 		}
 		// Check to make sure this sub does not have an origin cluster that matches the leafnode.
 		// If skipped, make sure that we still let go the "$LDS." subscription that allows
 		// the detection of loops as long as different cluster.
 		clusterDifferent := cluster != ln.remoteCluster()
+		// Check permissions once under the write lock, canSubscribe may initialize mperms.
 		update := (isLDS && clusterDifferent) ||
-			((cluster == _EMPTY_ || clusterDifferent) && (delta <= 0 || ln.canSubscribeInternal(subject)))
-		ln.mu.RUnlock()
-		if update {
-			ln.mu.Lock()
-			// The leaf role, isolation mode, and remote cluster are stable
-			// for the connection. Recheck canSubscribe here since permissions
-			// can change, and to initializes mperms for wildcard subscriptions
-			// that collide with deny rules.
-			if (isLDS || delta <= 0 || ln.canSubscribe(subject)) && ln.updateSmap(sub, key, delta, isLDS) {
-				if pc != nil {
-					pc.addToPCD(ln)
-					// The writeLoop doesn't wait for the flush with a full buffer pending.
-					if ln.out.pb >= maxBufSize {
-						ln.flushSignal()
-					}
-				} else {
+			((cluster == _EMPTY_ || clusterDifferent) && (delta <= 0 || ln.canSubscribe(subject)))
+		if update && ln.updateSmap(sub, key, delta, isLDS) {
+			if pc != nil {
+				pc.addToPCD(ln)
+				// The writeLoop doesn't wait for the flush with a full buffer pending.
+				if ln.out.pb >= maxBufSize {
 					ln.flushSignal()
 				}
+			} else {
+				ln.flushSignal()
 			}
-			ln.mu.Unlock()
 		}
+		ln.mu.Unlock()
 	}
 }
 
