@@ -2490,6 +2490,20 @@ func (c *client) processLeafNodeConnect(s *Server, arg []byte, lang string) erro
 		return ErrMissingAccount
 	}
 
+	// The leaf auth timer may have closed the connection while the
+	// CONNECT was being processed. Do the cleanup before registering the
+	// cluster, otherwise the count registered below would never be
+	// removed since the close path already did the account cleanup.
+	c.mu.Lock()
+	closedEarly := c.isClosed()
+	c.mu.Unlock()
+	if closedEarly {
+		if prev := acc.removeClient(c); prev == 1 {
+			s.decActiveAccounts()
+		}
+		return nil
+	}
+
 	// Register the cluster, even if empty, as long as we are acting as a hub.
 	if !proto.Hub {
 		acc.registerLeafNodeCluster(proto.Cluster)
