@@ -1179,6 +1179,9 @@ func validateOptions(o *Options) error {
 		return fmt.Errorf("max_payload (%v) cannot be higher than max_pending (%v)",
 			o.MaxPayload, o.MaxPending)
 	}
+	if o.MaxConnectControlLine < 0 {
+		return fmt.Errorf("max_connect_control_line (%d) cannot be negative", o.MaxConnectControlLine)
+	}
 	if o.ServerName != _EMPTY_ && strings.Contains(o.ServerName, " ") {
 		return errors.New("server name cannot contain spaces")
 	}

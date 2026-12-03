@@ -2666,6 +2666,11 @@ func TestMaxConnectControlLineConfig(t *testing.T) {
 		_, err = ProcessConfigFile(confFileName)
 		require_Error(t, err)
 	}
+
+	opts = &Options{MaxConnectControlLine: -1}
+	require_Error(t, validateOptions(opts))
+	_, err = NewServer(opts)
+	require_Error(t, err)
 }
 
 func TestLargeMaxPayload(t *testing.T) {

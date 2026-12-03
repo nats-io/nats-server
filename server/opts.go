@@ -469,7 +469,7 @@ type Options struct {
 	HTTPSPort                  int           `json:"https_port"`
 	AuthTimeout                float64       `json:"auth_timeout"`
 	MaxControlLine             int32         `json:"max_control_line"`
-	MaxConnectControlLine      int32         `json:"max_connect_control_line,omitempty"`
+	MaxConnectControlLine      int32         `json:"-"`
 	MaxPayload                 int32         `json:"max_payload"`
 	MaxPending                 int64         `json:"max_pending"`
 	NoFastProducerStall        bool          `json:"-"`

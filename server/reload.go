@@ -667,13 +667,8 @@ type maxConnectControlLineOption struct {
 	newValue int32
 }
 
-// Apply the setting by updating each client.
+// Apply is a no-op because the limit is read from options when parsing CONNECT.
 func (m *maxConnectControlLineOption) Apply(server *Server) {
-	server.mu.Lock()
-	for _, client := range server.clients {
-		atomic.StoreInt32(&client.cmcl, m.newValue)
-	}
-	server.mu.Unlock()
 	server.Noticef("Reloaded: max_connect_control_line = %d", m.newValue)
 }
 

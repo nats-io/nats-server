@@ -16,6 +16,7 @@ package server
 import (
 	"bytes"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -1057,7 +1058,8 @@ func TestMaxConnectControlLine(t *testing.T) {
 				t.Run(fmt.Sprintf("split-%d", split), func(t *testing.T) {
 					c := dummyClient()
 					c.setNoReconnect()
-					c.mcl, c.cmcl = test.mcl, test.cmcl
+					c.mcl = test.mcl
+					c.srv.opts.MaxConnectControlLine = test.cmcl
 
 					err := c.parse(connect[:split])
 					if err == nil {
@@ -1075,6 +1077,47 @@ func TestMaxConnectControlLine(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("redacts secrets in error context", func(t *testing.T) {
+		c := dummyClient()
+		c.setNoReconnect()
+		c.srv.opts.MaxConnectControlLine = 16
+
+		secretConnect := []byte(`CONNECT {"pass":"s3cr3t","auth_token":"tok123","sig":"sig456"}` + "\r\n")
+		err := c.parse(secretConnect)
+		require_Error(t, err, ErrMaxControlLine)
+		ctx := UnpackIfErrorCtx(err)
+		require_Contains(t, ctx, "max_connect_control_line", "[REDACTED]")
+		require_False(t, strings.Contains(ctx, "s3cr3t"))
+		require_False(t, strings.Contains(ctx, "tok123"))
+		require_False(t, strings.Contains(ctx, "sig456"))
+	})
+
+	t.Run("non-client keeps max_control_line upper bound", func(t *testing.T) {
+		newNonClient := func(kind int, mcl, cmcl int32) *client {
+			c := dummyClient()
+			c.setNoReconnect()
+			c.kind = kind
+			switch kind {
+			case ROUTER:
+				c.route = &route{}
+			case GATEWAY:
+				c.gw = &gateway{outbound: false, connected: true, insim: make(map[string]*insie)}
+			}
+			c.mcl = mcl
+			c.srv.opts.MaxConnectControlLine = cmcl
+			return c
+		}
+		for _, kind := range []int{LEAF, ROUTER, GATEWAY} {
+			c := newNonClient(kind, 8, 16)
+			require_NoError(t, c.parse(append([]byte("CONNECT "), bytes.Repeat([]byte("x"), 40)...)))
+
+			c = newNonClient(kind, 8, 1024)
+			err := c.parse(append([]byte("CONNECT "), bytes.Repeat([]byte("x"), 129)...))
+			require_Error(t, err, ErrMaxControlLine)
+			require_Contains(t, UnpackIfErrorCtx(err), "max_control_line")
+		}
+	})
 }
 
 func TestMaxControlLineNonClientUpperBound(t *testing.T) {

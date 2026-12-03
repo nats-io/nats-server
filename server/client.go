@@ -272,7 +272,6 @@ type client struct {
 	mpay       int32
 	msubs      int32
 	mcl        int32
-	cmcl       int32
 	mu         sync.RWMutex
 	cid        uint64
 	start      time.Time
@@ -765,7 +764,6 @@ func (c *client) initClient() {
 	if c.mcl == 0 {
 		c.mcl = MAX_CONTROL_LINE_SIZE
 	}
-	c.cmcl = opts.MaxConnectControlLine
 
 	c.subs = make(map[string]*subscription)
 	c.echo = true

@@ -34,7 +34,6 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -4227,25 +4226,41 @@ func TestConfigReloadMaxConnectControlLine(t *testing.T) {
 	s, _ := RunServerWithConfig(conf)
 	defer s.Shutdown()
 
+	checkVarz := func(expected int32) {
+		t.Helper()
+		v, err := s.Varz(nil)
+		require_NoError(t, err)
+		require_Equal(t, v.MaxConnectControlLine, expected)
+		b, err := json.Marshal(v)
+		require_NoError(t, err)
+		if expected == 0 {
+			require_False(t, strings.Contains(string(b), `"max_connect_control_line"`))
+		} else {
+			require_Contains(t, string(b), fmt.Sprintf(`"max_connect_control_line":%d`, expected))
+		}
+	}
+
 	longName := nats.Name(strings.Repeat("x", MAX_CONTROL_LINE_SIZE+100))
-	nc := natsConnect(t, s.ClientURL())
-	defer nc.Close()
-	cid, err := nc.GetClientID()
-	require_NoError(t, err)
-	c := s.getClient(cid)
-	require_NotNil(t, c)
-	require_Equal(t, atomic.LoadInt32(&c.cmcl), 0)
+	checkVarz(0)
+	_, err := nats.Connect(s.ClientURL(), longName)
+	require_Error(t, err)
 
 	reloadUpdateConfig(t, s, conf, listen+"; max_connect_control_line: 8192")
-	require_Equal(t, atomic.LoadInt32(&c.cmcl), 8192)
-	require_Equal(t, atomic.LoadInt32(&c.mcl), MAX_CONTROL_LINE_SIZE)
+	require_Equal(t, s.getOpts().MaxConnectControlLine, 8192)
+	require_Equal(t, s.getOpts().MaxControlLine, MAX_CONTROL_LINE_SIZE)
+	checkVarz(8192)
 
 	natsConnect(t, s.ClientURL(), longName).Close()
 
 	reloadUpdateConfig(t, s, conf, listen)
-	require_Equal(t, atomic.LoadInt32(&c.cmcl), 0)
+	require_Equal(t, s.getOpts().MaxConnectControlLine, 0)
+	checkVarz(0)
 	_, err = nats.Connect(s.ClientURL(), longName)
 	require_Error(t, err)
+
+	badOpts := s.getOpts().Clone()
+	badOpts.MaxConnectControlLine = -1
+	require_Error(t, s.ReloadOptions(badOpts))
 }
 
 type testCustomAuth struct{}
