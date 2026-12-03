@@ -34,6 +34,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unique"
 
 	"github.com/klauspost/compress/s2"
 	"github.com/nats-io/jwt/v2"
@@ -86,7 +87,8 @@ type leaf struct {
 	// Used to suppress sub and unsub interest. Same as routes but our audience
 	// here is tied to this leaf node. This will hold all subscriptions except this
 	// leaf nodes. This represents all the interest we want to send to the other side.
-	smap map[string]int64
+	// Keys are interned, so lookups for each leafnode compare a handle, not the string.
+	smap map[unique.Handle[string]]int64
 	// This map will contain all the subscriptions that have been added to the smap
 	// during initLeafNodeSmapAndSendSubs. It is short lived and is there to avoid
 	// race between processing of a sub where sub is added to account sublist but
@@ -2719,7 +2721,7 @@ func (s *Server) initLeafNodeSmapAndSendSubs(c *client) {
 
 	// Now walk the results and add them to our smap
 	rc := c.leaf.remoteCluster
-	c.leaf.smap = make(map[string]int64)
+	c.leaf.smap = make(map[unique.Handle[string]]int64)
 	for _, sub := range subs {
 		// Don't advertise interest from leafnodes to this isolated leafnode connection.
 		if isIsolated && (sub.client.kind == LEAF || sub.leaf) {
@@ -2738,7 +2740,7 @@ func (s *Server) initLeafNodeSmapAndSendSubs(c *client) {
 			if len(sub.queue) > 0 && sub.qw > 0 {
 				count = int64(sub.qw)
 			}
-			c.leaf.smap[keyFromSub(sub)] += count
+			c.leaf.smap[unique.Make(keyFromSub(sub))] += count
 			if c.leaf.tsub == nil {
 				c.leaf.tsub = make(map[*subscription]struct{})
 			}
@@ -2747,29 +2749,29 @@ func (s *Server) initLeafNodeSmapAndSendSubs(c *client) {
 	}
 	// FIXME(dlc) - We need to update appropriately on an account claims update.
 	for _, isubj := range ims {
-		c.leaf.smap[isubj]++
+		c.leaf.smap[unique.Make(isubj)]++
 	}
 	// If we have gateways enabled we need to make sure the other side sends us responses
 	// that have been augmented from the original subscription.
 	// TODO(dlc) - Should we lock this down more?
 	if applyGlobalRouting {
-		c.leaf.smap[gwReplyPrefix+">"]++
+		c.leaf.smap[unique.Make(gwReplyPrefix+">")]++
 	}
 	// Detect loops by subscribing to a specific subject and checking
 	// if this sub is coming back to us.
-	c.leaf.smap[lds]++
+	c.leaf.smap[unique.Make(lds)]++
 
 	// Check if we need to add an existing siReply to our map.
 	// This will be a prefix so add on the wildcard.
 	if siReply != nil {
 		wcsub := append(siReply, '>')
-		c.leaf.smap[string(wcsub)]++
+		c.leaf.smap[unique.Make(string(wcsub))]++
 	}
 	// Queue all protocols. There is no max pending limit for LN connection,
 	// so we don't need chunking. The writes will happen from the writeLoop.
 	var b bytes.Buffer
 	for key, n := range c.leaf.smap {
-		c.writeLeafSub(&b, key, n)
+		c.writeLeafSub(&b, key.Value(), n)
 	}
 	if b.Len() > 0 {
 		c.enqueueProto(b.Bytes())
@@ -2847,7 +2849,7 @@ func (acc *Account) updateLeafNodesEx(sub *subscription, delta int32, hubOnly bo
 
 	// Do these once, not for every leafnode.
 	subject := string(sub.subject)
-	key := keyFromSub(sub)
+	key := unique.Make(keyFromSub(sub))
 
 	// Walk the connected leafnodes from a random starting point to avoid
 	// concurrent callers all contending over leafs in the same order.
@@ -2909,10 +2911,10 @@ func (acc *Account) updateLeafNodes(sub *subscription, delta int32) {
 }
 
 // This will make an update to our internal smap and determine if we should send out
-// an interest update to the remote side. The key is keyFromSub(sub).
+// an interest update to the remote side. The key is keyFromSub(sub), interned.
 // Returns true if an update was queued, the caller then signals the flush.
 // Lock should be held.
-func (c *client) updateSmap(sub *subscription, key string, delta int32, isLDS bool) bool {
+func (c *client) updateSmap(sub *subscription, key unique.Handle[string], delta int32, isLDS bool) bool {
 	if c.leaf.smap == nil {
 		return false
 	}
@@ -2951,7 +2953,7 @@ func (c *client) updateSmap(sub *subscription, key string, delta int32, isLDS bo
 	} else {
 		delete(c.leaf.smap, key)
 	}
-	return update && c.queueLeafNodeSubUpdate(key, n)
+	return update && c.queueLeafNodeSubUpdate(key.Value(), n)
 }
 
 // Used to force add subjects to the subject map.
@@ -2962,12 +2964,13 @@ func (c *client) forceAddToSmap(subj string) {
 	if c.leaf.smap == nil {
 		return
 	}
-	n := c.leaf.smap[subj]
+	key := unique.Make(subj)
+	n := c.leaf.smap[key]
 	if n != 0 {
 		return
 	}
 	// Place into the map since it was not there.
-	c.leaf.smap[subj] = 1
+	c.leaf.smap[key] = 1
 	c.sendLeafNodeSubUpdate(subj, 1)
 }
 
@@ -2979,17 +2982,18 @@ func (c *client) forceRemoveFromSmap(subj string) {
 	if c.leaf.smap == nil {
 		return
 	}
-	n := c.leaf.smap[subj]
+	key := unique.Make(subj)
+	n := c.leaf.smap[key]
 	if n == 0 {
 		return
 	}
 	n--
 	if n == 0 {
 		// Remove is now zero
-		delete(c.leaf.smap, subj)
+		delete(c.leaf.smap, key)
 		c.sendLeafNodeSubUpdate(subj, 0)
 	} else {
-		c.leaf.smap[subj] = n
+		c.leaf.smap[key] = n
 	}
 }
 
