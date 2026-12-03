@@ -673,6 +673,8 @@ func establishHTTPProxyTunnel(proxyURL, targetHost string, timeout time.Duration
 		if tlsTimeout <= 0 {
 			tlsTimeout = DEFAULT_LEAF_TLS_TIMEOUT
 		}
+		// Below the proxy's TLS, initClient turns on its retry if the write timeout policy is retry.
+		conn = &progressWriteConn{Conn: conn}
 		tlsConn := tls.Client(conn, cfg)
 		// The TLS handshake has its own timeout, like other TLS handshakes.
 		if err := tlsConn.SetDeadline(time.Now().Add(tlsTimeout)); err != nil {
