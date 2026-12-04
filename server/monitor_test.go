@@ -6907,6 +6907,47 @@ func TestServerHealthz(t *testing.T) {
 			t.Fatalf("Expected status 'ok' with JSServerOnly, got %q", status.Status)
 		}
 	})
+
+	t.Run("OrphanedTempFileCleanedAndIgnoredByHealthz", func(t *testing.T) {
+		storeDir := t.TempDir()
+		jsDir := filepath.Join(storeDir, JetStreamStoreDir)
+		require_NoError(t, os.MkdirAll(jsDir, defaultDirPerms))
+
+		orphaned := filepath.Join(jsDir, "_test_3146608725")
+		require_NoError(t, os.WriteFile(orphaned, nil, 0o600))
+
+		opts := DefaultMonitorOptions()
+		opts.JetStream = true
+		opts.StoreDir = storeDir
+		s := RunServer(opts)
+		defer s.Shutdown()
+
+		if _, err := os.Stat(orphaned); !os.IsNotExist(err) {
+			t.Fatalf("Expected orphaned JetStream test file %q to be removed at startup, err=%v", orphaned, err)
+		}
+
+		// A regular file present in StoreDir must not be mistaken for an account folder.
+		stray := filepath.Join(s.StoreDir(), "_test_9999999999")
+		require_NoError(t, os.WriteFile(stray, nil, 0o600))
+
+		for _, hOpts := range []*HealthzOptions{nil, {Details: true}} {
+			status := s.Healthz(hOpts)
+			if status.StatusCode != http.StatusOK || status.Status != "ok" {
+				t.Fatalf("Expected ok healthz with stray file in StoreDir, got code=%d status=%q err=%q errs=%+v",
+					status.StatusCode, status.Status, status.Error, status.Errors)
+			}
+		}
+
+		// Verify symlinked directory entries are still treated as directories (unresolved account error).
+		targetDir := t.TempDir()
+		symAcc := filepath.Join(s.StoreDir(), "_sym_unknown_account")
+		if err := os.Symlink(targetDir, symAcc); err == nil {
+			status := s.Healthz(nil)
+			if status.StatusCode == http.StatusOK || status.Error == _EMPTY_ {
+				t.Fatalf("Expected symlinked account dir to still be checked by healthz, got status=%+v", status)
+			}
+		}
+	})
 }
 
 // When we converted ipq to use generics we still were using sync.Map. Currently you can not convert
