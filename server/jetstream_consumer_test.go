@@ -15419,3 +15419,68 @@ func TestJetStreamConsumerLastPerSubjectSkipListEndsInRemovedEntries(t *testing.
 		})
 	}
 }
+
+func TestJetStreamConsumerNakPreservedAcrossUnrelatedSubjectPurge(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:     "TEST",
+		Subjects: []string{"foo.*"},
+	})
+	require_NoError(t, err)
+
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{
+		Durable:   "C",
+		AckPolicy: nats.AckExplicitPolicy,
+		AckWait:   10 * time.Second,
+	})
+	require_NoError(t, err)
+
+	sendStreamMsg(t, nc, "foo.a", "keep-1")
+	sendStreamMsg(t, nc, "foo.b", "purge-2")
+	sendStreamMsg(t, nc, "foo.a", "keep-3")
+
+	sub, err := js.PullSubscribe("foo.*", "C", nats.Bind("TEST", "C"))
+	require_NoError(t, err)
+	defer sub.Unsubscribe()
+
+	msgs, err := sub.Fetch(3, nats.MaxWait(2*time.Second))
+	require_NoError(t, err)
+	require_Len(t, len(msgs), 3)
+	for _, m := range msgs {
+		require_NoError(t, m.Nak())
+	}
+
+	mset, err := s.GlobalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	o := mset.lookupConsumer("C")
+	require_NotNil(t, o)
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		o.mu.RLock()
+		defer o.mu.RUnlock()
+		if len(o.rdq) != 3 {
+			return fmt.Errorf("expected 3 entries in rdq, got %d", len(o.rdq))
+		}
+		return nil
+	})
+
+	// Purge only foo.b; the NAKed foo.a messages must remain queued for immediate redelivery.
+	require_NoError(t, js.PurgeStream("TEST", &nats.StreamPurgeRequest{Subject: "foo.b"}))
+
+	redelivered, err := sub.Fetch(2, nats.MaxWait(2*time.Second))
+	require_NoError(t, err)
+	require_Len(t, len(redelivered), 2)
+	require_Equal(t, string(redelivered[0].Data), "keep-1")
+	require_Equal(t, string(redelivered[1].Data), "keep-3")
+	for _, m := range redelivered {
+		require_NoError(t, m.AckSync())
+	}
+
+	// The purged foo.b message must not be redelivered or remain pending.
+	_, err = sub.Fetch(1, nats.MaxWait(200*time.Millisecond))
+	require_Error(t, err, nats.ErrTimeout)
+}
