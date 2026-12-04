@@ -1350,6 +1350,19 @@ func (s *Server) configureAccounts(reloading bool) (map[string]struct{}, error) 
 			a.mu.Unlock()
 			// Will be a no-op in case of the global account since it is already registered.
 			s.registerAccountNoLock(a)
+
+			// An account created by this reload does not go through the
+			// existing-account path above, so none of the service imports copied
+			// by shallowCopy would get a subscription (the ones added by
+			// registerSystemImports are subscribed there). Queue it for the same
+			// pass as the existing accounts. The global account is left out: it
+			// is updated in place, so its previous import subscriptions are never
+			// collected for unsubscribing and queueing it here would subscribe
+			// them twice.
+			if reloading && acc.Name != globalAccountName && len(acc.imports.services) > 0 {
+				// No sids: there is nothing to unsubscribe for this account yet.
+				siMap[a] = nil
+			}
 		}
 
 		// The `acc` account is stored in options, not in the server, and these can be cleared.
@@ -1446,7 +1459,9 @@ func (s *Server) configureAccounts(reloading bool) (map[string]struct{}, error) 
 				}
 			}
 		}
-		// Make sure the subs are running, but only if not reloading.
+		// Make sure the subs are running. On reload, every account that needs its
+		// import subscriptions created or recreated is queued in siMap below, so
+		// this is the startup path.
 		if len(acc.imports.services) > 0 && acc.ic == nil && !reloading {
 			acc.ic = s.createInternalAccountClient()
 			acc.ic.acc = acc
