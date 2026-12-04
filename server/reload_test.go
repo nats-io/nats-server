@@ -34,6 +34,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -8187,5 +8188,122 @@ func TestConfigReloadCheck(t *testing.T) {
 
 			require_Equal(t, verdict(s.Reload()), test.verdict)
 		})
+	}
+}
+
+// An account created by a config reload must have the subscriptions for its
+// service imports created by that same reload, not by the next one.
+func TestConfigReloadAddsAccountServiceImportSubscription(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		sys  string
+	}{
+		{"default system account", ""},
+		{"no system account", "no_system_account: true"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			testConfigReloadAddsAccountServiceImport(t, test.sys)
+		})
+	}
+}
+
+func testConfigReloadAddsAccountServiceImport(t *testing.T, sysLine string) {
+	t.Helper()
+
+	const confTemplate = `
+		listen: 127.0.0.1:%d
+		%s
+		accounts {
+			A {
+				users [{user: a, password: pwd}]
+				exports [{service: "svc.echo"}]
+			}
+			%s
+		}`
+	const importer = `
+			M {
+				users [{user: m, password: pwd}]
+				imports [{service: {account: A, subject: "svc.echo"}}]
+			}`
+
+	s, opts, conf := runReloadServerWithContent(t, []byte(fmt.Sprintf(confTemplate, -1, sysLine, "")))
+	defer s.Shutdown()
+
+	natsURL := func(user string) string {
+		return fmt.Sprintf("nats://%s:pwd@%s:%d", user, opts.Host, opts.Port)
+	}
+
+	ncA, err := nats.Connect(natsURL("a"))
+	if err != nil {
+		t.Fatalf("Error on connect: %v", err)
+	}
+	defer ncA.Close()
+
+	var requests atomic.Int32
+	if _, err := ncA.Subscribe("svc.echo", func(m *nats.Msg) {
+		requests.Add(1)
+		m.Respond(m.Data)
+	}); err != nil {
+		t.Fatalf("Error on subscribe: %v", err)
+	}
+	ncA.Flush()
+
+	// Add account M, which imports A's service, with a single reload.
+	reloadUpdateConfig(t, s, conf, fmt.Sprintf(confTemplate, opts.Port, sysLine, importer))
+
+	ncM, err := nats.Connect(natsURL("m"))
+	if err != nil {
+		t.Fatalf("Error on connect: %v", err)
+	}
+	defer ncM.Close()
+
+	if _, err := ncM.Request("svc.echo", []byte("hello"), time.Second); err != nil {
+		t.Fatalf("Service import of an account added by reload is not working: %v", err)
+	}
+
+	// Reloading again takes the existing-account path, which must neither
+	// drop nor duplicate the subscription.
+	reloadUpdateConfig(t, s, conf, fmt.Sprintf(confTemplate, opts.Port, sysLine, importer))
+
+	if _, err := ncM.Request("svc.echo", []byte("hello"), time.Second); err != nil {
+		t.Fatalf("Service import stopped working after a second reload: %v", err)
+	}
+	if got := requests.Load(); got != 2 {
+		t.Fatalf("Expected the responder to receive 2 requests, got %d", got)
+	}
+
+	// Same, but with both the exporting and the importing account created by
+	// the reload, so the import has to resolve to the account registered by
+	// this reload too.
+	const bothNew = `
+			N {
+				users [{user: n, password: pwd}]
+				exports [{service: "svc.other"}]
+			}
+			P {
+				users [{user: p, password: pwd}]
+				imports [{service: {account: N, subject: "svc.other"}}]
+			}`
+	reloadUpdateConfig(t, s, conf, fmt.Sprintf(confTemplate, opts.Port, sysLine, bothNew))
+
+	ncN, err := nats.Connect(natsURL("n"))
+	if err != nil {
+		t.Fatalf("Error on connect: %v", err)
+	}
+	defer ncN.Close()
+	if _, err := ncN.Subscribe("svc.other", func(m *nats.Msg) {
+		m.Respond(m.Data)
+	}); err != nil {
+		t.Fatalf("Error on subscribe: %v", err)
+	}
+	ncN.Flush()
+
+	ncP, err := nats.Connect(natsURL("p"))
+	if err != nil {
+		t.Fatalf("Error on connect: %v", err)
+	}
+	defer ncP.Close()
+	if _, err := ncP.Request("svc.other", []byte("hello"), time.Second); err != nil {
+		t.Fatalf("Service import between two accounts added by the same reload is not working: %v", err)
 	}
 }
