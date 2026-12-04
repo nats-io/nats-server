@@ -1716,6 +1716,90 @@ func TestLeafNodeAcceptSideClosedDuringConnectNotLeaked(t *testing.T) {
 	require_Equal(t, acc.NumLeafNodes(), 0)
 }
 
+// https://github.com/nats-io/nats-server/issues/8826
+func TestLeafNodeAcceptSideClusterNotRegisteredOnEarlyClose(t *testing.T) {
+	s := RunServer(DefaultOptions())
+	defer s.Shutdown()
+
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+
+	acc := s.GlobalAccount()
+
+	c := &client{
+		kind: LEAF,
+		srv:  s,
+		nc:   serverConn,
+		acc:  acc,
+		leaf: &leaf{},
+	}
+	c.cid = 123456789
+
+	acc.addClient(c)
+	require_Equal(t, acc.NumLeafNodes(), 1)
+
+	// Simulate the leaf auth timer firing while the CONNECT is being
+	// processed, before the cluster registration runs.
+	c.mu.Lock()
+	c.flags.set(closeConnection)
+	c.mu.Unlock()
+
+	require_NoError(t, c.processLeafNodeConnect(s, []byte(`{"cluster":"hub"}`), _EMPTY_))
+
+	// The cluster must not be registered for a connection that was
+	// already closed, otherwise the count would leak.
+	require_Equal(t, s.NumLeafNodes(), 0)
+	require_Equal(t, acc.NumLeafNodes(), 0)
+	require_False(t, acc.hasLeafNodeCluster("hub"))
+}
+
+// https://github.com/nats-io/nats-server/issues/8826
+func TestLeafNodeAcceptSideRemoveClientRemoteClusterRace(t *testing.T) {
+	acc := NewAccount("A")
+
+	// Simulate an inbound hub leaf connection whose CONNECT processing
+	// writes the leaf struct under c.mu while the auth-timeout close path
+	// removes the client from the account.
+	const n = 200
+	wg := sync.WaitGroup{}
+	wg.Add(2 * n)
+	for i := 0; i < n; i++ {
+		acc.registerLeafNodeCluster("hub")
+		c := &client{kind: LEAF, leaf: &leaf{}}
+		acc.addClient(c)
+		go func() {
+			defer wg.Done()
+			// Mirrors processLeafNodeConnect(): the remote cluster is
+			// written under c.mu.
+			c.mu.Lock()
+			c.leaf.remoteCluster = "hub"
+			c.mu.Unlock()
+		}()
+		go func() {
+			defer wg.Done()
+			acc.removeClient(c)
+		}()
+	}
+	wg.Wait()
+	require_Equal(t, acc.NumLeafNodes(), 0)
+}
+
+func TestLeafNodeAcceptSideClusterAccountingOnRemove(t *testing.T) {
+	acc := NewAccount("A")
+	acc.registerLeafNodeCluster("hub")
+	require_True(t, acc.hasLeafNodeCluster("hub"))
+
+	c := &client{kind: LEAF, leaf: &leaf{}}
+	c.leaf.remoteCluster = "hub"
+	acc.addClient(c)
+	require_Equal(t, acc.NumLeafNodes(), 1)
+
+	acc.removeClient(c)
+	require_Equal(t, acc.NumLeafNodes(), 0)
+	require_False(t, acc.hasLeafNodeCluster("hub"))
+}
+
 func TestLeafNodePubAllowedPruning(t *testing.T) {
 	c := &client{}
 	c.setPermissions(&Permissions{Publish: &SubjectPermission{Allow: []string{"foo"}}})

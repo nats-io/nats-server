@@ -1167,6 +1167,19 @@ func (a *Account) removeLeafNode(c *client) {
 
 // removeClient keeps our accounting of local active clients updated.
 func (a *Account) removeClient(c *client) int {
+	// The leaf hub/cluster fields are written under c.mu by the CONNECT
+	// processing goroutine, while this function can run concurrently on
+	// the close path (for instance the leaf auth timer firing). Capture
+	// them under c.mu before taking the account lock.
+	c.mu.Lock()
+	kind := c.kind
+	isHub := c.isHubLeafNode()
+	var cluster string
+	if kind == LEAF && isHub {
+		cluster = c.leaf.remoteCluster
+	}
+	c.mu.Unlock()
+
 	a.mu.Lock()
 	n := len(a.clients)
 	delete(a.clients, c)
@@ -1175,14 +1188,13 @@ func (a *Account) removeClient(c *client) int {
 		a.mu.Unlock()
 		return n
 	}
-	if c.kind != CLIENT && c.kind != LEAF {
+	if kind != CLIENT && kind != LEAF {
 		a.sysclients--
-	} else if c.kind == LEAF {
+	} else if kind == LEAF {
 		a.nleafs--
 		// Need to do cluster accounting here.
 		// Do cluster accounting if we are a hub.
-		if c.isHubLeafNode() {
-			cluster := c.remoteCluster()
+		if isHub {
 			if count := a.leafClusters[cluster]; count > 1 {
 				a.leafClusters[cluster]--
 			} else if count == 1 {
@@ -1193,7 +1205,7 @@ func (a *Account) removeClient(c *client) int {
 	isGlobal := a.Name == globalAccountName
 	a.mu.Unlock()
 
-	if c.kind == LEAF {
+	if kind == LEAF {
 		a.removeLeafNode(c)
 	}
 
