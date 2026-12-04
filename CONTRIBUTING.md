@@ -14,13 +14,9 @@ For the first two, refer to the [GitHub Issues](https://github.com/nats-io/nats-
 
 ## Contributing changes
 
-_Prior to opening a pull request, it is recommended to open an issue first to ensure the maintainers can review intended changes. This saves time for both you and us. Exceptions to this rule include fixing non-functional source such as code comments, documentation or other supporting files._
+We ask that, before opening a pull request, that you open an issue first and **allow a sufficient amount of time for us to review and discuss** any intended changes. This doesn't mean filing an issue right before filing a PR! Code review takes time and we may already have thought about a given issue before or have specific guidance on how to address it, so this saves time for both you and us. Exceptions to this rule include fixing non-functional source such as code comments, documentation or other supporting files.
 
-Proposing source code changes is done through GitHub's standard pull request workflow.
-
-If your branch is a work-in-progress then please start by creating your pull requests as draft, by clicking the down-arrow next to the `Create pull request` button and instead selecting `Create draft pull request`.
-
-This will defer the automatic process of requesting a review from the NATS team and significantly reduces noise until you are ready. Once you are happy, you can click the `Ready for review` button.
+If your branch is a work-in-progress then please start by creating your pull requests as draft, by clicking the down-arrow next to the `Create pull request` button and instead selecting `Create draft pull request`. This will defer the automatic process of requesting a review from the NATS team and significantly reduces noise for us until you are ready. Once you are happy, you can click the `Ready for review` button.
 
 ### Guidelines
 
@@ -35,9 +31,11 @@ A good pull request includes:
 
 ### AI Policy
 
-We are happy to accept AI-assisted contributions, but we are not happy to talk to your AI agent during the process. When submitting an issue or a pull request, communicate with us in your own words and [do not meat-proxy](https://nomeatproxy.com). If we wanted to talk to an AI, we can do it ourselves! If you are submitting code, we expect you to understand how the code works and that it has been appropriately tested, even if an AI has written or reviewed it.
+We are happy to accept high-quality AI-assisted contributions, but we are not happy to talk to your AI agent during the process. When submitting an issue or a pull request, communicate with us in your own words and [do not meat-proxy](https://nomeatproxy.com). If we wanted to talk to an AI, we can do it ourselves!
 
-We also use AI review tools for pull requests, but it is always a human that makes the final decision on whether or not to accept it, so please engage faithfully during the code review process.
+If you are submitting code, we expect you to understand how the code works and that it has been appropriately tested, even if an AI has written or reviewed it. We **will close PRs** that feel in any way sloppy, poorly understood or poorly communicated.
+
+We also use AI review tools for pull requests, some of which may run automatically when a PR is opened, but it is always a human that makes the final decision on whether or not to accept a given change. Please engage faithfully during the code review process.
 
 ### Sign-off
 
