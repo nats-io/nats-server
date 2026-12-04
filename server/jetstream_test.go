@@ -15272,6 +15272,41 @@ func TestJetStreamRecoverSealedAfterServerRestart(t *testing.T) {
 	require_True(t, si.State.Msgs == 100)
 }
 
+func TestJetStreamSealedLowerMaxMsgsPerSubject(t *testing.T) {
+	for _, storage := range []nats.StorageType{nats.FileStorage, nats.MemoryStorage} {
+		t.Run(storage.String(), func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+
+			nc, js := jsClientConnect(t, s)
+			defer nc.Close()
+
+			_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Storage: storage})
+			require_NoError(t, err)
+			for i := 0; i < 3; i++ {
+				_, err = js.Publish("foo", []byte("OK"))
+				require_NoError(t, err)
+			}
+			_, err = js.UpdateStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Storage: storage, Sealed: true})
+			require_NoError(t, err)
+
+			// Lowering max messages per subject would remove messages, so it must be refused.
+			si, err := js.StreamInfo("TEST")
+			require_NoError(t, err)
+			cfg := si.Config
+			cfg.MaxMsgsPerSubject = 1
+			_, err = js.UpdateStream(&cfg)
+			require_Error(t, err, NewJSStreamInvalidConfigError(fmt.Errorf("stream configuration update can not lower max messages per subject on a sealed stream")))
+
+			si, err = js.StreamInfo("TEST")
+			require_NoError(t, err)
+			require_Equal(t, si.State.Msgs, 3)
+			require_Equal(t, si.State.FirstSeq, 1)
+			require_Equal(t, si.Config.MaxMsgsPerSubject, -1)
+		})
+	}
+}
+
 func TestJetStreamImportConsumerStreamSubjectRemapSingle(t *testing.T) {
 	conf := createConfFile(t, []byte(fmt.Sprintf(`
 		listen: 127.0.0.1:-1

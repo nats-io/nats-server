@@ -3326,6 +3326,46 @@ func TestJetStreamClusterSeal(t *testing.T) {
 	t.Run("Clustered", func(t *testing.T) { testSeal(t, c.randomServer(), 3) })
 }
 
+func TestJetStreamClusterSealedLowerMaxMsgsPerSubject(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	cfg := &nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Replicas: 3}
+	_, err := js.AddStream(cfg)
+	require_NoError(t, err)
+	for i := 0; i < 3; i++ {
+		_, err = js.Publish("foo", []byte("OK"))
+		require_NoError(t, err)
+	}
+	cfg.Sealed = true
+	_, err = js.UpdateStream(cfg)
+	require_NoError(t, err)
+
+	cfg.MaxMsgsPerSubject = 1
+	_, err = js.UpdateStream(cfg)
+	require_Error(t, err, NewJSStreamInvalidConfigError(fmt.Errorf("stream configuration update can not lower max messages per subject on a sealed stream")))
+
+	// The messages and the config must be unchanged on all replicas.
+	checkFor(t, 5*time.Second, 100*time.Millisecond, func() error {
+		for _, s := range c.servers {
+			mset, err := s.GlobalAccount().lookupStream("TEST")
+			if err != nil {
+				return err
+			}
+			if state := mset.state(); state.Msgs != 3 || state.FirstSeq != 1 {
+				return fmt.Errorf("expected 3 msgs from seq 1, got %+v", state)
+			}
+			if mset.config().MaxMsgsPer != -1 {
+				return fmt.Errorf("expected max msgs per subject to be unchanged, got %d", mset.config().MaxMsgsPer)
+			}
+		}
+		return nil
+	})
+}
+
 // Issue #2568
 func TestJetStreamClusteredStreamCreateIdempotent(t *testing.T) {
 	c := createJetStreamClusterExplicit(t, "JSC", 3)
