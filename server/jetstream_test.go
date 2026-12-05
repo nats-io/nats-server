@@ -30096,4 +30096,94 @@ func TestJetStreamR1TransientWriteErrorRecovery(t *testing.T) {
 	siAsync, err := js.StreamInfo("TEST_ASYNC")
 	require_NoError(t, err)
 	require_Equal(t, siAsync.State.Msgs, uint64(3))
+
+	// In AsyncPersistMode, exhausting retries preserves pending messages in cache so a later flush persists them.
+	var failAsync atomic.Bool
+	failAsync.Store(true)
+	asyncAttempts.Store(0)
+	lmbAsync.mu.Lock()
+	lmbAsync.mockWriteErrFn = func() error {
+		asyncAttempts.Add(1)
+		if failAsync.Load() {
+			return &os.PathError{
+				Op:   "write",
+				Path: lmbAsync.mfn,
+				Err:  syscall.Errno(1450),
+			}
+		}
+		return nil
+	}
+	lmbAsync.mu.Unlock()
+
+	_, err = js.Publish("bar", []byte("async-exhausted-pending"))
+	require_NoError(t, err)
+
+	checkFor(t, 5*time.Second, 20*time.Millisecond, func() error {
+		if asyncAttempts.Load() < 4 {
+			return fmt.Errorf("expected 4 async WriteAt attempts, got %d", asyncAttempts.Load())
+		}
+		return nil
+	})
+	require_True(t, lmbAsync.pendingWriteSize() > 0)
+	require_NoError(t, msetAsync.getWriteErr())
+
+	failAsync.Store(false)
+	lmbAsync.mu.Lock()
+	lmbAsync.mockWriteErrFn = nil
+	lmbAsync.mu.Unlock()
+
+	_, err = js.Publish("bar", []byte("async-flushes-both"))
+	require_NoError(t, err)
+
+	checkFor(t, 5*time.Second, 20*time.Millisecond, func() error {
+		if lmbAsync.pendingWriteSize() != 0 {
+			return fmt.Errorf("expected async pending writes to drain after recovery")
+		}
+		return nil
+	})
+
+	siAsync, err = js.StreamInfo("TEST_ASYNC")
+	require_NoError(t, err)
+	require_Equal(t, siAsync.State.Msgs, uint64(5))
+	m4, err := js.GetMsg("TEST_ASYNC", 4)
+	require_NoError(t, err)
+	require_Equal(t, string(m4.Data), "async-exhausted-pending")
+	m5, err := js.GetMsg("TEST_ASYNC", 5)
+	require_NoError(t, err)
+	require_Equal(t, string(m5.Data), "async-flushes-both")
+
+	// With syncAlways enabled, transient Sync failures must retry and on exhaustion roll back
+	// both disk and filestore state so the next publish does not duplicate sequences.
+	fs.syncAlways.Store(true)
+	var syncAttempts atomic.Int32
+	lmb.mu.Lock()
+	lmb.mockSyncErrFn = func() error {
+		if syncAttempts.Add(1) <= 5 {
+			return &os.SyscallError{
+				Syscall: "FlushFileBuffers",
+				Err:     syscall.Errno(1450),
+			}
+		}
+		return nil
+	}
+	lmb.mu.Unlock()
+
+	_, err = js.Publish("foo", []byte("sync-always-exhausted"), nats.AckWait(250*time.Millisecond))
+	require_Error(t, err)
+	require_Equal(t, syncAttempts.Load(), int32(4))
+	require_NoError(t, mset.getWriteErr())
+
+	lmb.mu.Lock()
+	lmb.mockSyncErrFn = nil
+	lmb.mu.Unlock()
+
+	_, err = js.Publish("foo", []byte("after-sync-recovery"), nats.AckWait(250*time.Millisecond))
+	require_NoError(t, err)
+
+	si, err = js.StreamInfo("TEST")
+	require_NoError(t, err)
+	require_Equal(t, si.State.Msgs, uint64(5))
+	ms5, err := js.GetMsg("TEST", 5)
+	require_NoError(t, err)
+	require_Equal(t, string(ms5.Data), "after-sync-recovery")
 }
