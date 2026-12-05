@@ -40,6 +40,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -20049,5 +20050,66 @@ func TestFileStoreLogBackedFollowsWriteMode(t *testing.T) {
 			}
 			return nil
 		})
+	})
+}
+
+func TestFileStoreTransientSkipRollback(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("requires Windows ERROR_NO_SYSTEM_RESOURCES semantics")
+	}
+
+	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+		cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+		fs, err := newFileStoreWithCreated(fcfg, cfg, time.Now(), prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		// Empty block: SkipMsgs fails with exhausted transient 1450 error, then recovers.
+		var fail atomic.Bool
+		fail.Store(true)
+		setErrFn := func(fn func() error) {
+			fs.mu.RLock()
+			lmb := fs.lmb
+			fs.mu.RUnlock()
+			lmb.mu.Lock()
+			lmb.mockWriteErrFn = fn
+			lmb.mu.Unlock()
+		}
+		transientErr := func() error {
+			if fail.Load() {
+				return &os.PathError{Op: "write", Path: "1.blk", Err: syscall.Errno(1450)}
+			}
+			return nil
+		}
+
+		setErrFn(transientErr)
+		require_Error(t, fs.SkipMsgs(1, 5))
+		fail.Store(false)
+		setErrFn(nil)
+
+		seq, _, err := fs.StoreMsg("foo", nil, []byte("after-empty-skip-fail"), 0)
+		require_NoError(t, err)
+		require_Equal(t, seq, uint64(1))
+
+		// Non-empty block: SkipMsg and SkipMsgs fail with transient 1450 error, then recover.
+		setErrFn(transientErr)
+		fail.Store(true)
+		_, err = fs.SkipMsg(2)
+		require_Error(t, err)
+		require_Error(t, fs.SkipMsgs(2, 3))
+		fail.Store(false)
+		setErrFn(nil)
+
+		seq, _, err = fs.StoreMsg("foo", nil, []byte("after-nonempty-skip-fail"), 0)
+		require_NoError(t, err)
+		require_Equal(t, seq, uint64(2))
+
+		sm, err := fs.LoadMsg(1, nil)
+		require_NoError(t, err)
+		require_Equal(t, string(sm.msg), "after-empty-skip-fail")
+
+		sm, err = fs.LoadMsg(2, nil)
+		require_NoError(t, err)
+		require_Equal(t, string(sm.msg), "after-nonempty-skip-fail")
 	})
 }
