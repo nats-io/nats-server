@@ -5838,6 +5838,26 @@ func (fs *fileStore) StoreMsg(subj string, hdr, msg []byte, ttl int64) (uint64, 
 	return seq, ts, err
 }
 
+func (mb *msgBlock) snapshotEmptyBoundsLocked() (wasEmpty bool, firstSeq, lastSeq uint64, firstTs, lastTs int64) {
+	if mb.msgs != 0 {
+		return false, 0, 0, 0, 0
+	}
+	return true, atomic.LoadUint64(&mb.first.seq), atomic.LoadUint64(&mb.last.seq), mb.first.ts, mb.last.ts
+}
+
+func (mb *msgBlock) rollbackSkipLocked(wasEmpty bool, firstSeq, lastSeq uint64, firstTs, lastTs int64, startSeq, endSeq uint64) {
+	if wasEmpty {
+		atomic.StoreUint64(&mb.first.seq, firstSeq)
+		mb.first.ts = firstTs
+		atomic.StoreUint64(&mb.last.seq, lastSeq)
+		mb.last.ts = lastTs
+		return
+	}
+	for s := startSeq; s <= endSeq; s++ {
+		mb.dmap.Delete(s)
+	}
+}
+
 // skipMsg will update this message block for a skipped message.
 // If we do not have any messages, just update the metadata, otherwise
 // we will place an empty record marking the sequence as used. The
@@ -5855,7 +5875,8 @@ func (mb *msgBlock) skipMsg(seq uint64, ts int64) error {
 		return err
 	}
 	// If we are empty can just do meta.
-	if mb.msgs == 0 {
+	wasEmpty, origFirst, origLast, origFirstTs, origLastTs := mb.snapshotEmptyBoundsLocked()
+	if wasEmpty {
 		atomic.StoreUint64(&mb.last.seq, seq)
 		mb.last.ts = ts
 		atomic.StoreUint64(&mb.first.seq, seq+1)
@@ -5867,6 +5888,9 @@ func (mb *msgBlock) skipMsg(seq uint64, ts int64) error {
 	}
 	if needsRecord {
 		if err := mb.writeMsgRecordLocked(emptyRecordLen, seq|ebit, _EMPTY_, nil, nil, ts, true, true); err != nil {
+			if isTransientWriteError(err) {
+				mb.rollbackSkipLocked(wasEmpty, origFirst, origLast, origFirstTs, origLastTs, seq, seq)
+			}
 			mb.mu.Unlock()
 			return err
 		}
@@ -6006,7 +6030,9 @@ func (fs *fileStore) SkipMsgs(seq uint64, num uint64) error {
 		return err
 	}
 	// If we are empty update meta directly.
-	if mb.msgs == 0 {
+	startSeq := seq
+	wasEmpty, origFirst, origLast, origFirstTs, origLastTs := mb.snapshotEmptyBoundsLocked()
+	if wasEmpty {
 		atomic.StoreUint64(&mb.last.seq, lseq)
 		mb.last.ts = ts
 		atomic.StoreUint64(&mb.first.seq, lseq+1)
@@ -6018,6 +6044,9 @@ func (fs *fileStore) SkipMsgs(seq uint64, num uint64) error {
 	}
 	// Write out our placeholder.
 	err := mb.writeMsgRecordLocked(emptyRecordLen, lseq|ebit, _EMPTY_, nil, nil, ts, true, true)
+	if err != nil && isTransientWriteError(err) {
+		mb.rollbackSkipLocked(wasEmpty, origFirst, origLast, origFirstTs, origLastTs, startSeq, lseq)
+	}
 	mb.mu.Unlock()
 	if err != nil {
 		fs.setWriteErr(err)
@@ -6050,9 +6079,12 @@ func (fs *fileStore) FlushAllPending() error {
 	}
 	if fs.syncOnFlush.Load() {
 		fs.mu.Unlock()
-		fs.syncBlocks()
+		err := fs.syncBlocksWithErr()
 		fs.mu.Lock()
-		return fs.werr
+		if fs.werr != nil {
+			return fs.werr
+		}
+		return err
 	}
 	return fs.checkAndFlushLastBlock()
 }
@@ -8516,7 +8548,15 @@ func (mb *msgBlock) syncFile() error {
 		}
 		didOpen = true
 	}
-	if err := fd.Sync(); err != nil {
+	err := retryTransientErr(func() (bool, error) {
+		if mb.mockSyncErrFn != nil {
+			if err := mb.mockSyncErrFn(); err != nil {
+				return false, err
+			}
+		}
+		return false, fd.Sync()
+	})
+	if err != nil {
 		// Close fd if we opened it, but ignore its error since sync takes precedence.
 		if didOpen {
 			_ = fd.Close()
@@ -8531,16 +8571,20 @@ func (mb *msgBlock) syncFile() error {
 
 // Sync msg and index files as needed. This is called from a timer.
 func (fs *fileStore) syncBlocks() {
+	_ = fs.syncBlocksWithErr()
+}
+
+func (fs *fileStore) syncBlocksWithErr() error {
 	fs.syncMu.Lock()
 	defer fs.syncMu.Unlock()
 
 	if fs.isClosed() {
-		return
+		return nil
 	}
 	fs.mu.Lock()
 	if err := fs.werr; err != nil {
 		fs.mu.Unlock()
-		return
+		return err
 	}
 	blks := append([]*msgBlock(nil), fs.blks...)
 	lmb, firstMoved, firstSeq := fs.lmb, fs.firstMoved, fs.state.FirstSeq
@@ -8548,12 +8592,16 @@ func (fs *fileStore) syncBlocks() {
 	fs.firstMoved = false
 	fs.mu.Unlock()
 
+	var firstErr error
 	storeFsWerr := func(err error) {
 		// A file or directory that no longer exists was removed by a
 		// concurrent purge, compact or delete. Syncing it is moot, not a
 		// write failure.
 		if os.IsNotExist(err) {
 			return
+		}
+		if firstErr == nil {
+			firstErr = err
 		}
 		fs.mu.Lock()
 		defer fs.mu.Unlock()
@@ -8690,6 +8738,9 @@ func (fs *fileStore) syncBlocks() {
 			if !mb.closed {
 				if needKeySync && mb.kfn != _EMPTY_ {
 					err = fs.syncFileAndDir(mb.kfn)
+					if err != nil && isTransientWriteError(err) {
+						mb.needKeySync = true
+					}
 				}
 				if err == nil && needSync {
 					err = mb.syncFile()
@@ -8717,7 +8768,7 @@ func (fs *fileStore) syncBlocks() {
 	}
 
 	if fs.isClosed() {
-		return
+		return firstErr
 	}
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
@@ -8735,22 +8786,32 @@ func (fs *fileStore) syncBlocks() {
 		fd, err = os.OpenFile(fn, os.O_RDWR, defaultFilePerms)
 		fs.dios.release()
 		if err != nil && !os.IsNotExist(err) {
+			if firstErr == nil {
+				firstErr = err
+			}
 			fs.setWriteErr(err)
-			return
+			return firstErr
 		}
 		if fd != nil {
 			if err = fd.Sync(); err != nil {
 				// Close fd, but ignore its error since sync takes precedence.
 				_ = fd.Close()
+				if firstErr == nil {
+					firstErr = err
+				}
 				fs.setWriteErr(err)
-				return
+				return firstErr
 			}
 			if err = fd.Close(); err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
 				fs.setWriteErr(err)
-				return
+				return firstErr
 			}
 		}
 	}
+	return firstErr
 }
 
 // Select the message block where this message should be found.

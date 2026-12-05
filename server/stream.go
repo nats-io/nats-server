@@ -7900,7 +7900,9 @@ func (mset *stream) processJetStreamAtomicBatchMsg(batchId, subject, reply strin
 
 	// Ensure the batch is prepared for the commit and will not be cleaned up while committing.
 	if abandonReason := b.readyForCommit(); abandonReason != nil {
-		// Don't do cleanup, this is already done.
+		if *abandonReason == BatchIncomplete {
+			b.cleanupLocked(batchId, batches)
+		}
 		batches.mu.Unlock()
 		mset.mu.Unlock()
 		mset.sendStreamBatchAbandonedAdvisory(batchId, *abandonReason)
@@ -8030,6 +8032,7 @@ func (mset *stream) processJetStreamAtomicBatchMsg(batchId, subject, reply strin
 
 	// Commit batch.
 	if !isClustered {
+		origLseq := mset.lseq
 		// Reset, we only used this to do the batching checks.
 		mset.clseq, mset.clfs = 0, 0
 		mset.clMu.Unlock()
@@ -8060,6 +8063,28 @@ func (mset *stream) processJetStreamAtomicBatchMsg(batchId, subject, reply strin
 			}
 		}()
 
+		rollbackTransient := func(err error, sendReply bool) error {
+			mset.rollbackR1AtomicBatch(origLseq)
+			if !durabilityReset {
+				fs.mu.Lock()
+				fs.resetDurabilitySettingsLocked()
+				fs.mu.Unlock()
+				durabilityReset = true
+			}
+			batches.mu.Lock()
+			b.cleanupLocked(batchId, batches)
+			batches.mu.Unlock()
+			if sendReply && canRespond && !mt.traceOnly() {
+				resp := JSPubAckResponse{
+					PubAck: &PubAck{Stream: name},
+					Error:  NewJSStreamStoreFailedError(err, Unless(err)),
+				}
+				response, _ := json.Marshal(&resp)
+				outq.sendMsg(reply, response)
+			}
+			return err
+		}
+
 		for seq := uint64(1); seq <= batchSeq; seq++ {
 			// Use the checked (and possibly rewritten) message from above, not the raw staged
 			// message, so transformations like counter increments and scheduled message
@@ -8077,13 +8102,20 @@ func (mset *stream) processJetStreamAtomicBatchMsg(batchId, subject, reply strin
 				}
 			}
 			// If errored, assume all subsequent calls will fail too (for example, store is closed).
-			// Don't clean up the batch so that a restart can try to recover it.
+			// Don't clean up the batch so that a restart can try to recover it; for transient OS
+			// resource errors, roll back any copied prefix and clean up so no partial batch leaks.
 			if err = mset.processJetStreamMsgWithBatch(bsubj, _reply, bhdr, bmsg, 0, 0, mt, false, false, nil, deferResponse); err != nil {
+				if isTransientWriteError(err) {
+					return rollbackTransient(err, seq < batchSeq || coalesceSync)
+				}
 				return err
 			}
 		}
 		if coalesceSync {
 			if err = fs.FlushAllPending(); err != nil {
+				if isTransientWriteError(err) {
+					return rollbackTransient(err, true)
+				}
 				mset.setWriteErr(err)
 				return err
 			}
@@ -8128,6 +8160,32 @@ func (mset *stream) processJetStreamAtomicBatchMsg(batchId, subject, reply strin
 	b.cleanupLocked(batchId, batches)
 	batches.mu.Unlock()
 	return err
+}
+
+// rollbackR1AtomicBatch truncates any partially committed R1 atomic batch prefix
+// back to origLseq and aligns stream sequence and dedupe tracking.
+// Caller must hold mset.isolateMu.
+func (mset *stream) rollbackR1AtomicBatch(origLseq uint64) {
+	if terr := mset.store.Truncate(origLseq); terr != nil {
+		mset.setWriteErr(fmt.Errorf("atomic batch rollback failed: %v", terr))
+		return
+	}
+	mset.mu.Lock()
+	defer mset.mu.Unlock()
+	var state StreamState
+	mset.store.FastState(&state)
+	mset.lseq = state.LastSeq
+	mset.ddMu.Lock()
+	if mset.ddtmr != nil {
+		mset.ddtmr.Stop()
+		mset.ddtmr = nil
+	}
+	mset.ddmap = nil
+	mset.ddarr = nil
+	mset.ddindex = 0
+	mset.lmsgId = _EMPTY_
+	mset.rebuildDedupe()
+	mset.ddMu.Unlock()
 }
 
 // processJetStreamFastBatchMsg processes a JetStream message that's part of an atomic batch publish.

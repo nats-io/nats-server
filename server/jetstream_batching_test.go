@@ -22,9 +22,13 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -6365,4 +6369,218 @@ func TestJetStreamAtomicBatchPublishTraceOnly(t *testing.T) {
 			t.Run("Commit", func(t *testing.T) { test(t, replicas, 3) })
 		})
 	}
+}
+
+func TestJetStreamAtomicBatchR1TransientWriteErrorRollback(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("requires Windows ERROR_NO_SYSTEM_RESOURCES semantics")
+	}
+
+	publishAtomicMsg := func(t *testing.T, nc *nats.Conn, subj, batchId string, seq int, payload string, commit bool) *nats.Msg {
+		t.Helper()
+		m := nats.NewMsg(subj)
+		m.Data = []byte(payload)
+		m.Header.Set(JSBatchId, batchId)
+		m.Header.Set(JSBatchSeq, strconv.Itoa(seq))
+		if commit {
+			m.Header.Set(JSBatchCommit, "1")
+		}
+		rmsg, err := nc.RequestMsg(m, 2*time.Second)
+		require_NoError(t, err)
+		return rmsg
+	}
+
+	t.Run("PartialCommitWriteFailureRollsBack", func(t *testing.T) {
+		s := RunBasicJetStreamServer(t)
+		defer s.Shutdown()
+
+		nc, js := jsClientConnect(t, s)
+		defer nc.Close()
+
+		_, err := jsStreamCreate(t, nc, &StreamConfig{
+			Name:               "TEST",
+			Subjects:           []string{"foo"},
+			Storage:            FileStorage,
+			Replicas:           1,
+			AllowAtomicPublish: true,
+		})
+		require_NoError(t, err)
+
+		_, err = js.Publish("foo", []byte("pre"))
+		require_NoError(t, err)
+
+		mset, err := s.globalAccount().lookupStream("TEST")
+		require_NoError(t, err)
+		fs := mset.store.(*fileStore)
+
+		// Stage messages 1 and 2, then inject 1450 starting on the 2nd commit write.
+		publishAtomicMsg(t, nc, "foo", "b1", 1, "m1", false)
+		publishAtomicMsg(t, nc, "foo", "b1", 2, "m2", false)
+
+		fs.mu.RLock()
+		lmb := fs.lmb
+		fs.mu.RUnlock()
+		require_NotNil(t, lmb)
+
+		var writeCalls atomic.Int32
+		var fail atomic.Bool
+		fail.Store(true)
+		lmb.mu.Lock()
+		lmb.mockWriteErrFn = func() error {
+			if writeCalls.Add(1) >= 2 && fail.Load() {
+				return &os.PathError{Op: "write", Path: lmb.mfn, Err: syscall.Errno(1450)}
+			}
+			return nil
+		}
+		lmb.mu.Unlock()
+
+		rmsg := publishAtomicMsg(t, nc, "foo", "b1", 3, "m3", true)
+		var ack JSPubAckResponse
+		require_NoError(t, json.Unmarshal(rmsg.Data, &ack))
+		require_True(t, ack.Error != nil)
+
+		require_NoError(t, mset.getWriteErr())
+
+		si, err := js.StreamInfo("TEST")
+		require_NoError(t, err)
+		require_Equal(t, si.State.Msgs, uint64(1))
+		require_Equal(t, si.State.LastSeq, uint64(1))
+		_, err = js.GetMsg("TEST", 2)
+		require_Error(t, err, nats.ErrMsgNotFound)
+
+		// Clear transient error and retry batch; all 3 messages must commit cleanly.
+		fail.Store(false)
+		lmb.mu.Lock()
+		lmb.mockWriteErrFn = nil
+		lmb.mu.Unlock()
+
+		publishAtomicMsg(t, nc, "foo", "b2", 1, "m1", false)
+		publishAtomicMsg(t, nc, "foo", "b2", 2, "m2", false)
+		rmsg = publishAtomicMsg(t, nc, "foo", "b2", 3, "m3", true)
+		ack = JSPubAckResponse{}
+		require_NoError(t, json.Unmarshal(rmsg.Data, &ack))
+		require_True(t, ack.Error == nil)
+		require_Equal(t, ack.Sequence, uint64(4))
+
+		si, err = js.StreamInfo("TEST")
+		require_NoError(t, err)
+		require_Equal(t, si.State.Msgs, uint64(4))
+		for i, want := range []string{"pre", "m1", "m2", "m3"} {
+			m, err := js.GetMsg("TEST", uint64(i+1))
+			require_NoError(t, err)
+			require_Equal(t, string(m.Data), want)
+		}
+	})
+
+	t.Run("FinalSyncAndStagingSyncPropagateFailure", func(t *testing.T) {
+		conf := createConfFile(t, []byte(fmt.Sprintf(`
+			listen: 127.0.0.1:-1
+			jetstream: {
+				store_dir: %q
+				sync_interval: always
+			}
+		`, t.TempDir())))
+		s, _ := RunServerWithConfig(conf)
+		defer s.Shutdown()
+
+		nc, js := jsClientConnect(t, s)
+		defer nc.Close()
+
+		_, err := jsStreamCreate(t, nc, &StreamConfig{
+			Name:               "TEST",
+			Subjects:           []string{"foo"},
+			Storage:            FileStorage,
+			Replicas:           1,
+			AllowAtomicPublish: true,
+		})
+		require_NoError(t, err)
+
+		_, err = js.Publish("foo", []byte("pre"))
+		require_NoError(t, err)
+
+		mset, err := s.globalAccount().lookupStream("TEST")
+		require_NoError(t, err)
+		fs := mset.store.(*fileStore)
+
+		// 1) Staging FlushAllPending (readyForCommit) fails with 1450 on syncFile.
+		publishAtomicMsg(t, nc, "foo", "s1", 1, "x1", false)
+
+		mset.mu.RLock()
+		b := mset.batches.atomic["s1"]
+		mset.mu.RUnlock()
+		require_NotNil(t, b)
+		sfs := b.store.(*fileStore)
+		sfs.mu.RLock()
+		slmb := sfs.lmb
+		sfs.mu.RUnlock()
+		var failStage atomic.Bool
+		failStage.Store(true)
+		slmb.mu.Lock()
+		slmb.mockSyncErrFn = func() error {
+			if failStage.Load() {
+				return &os.SyscallError{Syscall: "FlushFileBuffers", Err: syscall.Errno(1450)}
+			}
+			return nil
+		}
+		slmb.mu.Unlock()
+
+		rmsg := publishAtomicMsg(t, nc, "foo", "s1", 2, "x2", true)
+		var ack JSPubAckResponse
+		require_NoError(t, json.Unmarshal(rmsg.Data, &ack))
+		require_Error(t, ack.Error, NewJSAtomicPublishIncompleteBatchError())
+
+		si, err := js.StreamInfo("TEST")
+		require_NoError(t, err)
+		require_Equal(t, si.State.Msgs, uint64(1))
+
+		// 2) Final FlushAllPending (coalesceSync) on destination stream fails with 1450 on syncFile.
+		publishAtomicMsg(t, nc, "foo", "s2", 1, "y1", false)
+
+		fs.mu.RLock()
+		lmb := fs.lmb
+		fs.mu.RUnlock()
+		var failDest atomic.Bool
+		failDest.Store(true)
+		lmb.mu.Lock()
+		lmb.mockSyncErrFn = func() error {
+			if failDest.Load() {
+				return &os.SyscallError{Syscall: "FlushFileBuffers", Err: syscall.Errno(1450)}
+			}
+			return nil
+		}
+		lmb.mu.Unlock()
+
+		rmsg = publishAtomicMsg(t, nc, "foo", "s2", 2, "y2", true)
+		ack = JSPubAckResponse{}
+		require_NoError(t, json.Unmarshal(rmsg.Data, &ack))
+		require_True(t, ack.Error != nil)
+		require_NoError(t, mset.getWriteErr())
+
+		si, err = js.StreamInfo("TEST")
+		require_NoError(t, err)
+		require_Equal(t, si.State.Msgs, uint64(1))
+		require_Equal(t, si.State.LastSeq, uint64(1))
+
+		// Clear error and retry batch; destination commits cleanly.
+		failDest.Store(false)
+		lmb.mu.Lock()
+		lmb.mockSyncErrFn = nil
+		lmb.mu.Unlock()
+
+		publishAtomicMsg(t, nc, "foo", "s3", 1, "y1", false)
+		rmsg = publishAtomicMsg(t, nc, "foo", "s3", 2, "y2", true)
+		ack = JSPubAckResponse{}
+		require_NoError(t, json.Unmarshal(rmsg.Data, &ack))
+		require_True(t, ack.Error == nil)
+		require_Equal(t, ack.Sequence, uint64(3))
+
+		si, err = js.StreamInfo("TEST")
+		require_NoError(t, err)
+		require_Equal(t, si.State.Msgs, uint64(3))
+		for i, want := range []string{"pre", "y1", "y2"} {
+			m, err := js.GetMsg("TEST", uint64(i+1))
+			require_NoError(t, err)
+			require_Equal(t, string(m.Data), want)
+		}
+	})
 }
