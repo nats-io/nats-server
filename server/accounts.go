@@ -140,6 +140,7 @@ type claimUpdatePending struct {
 	renewed                  bool
 	refreshImportingAccounts bool
 	retiredServices          []map[string][]*serviceImport
+	retiredExportServices    []map[string]*serviceExport
 }
 
 // principalPublicKey returns the account's active principal public key
@@ -276,6 +277,14 @@ type streamImport struct {
 
 const ClientInfoHdr = "Nats-Request-Info"
 
+// prevServiceImport captures the fields needed for chained service import cycle
+// detection and sharing propagation without dereferencing another account's
+// serviceImport outside its lock.
+type prevServiceImport struct {
+	se    *serviceExport
+	share bool
+}
+
 // Import service mapping struct
 type serviceImport struct {
 	acc         *Account
@@ -284,6 +293,8 @@ type serviceImport struct {
 	sid         []byte
 	from        string
 	to          string
+	expAcc      *Account // for response serviceImports, the exporting account of the originating service
+	expSubj     string   // for response serviceImports, the originating export subject (osi.to)
 	tr          *subjectTransform
 	ts          int64
 	rt          ServiceRespType
@@ -428,7 +439,8 @@ type serviceExport struct {
 	// when processing a service import we will go through account boundary
 	// and trace egresses on that other account. If `false`, we stop at the
 	// account boundary.
-	atrc bool
+	atrc    bool
+	retired bool // set under acc.mu once replaced by a claims refresh
 }
 
 // Used to track service latency.
@@ -2377,7 +2389,19 @@ func (a *Account) addServiceImport(dest *Account, from, to string, claim *jwt.Im
 	if claim != nil {
 		share = claim.Share
 	}
-	si := &serviceImport{dest, claim, se, nil, from, to, tr, 0, rt, lat, nil, nil, nil, usePub, false, false, share, false, false, atrc, nil}
+	si := &serviceImport{
+		acc:     dest,
+		claim:   claim,
+		se:      se,
+		from:    from,
+		to:      to,
+		tr:      tr,
+		rt:      rt,
+		latency: lat,
+		usePub:  usePub,
+		share:   share,
+		atrc:    atrc,
+	}
 	sis := a.imports.services[from]
 	sis = append(sis, si)
 	a.imports.services[from] = sis
@@ -2745,8 +2769,8 @@ func (si *serviceImport) isRespServiceImport() bool {
 // Sets the response threshold timer for a service export.
 // Account lock should be held
 func (se *serviceExport) setResponseThresholdTimer() {
-	if se.rtmr != nil {
-		return // Already set
+	if se.rtmr != nil || se.retired {
+		return // Already set or export has been replaced
 	}
 	se.rtmr = time.AfterFunc(se.respThresh, se.checkExpiredResponses)
 }
@@ -2771,6 +2795,11 @@ func (a *Account) clearResponseThresholdTimers() {
 			se.clearResponseThresholdTimer()
 		}
 	}
+	for _, si := range a.exports.responses {
+		if si != nil && si.se != nil && (si.expAcc == a || (si.expAcc == nil && si.se.acc == a)) {
+			si.se.clearResponseThresholdTimer()
+		}
+	}
 }
 
 // checkExpiredResponses will check for any pending responses that need to
@@ -2783,7 +2812,6 @@ func (se *serviceExport) checkExpiredResponses() {
 	}
 
 	var expired []*serviceImport
-	mints := time.Now().UnixNano() - int64(se.respThresh)
 
 	// TODO(dlc) - Should we release lock while doing this? Or only do these in batches?
 	// Should we break this up for responses only from this service export?
@@ -2791,6 +2819,7 @@ func (se *serviceExport) checkExpiredResponses() {
 	// We could do another indirection at this level but just to get to the service export?
 	var totalResponses int
 	acc.mu.RLock()
+	mints := time.Now().UnixNano() - int64(se.respThresh)
 	for _, si := range acc.exports.responses {
 		if si.se == se {
 			totalResponses++
@@ -2810,7 +2839,7 @@ func (se *serviceExport) checkExpiredResponses() {
 
 	// Redo timer as needed.
 	acc.mu.Lock()
-	if totalResponses > 0 && se.rtmr != nil {
+	if totalResponses > 0 && se.rtmr != nil && !se.retired {
 		se.rtmr.Stop()
 		se.rtmr.Reset(se.respThresh)
 	} else {
@@ -2833,8 +2862,12 @@ func (a *Account) ServiceExportResponseThreshold(export string) (time.Duration, 
 // SetServiceExportResponseThreshold sets the maximum time the system will a response to be delivered
 // from a service export responder.
 func (a *Account) SetServiceExportResponseThreshold(export string, maxTime time.Duration) error {
+	return a.setServiceExportResponseThreshold(export, maxTime, true)
+}
+
+func (a *Account) setServiceExportResponseThreshold(export string, maxTime time.Duration, check bool) error {
 	a.mu.Lock()
-	if a.isClaimAccount() {
+	if check && a.isClaimAccount() {
 		a.mu.Unlock()
 		return fmt.Errorf("claim based accounts can not be updated directly")
 	}
@@ -2845,6 +2878,10 @@ func (a *Account) SetServiceExportResponseThreshold(export string, maxTime time.
 		return fmt.Errorf("no export defined for %q", export)
 	}
 	se.respThresh = maxTime
+	if se.rtmr != nil {
+		se.rtmr.Stop()
+		se.rtmr.Reset(maxTime)
+	}
 
 	var clients []*client
 	nlrt := a.lowestServiceExportResponseTime()
@@ -2877,13 +2914,49 @@ func (a *Account) addRespServiceImport(dest *Account, to string, osi *serviceImp
 
 	dest.mu.Lock()
 	osiSe, osiLat, osiRT, osiShare := osi.se, osi.latency, osi.rt, osi.share
+	var osiClaim *jwt.Import
+	var osiExpAcc *Account
+	var osiExpSubj string
+	if !osi.response {
+		osiClaim = osi.claim
+		osiExpAcc = a
+		osiExpSubj = osi.to
+	} else {
+		// Propagate originating export metadata across reply-to-reply hops so
+		// replies returning to the exporting account (e.g. 3-hop) can still
+		// resolve, rebind, and enforce authorization against its exports, while
+		// intermediate accounts leave them untouched.
+		osiClaim = osi.claim
+		osiExpAcc = osi.expAcc
+		osiExpSubj = osi.expSubj
+	}
+	// Record the reverse map entry before installing into a.exports.responses so
+	// concurrent cleanup (e.g. claims refresh) is guaranteed to find and remove it.
+	dest.imports.addRespEntry(to, &serviceRespEntry{a, nrr})
 	dest.mu.Unlock()
 
 	a.mu.Lock()
+	if osiExpAcc == a && osiExpSubj != _EMPTY_ {
+		if se := a.getServiceExport(osiExpSubj); se != nil {
+			osiSe = se
+		}
+	}
 
 	// dest is the requestor's account. a is the service responder with the export.
 	// Marked as internal here, that is how we distinguish.
-	si := &serviceImport{dest, nil, osiSe, nil, nrr, to, nil, 0, osiRT, nil, nil, nil, mt, false, true, false, osiShare, false, false, false, nil}
+	si := &serviceImport{
+		acc:      dest,
+		claim:    osiClaim,
+		se:       osiSe,
+		from:     nrr,
+		to:       to,
+		expAcc:   osiExpAcc,
+		expSubj:  osiExpSubj,
+		rt:       osiRT,
+		mt:       mt,
+		response: true,
+		share:    osiShare,
+	}
 
 	if a.exports.responses == nil {
 		a.exports.responses = make(map[string]*serviceImport)
@@ -2892,7 +2965,7 @@ func (a *Account) addRespServiceImport(dest *Account, to string, osi *serviceImp
 
 	// Always grab time and make sure response threshold timer is running.
 	si.ts = time.Now().UnixNano()
-	if osiSe != nil {
+	if osiSe != nil && (osiExpAcc == a || (osiExpAcc == nil && osiSe.acc == a)) {
 		osiSe.setResponseThresholdTimer()
 	}
 
@@ -2902,10 +2975,6 @@ func (a *Account) addRespServiceImport(dest *Account, to string, osi *serviceImp
 		si.trackingHdr = header
 	}
 	a.mu.Unlock()
-
-	// We do add in the reverse map such that we can detect loss of interest and do proper
-	// cleanup of this si as interest goes away.
-	dest.addReverseRespMapEntry(a, to, nrr)
 
 	return si
 }
@@ -3094,6 +3163,10 @@ func (a *Account) checkStreamImportAuthorizedNoLock(account *Account, subject st
 }
 
 func (a *Account) checkAuth(ea *exportAuth, account *Account, imClaim *jwt.Import, tokens []string) bool {
+	return a.checkAuthEx(ea, account, imClaim, tokens, true)
+}
+
+func (a *Account) checkAuthEx(ea *exportAuth, account *Account, imClaim *jwt.Import, tokens []string, expTimer bool) bool {
 	// if ea is nil or ea.approved is nil, that denotes a public export
 	if ea == nil || (len(ea.approved) == 0 && !ea.tokenReq && ea.accountPos == 0) {
 		return true
@@ -3104,7 +3177,7 @@ func (a *Account) checkAuth(ea *exportAuth, account *Account, imClaim *jwt.Impor
 	}
 	// Check if token required
 	if ea.tokenReq {
-		return a.checkActivation(account, imClaim, ea, true)
+		return a.checkActivation(account, imClaim, ea, expTimer)
 	}
 	if ea.approved == nil {
 		return false
@@ -3165,6 +3238,111 @@ func (a *Account) checkServiceExportApproved(account *Account, subject string, i
 		}
 	}
 	return false
+}
+
+// findAuthorizedServiceExportLocked checks whether account is still authorized
+// for subject under the current service exports and returns the matching
+// *serviceExport. Account lock must be held on entry.
+func (a *Account) findAuthorizedServiceExportLocked(account *Account, subject string, imClaim *jwt.Import) (*serviceExport, bool) {
+	if a.exports.services == nil {
+		return nil, false
+	}
+	if se, ok := a.exports.services[subject]; ok {
+		if se == nil {
+			return nil, true
+		}
+		if a.checkAuthEx(&se.exportAuth, account, imClaim, nil, false) {
+			return se, true
+		}
+		return nil, false
+	}
+	tokens := strings.Split(subject, tsep)
+	for subj, se := range a.exports.services {
+		if isSubsetMatch(tokens, subj) {
+			if se == nil {
+				return nil, true
+			}
+			if a.checkAuthEx(&se.exportAuth, account, imClaim, tokens, false) {
+				return se, true
+			}
+			return nil, false
+		}
+	}
+	return nil, false
+}
+
+// isActiveServiceExportLocked reports whether target is currently installed in
+// a.exports.services. Account lock must be held on entry.
+func (a *Account) isActiveServiceExportLocked(target *serviceExport) bool {
+	for _, active := range a.exports.services {
+		if active == target {
+			return true
+		}
+	}
+	return false
+}
+
+// reconcileExportResponses revalidates in-flight service responses against the
+// current service exports after a claims update, rebinding valid entries to the
+// new *serviceExport (and its response threshold timer) and removing any whose
+// export was deleted, revoked, or changed response type.
+// Account lock MUST NOT be held upon entry.
+func (a *Account) reconcileExportResponses(retiredServices []map[string]*serviceExport) {
+	var staleResponses []*serviceImport
+
+	a.mu.Lock()
+	c := a.ic
+	for _, oldServices := range retiredServices {
+		for _, oldSe := range oldServices {
+			if oldSe != nil {
+				oldSe.retired = true
+				oldSe.clearResponseThresholdTimer()
+			}
+		}
+	}
+	for nrr, si := range a.exports.responses {
+		if si == nil {
+			delete(a.exports.responses, nrr)
+			continue
+		}
+		if si.expAcc != a || si.expSubj == _EMPTY_ {
+			// Reply-to-reply on an intermediate account (expAcc != a) or a
+			// response not tied to a service export of this account.
+			if si.expAcc == nil && si.se != nil && si.se.acc == a && !si.se.retired {
+				si.se.setResponseThresholdTimer()
+			}
+			continue
+		}
+		se, ok := a.findAuthorizedServiceExportLocked(si.acc, si.expSubj, si.claim)
+		if !ok || se == nil || se.respType != si.rt {
+			if si.se != nil && si.se.acc == a && !a.isActiveServiceExportLocked(si.se) {
+				si.se.retired = true
+				si.se.clearResponseThresholdTimer()
+			}
+			delete(a.exports.responses, nrr)
+			si.invalid = true
+			staleResponses = append(staleResponses, si)
+			continue
+		}
+		if si.se != nil && si.se != se && si.se.acc == a {
+			si.se.retired = true
+			si.se.clearResponseThresholdTimer()
+		}
+		si.se = se
+		se.setResponseThresholdTimer()
+	}
+	a.mu.Unlock()
+
+	// Clean up stale responses outside a.mu to preserve lock ordering
+	// (never lock si.acc.mu while holding a.mu).
+	for _, si := range staleResponses {
+		if len(si.sid) > 0 && c != nil {
+			c.processUnsub(si.sid)
+		}
+		if si.acc != nil {
+			si.acc.checkForReverseEntry(si.to, si, false)
+		}
+	}
 }
 
 // Helper function to get a serviceExport.
@@ -3849,8 +4027,11 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 	}
 	// Clone to update, only select certain fields.
 	old := &Account{
-		Name:        a.Name,
-		exports:     a.exports,
+		Name: a.Name,
+		exports: exportMap{
+			streams:  a.exports.streams,
+			services: a.exports.services,
+		},
 		limits:      a.limits,
 		signingKeys: a.signingKeys,
 	}
@@ -3899,8 +4080,11 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 
 	// Reset exports and imports here.
 
-	// Exports is creating a whole new map.
-	a.exports = exportMap{}
+	// Reset stream and service exports while keeping in-flight responses in
+	// place so replies are not dropped while exports are rebuilt. Stale or
+	// unauthorized responses are pruned once the new exports are installed.
+	a.exports.streams = nil
+	a.exports.services = nil
 
 	// Imports are checked unlocked in processInbound, so we can't change out the struct here. Need to process inline.
 	if a.imports.services != nil {
@@ -4055,7 +4239,7 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 			}
 			if e.ResponseThreshold != 0 {
 				// Response threshold was set in options.
-				if err := a.SetServiceExportResponseThreshold(sub, e.ResponseThreshold); err != nil {
+				if err := a.setServiceExportResponseThreshold(sub, e.ResponseThreshold, false); err != nil {
 					s.Debugf("Error adding service export response threshold for [%s]: %v", tl, err)
 				}
 			}
@@ -4109,6 +4293,9 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 	p.refreshImportingAccounts = p.refreshImportingAccounts || refreshImportingAccounts
 	if len(old.imports.services) > 0 {
 		p.retiredServices = append(p.retiredServices, old.imports.services)
+	}
+	if len(old.exports.services) > 0 {
+		p.retiredExportServices = append(p.retiredExportServices, old.exports.services)
 	}
 
 	var incompleteImports []*jwt.Import
@@ -4269,6 +4456,8 @@ importLoop:
 						if !si.response {
 							a.mu.RLock()
 							if se := a.getServiceExport(si.to); se != nil {
+								si.se = se
+								si.rt = se.respType
 								if si.latency != nil {
 									si.latency = se.latency
 								}
@@ -4285,6 +4474,10 @@ importLoop:
 		})
 		s.mu.Unlock()
 	}
+
+	// Rebind surviving in-flight responses to the rebuilt service exports and
+	// prune any whose export was removed, revoked, or changed response type.
+	a.reconcileExportResponses(pending.retiredExportServices)
 
 	// Now make sure we shutdown any retired service import subscriptions.
 	for _, retired := range pending.retiredServices {

@@ -50,7 +50,7 @@ type pubArg struct {
 	queues    [][]byte
 	size      int
 	hdr       int
-	psi       []*serviceImport
+	psi       []prevServiceImport
 	trace     *msgTrace
 	delivered bool // Only used for service imports
 	jsReply   bool // Only used for service imports, the original reply was a JetStream subject
