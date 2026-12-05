@@ -5091,10 +5091,11 @@ func (c *client) processServiceImport(si *serviceImport, acc *Account, msg []byt
 	}
 	// We need to protect `si` fields with account's read lock.
 	acc.mu.RLock()
+	siSe := si.se
 	// Detect cycles and ignore (return) when we detect one.
 	if len(c.pa.psi) > 0 {
 		for i := len(c.pa.psi) - 1; i >= 0; i-- {
-			if psi := c.pa.psi[i]; psi.se == si.se {
+			if psi := c.pa.psi[i]; psi.se == siSe {
 				acc.mu.RUnlock()
 				return false
 			}
@@ -5110,8 +5111,9 @@ func (c *client) processServiceImport(si *serviceImport, acc *Account, msg []byt
 	siAcc := si.acc
 	allowTrace := si.atrc
 	isMsgTraceResp := isResponse && si.mt != nil
-	siSe := si.se
 	siLat := si.latency
+	siRT := si.rt
+	siShare := si.share
 	acc.mu.RUnlock()
 
 	// We have a special case where JetStream pulls in all service imports through one export.
@@ -5204,11 +5206,11 @@ func (c *client) processServiceImport(si *serviceImport, acc *Account, msg []byt
 
 	// Set previous service import to detect chaining.
 	lpsi := len(c.pa.psi)
-	hadPrevSi, share := lpsi > 0, si.share
+	hadPrevSi, share := lpsi > 0, siShare
 	if hadPrevSi {
 		share = c.pa.psi[lpsi-1].share
 	}
-	c.pa.psi = append(c.pa.psi, si)
+	c.pa.psi = append(c.pa.psi, prevServiceImport{se: siSe, share: siShare})
 
 	// Place our client info for the request in the original message.
 	// This will survive going across routes, etc.
@@ -5235,7 +5237,7 @@ func (c *client) processServiceImport(si *serviceImport, acc *Account, msg []byt
 			}
 			if hadPrevSi {
 				ci.Service = acc.Name
-				if !share && (si.share || isSysImport) {
+				if !share && (siShare || isSysImport) {
 					c.addServerAndClusterInfo(ci)
 				}
 			} else if !share && isSysImport {
@@ -5246,7 +5248,7 @@ func (c *client) processServiceImport(si *serviceImport, acc *Account, msg []byt
 			ci.Service = acc.Name
 			// Check if we are moving into a share details account from a non-shared
 			// and add in server and cluster details.
-			if !share && (si.share || isSysImport) {
+			if !share && (siShare || isSysImport) {
 				c.addServerAndClusterInfo(ci)
 			}
 		} else if c.kind != LEAF || c.pa.hdr < 0 || len(sliceHeader(ClientInfoHdr, msg[:c.pa.hdr])) == 0 {
@@ -5362,13 +5364,13 @@ func (c *client) processServiceImport(si *serviceImport, acc *Account, msg []byt
 	// Determine if we should remove this service import. This is for response service imports.
 	// We will remove if we did not deliver, or if we are a response service import and we are
 	// a singleton, or we have an EOF message.
-	shouldRemove := !didDeliver || (isResponse && (si.rt == Singleton || len(msg) == LEN_CR_LF))
+	shouldRemove := !didDeliver || (isResponse && (siRT == Singleton || len(msg) == LEN_CR_LF))
 	// If we are tracking and we did not actually send the latency info we need to suppress the removal.
 	if si.tracking && !didSendTL {
 		shouldRemove = false
 	}
 	// If we are streamed or chunked we need to update our timestamp to avoid cleanup.
-	if si.rt != Singleton && didDeliver {
+	if siRT != Singleton && didDeliver {
 		acc.mu.Lock()
 		si.ts = time.Now().UnixNano()
 		acc.mu.Unlock()
