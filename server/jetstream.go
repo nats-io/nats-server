@@ -994,7 +994,8 @@ func (s *Server) jsAccountStoreDir(baseDir string, a *Account, allowMigrate bool
 		}
 	}
 	if foundDir != _EMPTY_ {
-		if allowMigrate && s.getOpts().JetStreamMigrateRolledAccounts {
+		// Never auto-migrate the system account root (which holds clustered JetStream Raft WALs).
+		if allowMigrate && a != s.SystemAccount() && s.getOpts().JetStreamMigrateRolledAccounts {
 			if err := os.Rename(foundDir, newDir); err == nil {
 				s.Noticef("JetStream migrated rolled account store %q to %q", foundDir, newDir)
 				return newDir

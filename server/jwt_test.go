@@ -4020,8 +4020,7 @@ func createUserWithLimit(t *testing.T, accKp nkeys.KeyPair, expiration time.Time
 	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, accKp.Algorithm())
 	seed, _ := ukp.Seed()
 	upub, _ := ukp.PublicKey()
-	uclaim := newJWTTestUserClaims()
-	uclaim.Subject = upub
+	uclaim := jwt.NewUserClaims(upub)
 	if limits != nil {
 		limits(&uclaim.UserPermissionLimits)
 	}
@@ -4793,8 +4792,7 @@ func TestJWTScopedSigningKeyTemplateProxyRequired(t *testing.T) {
 	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	seed, _ := ukp.Seed()
 	upub, _ := ukp.PublicKey()
-	uclaim := newJWTTestUserClaims()
-	uclaim.Subject = upub
+	uclaim := jwt.NewUserClaims(upub)
 	uclaim.SetScoped(true)
 	uclaim.IssuerAccount = aPub
 	require_False(t, uclaim.ProxyRequired)
@@ -5289,8 +5287,7 @@ func newUserEx(t *testing.T, accKp nkeys.KeyPair, scoped bool, issuerAccount str
 	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, accKp.Algorithm())
 	seed, _ := ukp.Seed()
 	upub, _ := ukp.PublicKey()
-	uclaim := newJWTTestUserClaims()
-	uclaim.Subject = upub
+	uclaim := jwt.NewUserClaims(upub)
 	uclaim.SetScoped(scoped)
 	if issuerAccount != _EMPTY_ {
 		uclaim.IssuerAccount = issuerAccount

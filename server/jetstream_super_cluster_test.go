@@ -5592,13 +5592,13 @@ func TestJetStreamSuperClusterMixedModeSwitchToInterestOnlyStaticConfig(t *testi
 func TestJetStreamSuperClusterMixedModeSwitchToInterestOnlyOperatorConfig(t *testing.T) {
 	kp, _ := nkeys.FromSeed(oSeed)
 
-	skp, _ := nkeys.CreateAccount()
+	skp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, kp.Algorithm())
 	spub, _ := skp.PublicKey()
 	nac := jwt.NewAccountClaims(spub)
 	sjwt, err := nac.Encode(kp)
 	require_NoError(t, err)
 
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, kp.Algorithm())
 	apub, _ := akp.PublicKey()
 	nac = jwt.NewAccountClaims(apub)
 	// Set some limits to enable JS.

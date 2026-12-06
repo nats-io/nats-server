@@ -1276,6 +1276,9 @@ func (s *Server) JetStreamIsStreamLeader(account, stream string) bool {
 	if js == nil || cc == nil {
 		return false
 	}
+	if acc, ok := s.loadAccount(account); ok && acc != nil {
+		account = acc.Name
+	}
 	js.mu.RLock()
 	defer js.mu.RUnlock()
 	return cc.isStreamLeader(account, stream)
@@ -1300,8 +1303,12 @@ func (s *Server) JetStreamIsStreamCurrent(account, stream string) bool {
 		// Non-clustered mode
 		return true
 	}
+	acc, err := s.LookupAccount(account)
+	if err != nil {
+		return false
+	}
 	js.mu.RLock()
-	node, needsNode, ok := cc.streamGroupNode(account, stream)
+	node, needsNode, ok := cc.streamGroupNode(acc.Name, stream)
 	js.mu.RUnlock()
 	if !ok || (needsNode && node == nil) {
 		return false
@@ -1310,10 +1317,6 @@ func (s *Server) JetStreamIsStreamCurrent(account, stream string) bool {
 		return false
 	}
 
-	acc, err := s.LookupAccount(account)
-	if err != nil {
-		return false
-	}
 	mset, err := acc.lookupStream(stream)
 	if err != nil {
 		return false
@@ -1340,6 +1343,9 @@ func (s *Server) JetStreamIsConsumerLeader(account, stream, consumer string) boo
 	js, cc := s.getJetStreamCluster()
 	if js == nil || cc == nil {
 		return false
+	}
+	if acc, ok := s.loadAccount(account); ok && acc != nil {
+		account = acc.Name
 	}
 	js.mu.RLock()
 	defer js.mu.RUnlock()
@@ -1398,7 +1404,7 @@ func (js *jetStream) setupMetaGroup() error {
 	if sysAcc == nil {
 		return ErrNoSysAccount
 	}
-	storeDir := filepath.Join(js.config.StoreDir, sysAcc.Name, defaultStoreDirName, defaultMetaGroupName)
+	storeDir := filepath.Join(s.jsAccountStoreDir(js.config.StoreDir, sysAcc, false), defaultStoreDirName, defaultMetaGroupName)
 
 	js.srv.optsMu.RLock()
 	syncAlways := js.srv.opts.SyncAlways
@@ -4128,7 +4134,7 @@ retry:
 	// A peer that's not a member yet observes until the leader adds it.
 	rgName, rgScaleUp := rg.Name, rg.isScaleUpPeer(cc.meta.ID(), recovering)
 	rgPeers := copyStrings(rg.Peers)
-	storeDir := filepath.Join(js.config.StoreDir, sysAcc.Name, defaultStoreDirName, rg.Name)
+	storeDir := filepath.Join(s.jsAccountStoreDir(js.config.StoreDir, sysAcc, false), defaultStoreDirName, rg.Name)
 	js.mu.Unlock()
 
 	n, err := func() (RaftNode, error) {
@@ -8220,7 +8226,7 @@ func (js *jetStream) deleteRaftGroupStore(sacc *Account, group string) {
 		n.Delete()
 		return
 	}
-	os.RemoveAll(filepath.Join(js.config.StoreDir, sacc.GetName(), defaultStoreDirName, group))
+	os.RemoveAll(filepath.Join(js.srv.jsAccountStoreDir(js.config.StoreDir, sacc, false), defaultStoreDirName, group))
 }
 
 func (js *jetStream) processClusterDeleteConsumer(ca *consumerAssignment, wasLeader bool) {

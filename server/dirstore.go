@@ -831,6 +831,46 @@ func (store *DirJWTStore) verifyAndNormalizeKey(publicKey, theJWT string) (strin
 	return publicKey, nil, nil
 }
 
+// writeAndRecordRolloverLocked writes theJWT to path and durably persists any
+// rollover bindings. If binding persistence fails, the JWT write is rolled back
+// so the store never exposes an uncommitted rollover.
+func (store *DirJWTStore) writeAndRecordRolloverLocked(path, publicKey, theJWT string, links []rolloverLink) (bool, []string, error) {
+	var prevData []byte
+	var prevExists bool
+	if len(links) > 0 {
+		if data, rerr := os.ReadFile(path); rerr == nil {
+			prevData = data
+			prevExists = true
+		} else if !os.IsNotExist(rerr) {
+			return false, nil, rerr
+		}
+	}
+	changed, err := store.write(path, publicKey, theJWT)
+	if err != nil {
+		return false, nil, err
+	}
+	if len(links) == 0 {
+		return changed, nil, nil
+	}
+	preds, err := store.recordRolloverLocked(links)
+	if err != nil {
+		if prevExists {
+			_ = os.WriteFile(path, prevData, defaultFilePerms)
+			if store.expiration != nil {
+				h := sha256.Sum256(prevData)
+				store.expiration.track(publicKey, &h, string(prevData))
+			}
+		} else {
+			_ = os.Remove(path)
+			if store.expiration != nil {
+				store.expiration.unTrack(publicKey)
+			}
+		}
+		return false, nil, err
+	}
+	return changed, preds, nil
+}
+
 // Save puts the JWT in a map by public key and performs update callbacks
 // Assumes lock is NOT held
 func (store *DirJWTStore) save(publicKey string, theJWT string) error {
@@ -867,14 +907,10 @@ func (store *DirJWTStore) save(publicKey string, theJWT string) error {
 		store.Unlock()
 		return err
 	}
-	changed, err := store.write(path, publicKey, theJWT)
-	var preds []string
-	if err == nil {
-		preds, err = store.recordRolloverLocked(links)
-	}
+	changed, preds, err := store.writeAndRecordRolloverLocked(path, publicKey, theJWT, links)
 	cb := store.changed
 	store.Unlock()
-	if changed && cb != nil {
+	if err == nil && changed && cb != nil {
 		cb(publicKey)
 		for _, p := range preds {
 			if p != publicKey {
@@ -949,11 +985,7 @@ func (store *DirJWTStore) saveIfNewer(publicKey string, theJWT string) error {
 		return err
 	}
 	cb := store.changed
-	changed, err := store.write(path, publicKey, theJWT)
-	var preds []string
-	if err == nil {
-		preds, err = store.recordRolloverLocked(links)
-	}
+	changed, preds, err := store.writeAndRecordRolloverLocked(path, publicKey, theJWT, links)
 	store.Unlock()
 	if err != nil {
 		return err
@@ -1065,6 +1097,9 @@ func (pq *expirationTracker) updateTrack(publicKey string) {
 }
 
 func (pq *expirationTracker) unTrack(publicKey string) {
+	if pq == nil {
+		return
+	}
 	if it, ok := pq.idx[publicKey]; ok {
 		xorAssign(&pq.hash, it.Value.(*jwtItem).hash)
 		heap.Remove(pq, it.Value.(*jwtItem).index)

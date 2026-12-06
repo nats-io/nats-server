@@ -1148,3 +1148,96 @@ func TestDirStoreMergeKeepsDeleted(t *testing.T) {
 	_, err = os.Stat(filepath.Join(a.directory, fourthPubKey+fileExtension+deletedSuffix))
 	require_True(t, os.IsNotExist(err))
 }
+
+func TestDirStoreRolloverBindingPersistenceFailureRollsBack(t *testing.T) {
+	t.Parallel()
+
+	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPQID, _ := opPQ.ID()
+	opEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+
+	accA, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	accAPub, _ := accA.PublicKey()
+	accN, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	accNPub, _ := accN.PublicKey()
+	accNID, _ := accN.ID()
+
+	jwtA, err := jwt.NewAccountClaims(accAPub).Encode(opEd)
+	require_NoError(t, err)
+
+	now := time.Now().UTC()
+	sc := jwt.NewSuccessionClaims(accNPub)
+	sc.Audience = opPQID
+	sc.NotBefore = now.Add(-time.Minute).Unix()
+	sc.Expires = now.Add(time.Hour).Unix()
+	scTok, err := sc.Encode(accA)
+	require_NoError(t, err)
+
+	acN := jwt.NewAccountClaims(accNPub)
+	acN.Predecessors = []jwt.AccountPredecessor{
+		{Account: accAPub, Token: scTok, LinkedAt: now.Unix()},
+	}
+	jwtN, err := acN.Encode(opPQ)
+	require_NoError(t, err)
+
+	for _, withExpiration := range []bool{false, true} {
+		name := "no-expiration"
+		if withExpiration {
+			name = "with-expiration"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			var notified []string
+			cb := func(pk string) {
+				notified = append(notified, pk)
+			}
+			var store *DirJWTStore
+			if withExpiration {
+				store, err = NewExpiringDirJWTStore(dir, false, true, NoDelete, 0, 0, true, 0, cb)
+			} else {
+				store, err = NewDirJWTStore(dir, false, true)
+				if err == nil {
+					store.changed = cb
+				}
+			}
+			require_NoError(t, err)
+			defer store.Close()
+
+			require_NoError(t, store.SaveAcc(accAPub, jwtA))
+			require_Equal(t, len(notified), 1)
+			require_Equal(t, notified[0], accAPub)
+			hashBefore := store.Hash()
+
+			// Block atomic persistence of rollover_bindings.json by placing a directory
+			// at its temp file path.
+			tmpBlocker := filepath.Join(dir, rolloverBindingsFile+".tmp")
+			require_NoError(t, os.Mkdir(tmpBlocker, 0755))
+
+			// Both save and saveIfNewer must fail, roll back N.jwt, and suppress callbacks.
+			require_Error(t, store.SaveAcc(accNID, jwtN))
+			require_Error(t, store.saveIfNewer(accNID, jwtN))
+			require_Equal(t, len(notified), 1)
+			require_Equal(t, store.Hash(), hashBefore)
+
+			_, statErr := os.Stat(filepath.Join(dir, accNID+fileExtension))
+			require_True(t, os.IsNotExist(statErr))
+			_, loadNErr := store.LoadAcc(accNID)
+			require_Error(t, loadNErr)
+			gotA, err := store.LoadAcc(accAPub)
+			require_NoError(t, err)
+			require_Equal(t, gotA, jwtA)
+
+			// Removing the blocker allows the rollover save to succeed cleanly.
+			require_NoError(t, os.Remove(tmpBlocker))
+			require_NoError(t, store.SaveAcc(accNID, jwtN))
+			gotAfter, err := store.LoadAcc(accAPub)
+			require_NoError(t, err)
+			require_Equal(t, gotAfter, jwtN)
+			require_True(t, len(notified) >= 2)
+		})
+	}
+}

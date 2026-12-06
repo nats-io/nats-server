@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -2877,4 +2878,264 @@ func TestJetStreamJWTPQAccountRolloverManualMoveAndMultiHop(t *testing.T) {
 	resp, err = sysNC2.Request(accDeleteReqSubj, []byte(delSysJWT), 2*time.Second)
 	require_NoError(t, err)
 	require_Contains(t, string(resp.Data), "not allowed to delete system account")
+}
+
+func TestJetStreamJWTPQSystemAccountNoAutoMigrateAndManualMove(t *testing.T) {
+	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPQPub, _ := opPQ.PublicKey()
+	opPQID, _ := opPQ.ID()
+	opEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opEdPub, _ := opEd.PublicKey()
+
+	sysOld, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	sysOldPub, _ := sysOld.PublicKey()
+	sysNew, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	sysNewPub, _ := sysNew.PublicKey()
+	sysNewID, _ := sysNew.ID()
+
+	accOld, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	accOldPub, _ := accOld.PublicKey()
+	accNew, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	accNewPub, _ := accNew.PublicKey()
+	accNewID, _ := accNew.ID()
+
+	ocOld := jwt.NewOperatorClaims(opPQPub)
+	ocOld.Name = "OP-SYS-ROLLOVER"
+	ocOld.SigningKeys.Add(opEdPub)
+	ocOld.SystemAccount = sysOldPub
+	opJWTOld, err := ocOld.Encode(opPQ)
+	require_NoError(t, err)
+
+	ocNew := jwt.NewOperatorClaims(opPQPub)
+	ocNew.Name = "OP-SYS-ROLLOVER"
+	ocNew.SigningKeys.Add(opEdPub)
+	ocNew.SystemAccount = sysNewID
+	opJWTNew, err := ocNew.Encode(opPQ)
+	require_NoError(t, err)
+
+	sysJWTOld, err := jwt.NewAccountClaims(sysOldPub).Encode(opEd)
+	require_NoError(t, err)
+
+	now := time.Now().UTC()
+	scSys := jwt.NewSuccessionClaims(sysNewPub)
+	scSys.Audience = opPQID
+	scSys.NotBefore = now.Add(-time.Minute).Unix()
+	scSys.Expires = now.Add(time.Hour).Unix()
+	scSysTok, err := scSys.Encode(sysOld)
+	require_NoError(t, err)
+
+	acSysNew := jwt.NewAccountClaims(sysNewPub)
+	acSysNew.SigningKeys.Add(sysOldPub)
+	acSysNew.Predecessors = []jwt.AccountPredecessor{
+		{Account: sysOldPub, Token: scSysTok, LinkedAt: now.Unix()},
+	}
+	sysJWTNew, err := acSysNew.Encode(opPQ)
+	require_NoError(t, err)
+
+	jsLimits := jwt.JetStreamLimits{
+		MemoryStorage: 16 * 1024 * 1024,
+		DiskStorage:   32 * 1024 * 1024,
+		Streams:       10,
+		Consumer:      10,
+	}
+	acOld := jwt.NewAccountClaims(accOldPub)
+	acOld.Limits.JetStreamLimits = jsLimits
+	accJWTOld, err := acOld.Encode(opEd)
+	require_NoError(t, err)
+
+	scAcc := jwt.NewSuccessionClaims(accNewPub)
+	scAcc.Audience = opPQID
+	scAcc.NotBefore = now.Add(-time.Minute).Unix()
+	scAcc.Expires = now.Add(time.Hour).Unix()
+	scAccTok, err := scAcc.Encode(accOld)
+	require_NoError(t, err)
+
+	acNew := jwt.NewAccountClaims(accNewPub)
+	acNew.Limits.JetStreamLimits = jsLimits
+	acNew.SigningKeys.Add(accOldPub)
+	acNew.Predecessors = []jwt.AccountPredecessor{
+		{Account: accOldPub, Token: scAccTok, LinkedAt: now.Unix()},
+	}
+	accJWTNew, err := acNew.Encode(opPQ)
+	require_NoError(t, err)
+
+	uOldKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	uOldPub, _ := uOldKP.PublicKey()
+	uOldSeed, _ := uOldKP.Seed()
+	uOldJWT, err := jwt.NewUserClaims(uOldPub).Encode(accOld)
+	require_NoError(t, err)
+	uOldCreds, err := jwt.FormatUserConfig(uOldJWT, uOldSeed)
+	require_NoError(t, err)
+	uOldFile := filepath.Join(t.TempDir(), "uold.creds")
+	require_NoError(t, os.WriteFile(uOldFile, uOldCreds, 0600))
+
+	uNewKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	uNewPub, _ := uNewKP.PublicKey()
+	uNewSeed, _ := uNewKP.Seed()
+	uNewJWT, err := jwt.NewUserClaims(uNewPub).Encode(accNew)
+	require_NoError(t, err)
+	uNewCreds, err := jwt.FormatUserConfigWithKey(uNewJWT, uNewSeed, accNewPub)
+	require_NoError(t, err)
+	uNewFile := filepath.Join(t.TempDir(), "unew.creds")
+	require_NoError(t, os.WriteFile(uNewFile, uNewCreds, 0600))
+
+	storeDirs := []string{t.TempDir(), t.TempDir(), t.TempDir()}
+	routePorts := make([]int, 3)
+	for i := range 3 {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		require_NoError(t, err)
+		routePorts[i] = l.Addr().(*net.TCPAddr).Port
+		l.Close()
+	}
+	routes := fmt.Sprintf("nats://127.0.0.1:%d, nats://127.0.0.1:%d, nats://127.0.0.1:%d",
+		routePorts[0], routePorts[1], routePorts[2])
+
+	startCluster := func(opJWT, sysID, preload string, migrate bool) []*Server {
+		t.Helper()
+		servers := make([]*Server, 3)
+		for i := range 3 {
+			conf := createConfFile(t, []byte(fmt.Sprintf(`
+				listen: 127.0.0.1:-1
+				server_name: "S%d"
+				operator: %s
+				system_account: %s
+				resolver: MEMORY
+				resolver_preload: {
+					%s
+				}
+				cluster: {
+					name: "C1"
+					listen: 127.0.0.1:%d
+					routes: [%s]
+				}
+				jetstream: {
+					store_dir: %q
+					migrate_rolled_accounts: %t
+				}
+			`, i+1, opJWT, sysID, preload, routePorts[i], routes, storeDirs[i], migrate)))
+			t.Cleanup(func() { removeFile(t, conf) })
+			servers[i] = RunServer(LoadConfig(conf))
+		}
+		checkClusterFormed(t, servers...)
+		checkFor(t, 10*time.Second, 100*time.Millisecond, func() error {
+			hasLeader := false
+			for _, srv := range servers {
+				if srv.JetStreamIsLeader() {
+					hasLeader = true
+				}
+				if !srv.JetStreamIsCurrent() {
+					return errors.New("waiting for server to be current")
+				}
+			}
+			if !hasLeader {
+				return errors.New("waiting for meta leader")
+			}
+			return nil
+		})
+		return servers
+	}
+
+	stopCluster := func(servers []*Server) {
+		for _, srv := range servers {
+			srv.Shutdown()
+		}
+	}
+
+	waitForStreamLeader := func(servers []*Server, acc, stream string) {
+		t.Helper()
+		checkFor(t, 10*time.Second, 50*time.Millisecond, func() error {
+			for _, srv := range servers {
+				if srv.JetStreamIsStreamLeader(acc, stream) {
+					return nil
+				}
+			}
+			return errors.New("waiting for stream leader")
+		})
+	}
+
+	// Phase 1: Boot cluster with classical system & user accounts and create a replicated stream.
+	preloadOld := fmt.Sprintf("%s: %s\n%s: %s", sysOldPub, sysJWTOld, accOldPub, accJWTOld)
+	servers := startCluster(opJWTOld, sysOldPub, preloadOld, false)
+	ncOld, err := nats.Connect(servers[0].ClientURL(), nats.UserCredentials(uOldFile))
+	require_NoError(t, err)
+	jsOld, err := ncOld.JetStream()
+	require_NoError(t, err)
+	_, err = jsOld.AddStream(&nats.StreamConfig{
+		Name:     "SYSROLL",
+		Subjects: []string{"sysroll.>"},
+		Storage:  nats.FileStorage,
+		Replicas: 3,
+	})
+	require_NoError(t, err)
+	_, err = jsOld.Publish("sysroll.1", []byte("before-sys-rollover"))
+	require_NoError(t, err)
+	ncOld.Close()
+	stopCluster(servers)
+
+	// Phase 2: Restart with rolled system & user accounts and migrate_rolled_accounts: true.
+	// Regular account must migrate to jetstream/<accNewID>, while system account MUST NOT auto-migrate.
+	preloadNew := fmt.Sprintf("%s: %s\n%s: %s", sysNewID, sysJWTNew, accNewID, accJWTNew)
+	servers = startCluster(opJWTNew, sysNewID, preloadNew, true)
+	waitForStreamLeader(servers, accNewID, "SYSROLL")
+	ncNew, err := nats.Connect(servers[0].ClientURL(), nats.UserCredentials(uNewFile))
+	require_NoError(t, err)
+	jsNew, err := ncNew.JetStream()
+	require_NoError(t, err)
+	msg, err := jsNew.GetMsg("SYSROLL", 1)
+	require_NoError(t, err)
+	require_Equal(t, string(msg.Data), "before-sys-rollover")
+	ncNew.Close()
+
+	for _, dir := range storeDirs {
+		// Regular account migrated.
+		_, err = os.Stat(filepath.Join(dir, JetStreamStoreDir, accNewID, streamsDir, "SYSROLL"))
+		require_NoError(t, err)
+		_, err = os.Stat(filepath.Join(dir, JetStreamStoreDir, accOldPub))
+		require_True(t, os.IsNotExist(err))
+		// System account stayed at predecessor dir (no auto-migrate).
+		_, err = os.Stat(filepath.Join(dir, JetStreamStoreDir, sysOldPub))
+		require_NoError(t, err)
+		_, err = os.Stat(filepath.Join(dir, JetStreamStoreDir, sysNewID))
+		require_True(t, os.IsNotExist(err))
+	}
+	stopCluster(servers)
+
+	// Phase 3: Offline manual move of system account jetstream/<sysOld> -> jetstream/<sysNew>
+	// on all nodes, then restart with default migrate_rolled_accounts: false.
+	for _, dir := range storeDirs {
+		require_NoError(t, os.Rename(
+			filepath.Join(dir, JetStreamStoreDir, sysOldPub),
+			filepath.Join(dir, JetStreamStoreDir, sysNewID),
+		))
+	}
+	servers = startCluster(opJWTNew, sysNewID, preloadNew, false)
+	defer stopCluster(servers)
+	waitForStreamLeader(servers, accNewID, "SYSROLL")
+
+	ncMoved, err := nats.Connect(servers[0].ClientURL(), nats.UserCredentials(uNewFile))
+	require_NoError(t, err)
+	defer ncMoved.Close()
+	jsMoved, err := ncMoved.JetStream()
+	require_NoError(t, err)
+	msg2, err := jsMoved.GetMsg("SYSROLL", 1)
+	require_NoError(t, err)
+	require_Equal(t, string(msg2.Data), "before-sys-rollover")
+	_, err = jsMoved.Publish("sysroll.2", []byte("after-manual-sys-move"))
+	require_NoError(t, err)
+	msg3, err := jsMoved.GetMsg("SYSROLL", 2)
+	require_NoError(t, err)
+	require_Equal(t, string(msg3.Data), "after-manual-sys-move")
+
+	for _, dir := range storeDirs {
+		_, err = os.Stat(filepath.Join(dir, JetStreamStoreDir, sysNewID))
+		require_NoError(t, err)
+		_, err = os.Stat(filepath.Join(dir, JetStreamStoreDir, sysOldPub))
+		require_True(t, os.IsNotExist(err))
+	}
 }

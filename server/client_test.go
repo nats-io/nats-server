@@ -3171,12 +3171,13 @@ func TestClientApplyAccountLimitsMpayAtomicRace(t *testing.T) {
 	apub, _ := akp.PublicKey()
 	skp, _ := nkeys.CreateAccount()
 	spub, _ := skp.PublicKey()
+	sid, _ := skp.ID()
 
 	// Build a user JWT issued by the signing key on behalf of the account.
 	nkp, _ := nkeys.CreateUser()
 	upub, _ := nkp.PublicKey()
 	nuc := jwt.NewUserClaims(upub)
-	nuc.IssuerAccount = apub // != Issuer (spub) so the scoped signingKeys branch runs
+	nuc.IssuerAccount = apub // != Issuer (sid) so the scoped signingKeys branch runs
 	nuc.Limits.Payload = 2048
 	nuc.Limits.Subs = 20
 	// Encoding sets the issuer to the signing key.
@@ -3193,7 +3194,7 @@ func TestClientApplyAccountLimitsMpayAtomicRace(t *testing.T) {
 	acc := &Account{Name: apub, Issuer: apub}
 	acc.mpay = jwt.NoLimit
 	acc.msubs = jwt.NoLimit
-	acc.signingKeys = map[string]jwt.Scope{spub: scope}
+	acc.signingKeys = map[string]jwt.Scope{sid: scope}
 
 	srv := &Server{opts: &Options{}}
 	c := &client{srv: srv, acc: acc, kind: CLIENT}
