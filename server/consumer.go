@@ -7122,6 +7122,10 @@ func (o *consumer) cleanupNoInterestMessages(mset *stream, ignoreInterest bool) 
 
 	var rmseqs []uint64
 	mset.mu.RLock()
+	if mset.cfg.Sealed {
+		mset.mu.RUnlock()
+		return
+	}
 
 	// If over this amount of messages to check, optimistically call to checkInterestState().
 	// It will not always do the right thing in removing messages that lost interest, but ensures
