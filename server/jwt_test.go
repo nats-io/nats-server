@@ -9903,7 +9903,6 @@ func TestJWTServiceExportRefreshPreservesInFlightResponse(t *testing.T) {
 			ResponseThreshold: 50 * time.Millisecond,
 		})
 		updateJWT(encodeClaim(t, aClaimShort, aPub))
-		require_Equal(t, accA.NumPendingResponses("svc.3hop"), 1)
 
 		checkFor(t, time.Second, 15*time.Millisecond, func() error {
 			if n := accA.NumPendingAllResponses(); n != 0 {
@@ -10096,6 +10095,410 @@ func TestJWTServiceExportRefreshPreservesInFlightResponse(t *testing.T) {
 			}
 		}
 		accA.mu.RUnlock()
+	})
+
+	t.Run("ResponseAddedAfterReconciliationRebindsOrRejects", func(t *testing.T) {
+		aKp, aPub := createKey(t)
+		bKp, bPub := createKey(t)
+		sKp, sPub := createKey(t)
+
+		sClaim := jwt.NewAccountClaims(sPub)
+		sClaim.Name = "SYS"
+		sJWT := encodeClaim(t, sClaim, sPub)
+
+		act := jwt.NewActivationClaims(bPub)
+		act.ImportSubject = "svc.late"
+		act.ImportType = jwt.Service
+		actJWT, err := act.Encode(aKp)
+		require_NoError(t, err)
+
+		aClaim := jwt.NewAccountClaims(aPub)
+		aClaim.Name = "A"
+		aClaim.Exports.Add(&jwt.Export{
+			Subject:           "svc.late",
+			Type:              jwt.Service,
+			TokenReq:          true,
+			ResponseThreshold: 120 * time.Millisecond,
+		})
+		aJWT := encodeClaim(t, aClaim, aPub)
+
+		bClaim := jwt.NewAccountClaims(bPub)
+		bClaim.Name = "B"
+		bClaim.Imports.Add(&jwt.Import{
+			Subject: "svc.late",
+			Type:    jwt.Service,
+			Account: aPub,
+			Token:   actJWT,
+		})
+		bJWT := encodeClaim(t, bClaim, bPub)
+
+		conf := createConfFile(t, []byte(fmt.Sprintf(`
+			listen: 127.0.0.1:-1
+			operator: %s
+			system_account: %s
+			resolver: {
+				type: full
+				dir: '%s'
+			}
+			resolver_preload: {
+				%s: "%s"
+			}
+		`, ojwt, sPub, t.TempDir(), sPub, sJWT)))
+
+		s, _ := RunServerWithConfig(conf)
+		defer s.Shutdown()
+
+		sc := natsConnect(t, s.ClientURL(), createUserCreds(t, s, sKp))
+		defer sc.Close()
+
+		updateJWT := func(j string) {
+			t.Helper()
+			resp, err := sc.Request("$SYS.REQ.CLAIMS.UPDATE", []byte(j), 2*time.Second)
+			require_NoError(t, err)
+			var res struct {
+				Error *ApiError `json:"error"`
+			}
+			require_NoError(t, json.Unmarshal(resp.Data, &res))
+			if res.Error != nil {
+				t.Fatalf("Unexpected claims update error: %+v", res.Error)
+			}
+		}
+
+		updateJWT(aJWT)
+		updateJWT(bJWT)
+
+		ncA := natsConnect(t, s.ClientURL(), createUserCreds(t, s, aKp))
+		defer ncA.Close()
+		ncB := natsConnect(t, s.ClientURL(), createUserCreds(t, s, bKp))
+		defer ncB.Close()
+
+		accA, err := s.LookupAccount(aPub)
+		require_NoError(t, err)
+		accB, err := s.LookupAccount(bPub)
+		require_NoError(t, err)
+
+		// Snapshot the pre-refresh serviceImport (invalid == false, se == oldSe)
+		// to deterministically simulate a request that passed the si.invalid
+		// check before a JWT refresh and reached addRespServiceImport after
+		// reconciliation retired the old *serviceExport.
+		accB.mu.RLock()
+		sis := accB.imports.services["svc.late"]
+		if len(sis) != 1 {
+			accB.mu.RUnlock()
+			t.Fatalf("Expected 1 service import on B, got %d", len(sis))
+		}
+		osiSnapshot := *sis[0]
+		oldSe := osiSnapshot.se
+		accB.mu.RUnlock()
+		if oldSe == nil {
+			t.Fatalf("Expected non-nil initial serviceExport")
+		}
+
+		// Phase 1: Export remains authorized across refresh. A late addRespServiceImport
+		// referencing the retired oldSe must rebind to the active export and arm its timer.
+		aClaimKeep := jwt.NewAccountClaims(aPub)
+		aClaimKeep.Name = "A"
+		aClaimKeep.Tags.Add("late-keep")
+		aClaimKeep.Exports.Add(&jwt.Export{
+			Subject:           "svc.late",
+			Type:              jwt.Service,
+			TokenReq:          true,
+			ResponseThreshold: 120 * time.Millisecond,
+		})
+		updateJWT(encodeClaim(t, aClaimKeep, aPub))
+
+		accA.mu.RLock()
+		newSe := accA.exports.services["svc.late"]
+		oldRetired := oldSe.retired
+		oldTimer := oldSe.rtmr
+		accA.mu.RUnlock()
+		require_True(t, oldRetired)
+		require_True(t, oldTimer == nil)
+		require_True(t, newSe != nil && newSe != oldSe)
+
+		inboxKeep := nats.NewInbox()
+		subKeep, err := ncB.SubscribeSync(inboxKeep)
+		require_NoError(t, err)
+		defer subKeep.Unsubscribe()
+		require_NoError(t, ncB.Flush())
+
+		osiKeep := osiSnapshot
+		rsiKeep := accA.addRespServiceImport(accB, inboxKeep, &osiKeep, false, nil, nil)
+		accA.mu.RLock()
+		keepInvalid := rsiKeep.invalid
+		keepSe := rsiKeep.se
+		oldTimerAfterKeep := oldSe.rtmr
+		newTimerAfterKeep := newSe.rtmr
+		accA.mu.RUnlock()
+		require_False(t, keepInvalid)
+		require_True(t, keepSe == newSe)
+		require_True(t, oldTimerAfterKeep == nil)
+		require_True(t, newTimerAfterKeep != nil)
+		require_Equal(t, accA.NumPendingResponses("svc.late"), 1)
+		require_Equal(t, accB.NumPendingReverseResponses(), 1)
+
+		require_NoError(t, ncA.Publish(rsiKeep.from, []byte("late-ok")))
+		require_NoError(t, ncA.Flush())
+		msg, err := subKeep.NextMsg(2 * time.Second)
+		require_NoError(t, err)
+		require_Equal(t, string(msg.Data), "late-ok")
+		require_Equal(t, accA.NumPendingAllResponses(), 0)
+		require_Equal(t, accB.NumPendingReverseResponses(), 0)
+
+		// Unanswered late-rebound request must also expire via the active export's timer.
+		osiExpire := osiSnapshot
+		_ = accA.addRespServiceImport(accB, inboxKeep, &osiExpire, false, nil, nil)
+		require_Equal(t, accA.NumPendingResponses("svc.late"), 1)
+		require_Equal(t, accB.NumPendingReverseResponses(), 1)
+		checkFor(t, 2*time.Second, 15*time.Millisecond, func() error {
+			if n := accA.NumPendingAllResponses(); n != 0 {
+				return fmt.Errorf("expected late-rebound response to expire on A, got %d", n)
+			}
+			if n := accB.NumPendingReverseResponses(); n != 0 {
+				return fmt.Errorf("expected 0 reverse responses on B after expiry, got %d", n)
+			}
+			return nil
+		})
+
+		// Phase 2: Export revoked after refresh. A late addRespServiceImport using a
+		// pre-refresh snapshot (invalid == false, retired oldSe) must be rejected with
+		// zero response or rrMap leaks and no reply routing.
+		aClaimRevoke := jwt.NewAccountClaims(aPub)
+		aClaimRevoke.Name = "A"
+		aClaimRevoke.Tags.Add("late-revoke")
+		revExport := &jwt.Export{
+			Subject:           "svc.late",
+			Type:              jwt.Service,
+			TokenReq:          true,
+			ResponseThreshold: 120 * time.Millisecond,
+		}
+		revExport.RevokeAt(bPub, time.Now().Add(time.Minute))
+		aClaimRevoke.Exports.Add(revExport)
+		updateJWT(encodeClaim(t, aClaimRevoke, aPub))
+
+		inboxRevoke := nats.NewInbox()
+		subRevoke, err := ncB.SubscribeSync(inboxRevoke)
+		require_NoError(t, err)
+		defer subRevoke.Unsubscribe()
+		require_NoError(t, ncB.Flush())
+
+		osiRevoke := osiSnapshot
+		rsiRevoke := accA.addRespServiceImport(accB, inboxRevoke, &osiRevoke, false, nil, nil)
+		accA.mu.RLock()
+		revokeInvalid := rsiRevoke.invalid
+		oldTimerAfterRevoke := oldSe.rtmr
+		accA.mu.RUnlock()
+		require_True(t, revokeInvalid)
+		require_True(t, oldTimerAfterRevoke == nil)
+		require_Equal(t, accA.NumPendingAllResponses(), 0)
+		require_Equal(t, accB.NumPendingReverseResponses(), 0)
+
+		require_NoError(t, ncA.Publish(rsiRevoke.from, []byte("should-drop-revoked")))
+		require_NoError(t, ncA.Flush())
+		require_NoError(t, ncB.Flush())
+		if m, err := subRevoke.NextMsg(50 * time.Millisecond); err != nats.ErrTimeout {
+			t.Fatalf("Expected reply for revoked export to be dropped, got msg=%v err=%v", m, err)
+		}
+
+		// Phase 3: Export removed after refresh. A late addRespServiceImport referencing
+		// a retired export must be rejected with zero response or rrMap leaks.
+		aClaimDrop := jwt.NewAccountClaims(aPub)
+		aClaimDrop.Name = "A"
+		aClaimDrop.Tags.Add("late-drop")
+		updateJWT(encodeClaim(t, aClaimDrop, aPub))
+
+		inboxDrop := nats.NewInbox()
+		subDrop, err := ncB.SubscribeSync(inboxDrop)
+		require_NoError(t, err)
+		defer subDrop.Unsubscribe()
+		require_NoError(t, ncB.Flush())
+
+		osiDrop := osiSnapshot
+		rsiDrop := accA.addRespServiceImport(accB, inboxDrop, &osiDrop, false, nil, nil)
+		accA.mu.RLock()
+		dropInvalid := rsiDrop.invalid
+		oldTimerAfterDrop := oldSe.rtmr
+		accA.mu.RUnlock()
+		require_True(t, dropInvalid)
+		require_True(t, oldTimerAfterDrop == nil)
+		require_Equal(t, accA.NumPendingAllResponses(), 0)
+		require_Equal(t, accB.NumPendingReverseResponses(), 0)
+
+		require_NoError(t, ncA.Publish(rsiDrop.from, []byte("should-drop-removed")))
+		require_NoError(t, ncA.Flush())
+		require_NoError(t, ncB.Flush())
+		if m, err := subDrop.NextMsg(50 * time.Millisecond); err != nats.ErrTimeout {
+			t.Fatalf("Expected reply for removed export to be dropped, got msg=%v err=%v", m, err)
+		}
+
+		// Phase 4: Export response type changed (Singleton -> Streamed) after refresh.
+		aClaimStream := jwt.NewAccountClaims(aPub)
+		aClaimStream.Name = "A"
+		aClaimStream.Tags.Add("late-stream")
+		aClaimStream.Exports.Add(&jwt.Export{
+			Subject:           "svc.late",
+			Type:              jwt.Service,
+			TokenReq:          true,
+			ResponseType:      jwt.ResponseTypeStream,
+			ResponseThreshold: 120 * time.Millisecond,
+		})
+		updateJWT(encodeClaim(t, aClaimStream, aPub))
+
+		osiRT := osiSnapshot
+		rsiRT := accA.addRespServiceImport(accB, inboxDrop, &osiRT, false, nil, nil)
+		require_True(t, rsiRT.invalid)
+		require_Equal(t, accA.NumPendingAllResponses(), 0)
+		require_Equal(t, accB.NumPendingReverseResponses(), 0)
+	})
+
+	t.Run("RepeatedRefreshesPreserveElapsedResponseLifetime", func(t *testing.T) {
+		const thresh = 180 * time.Millisecond
+
+		s, _, aPub, _, bPub, ncA, ncB, _, updateJWT := setup(t,
+			jwt.Exports{
+				&jwt.Export{
+					Subject:           "svc.ttl",
+					Type:              jwt.Service,
+					ResponseThreshold: thresh,
+				},
+			},
+			func(aPub, _ string) jwt.Imports {
+				return jwt.Imports{
+					&jwt.Import{
+						Subject: "svc.ttl",
+						Type:    jwt.Service,
+						Account: aPub,
+					},
+				}
+			},
+		)
+
+		accA, err := s.LookupAccount(aPub)
+		require_NoError(t, err)
+		accB, err := s.LookupAccount(bPub)
+		require_NoError(t, err)
+
+		reqCh := make(chan *nats.Msg, 4)
+		_, err = ncA.Subscribe("svc.ttl", func(m *nats.Msg) {
+			reqCh <- m
+		})
+		require_NoError(t, err)
+		require_NoError(t, ncA.Flush())
+
+		refreshA := func(tag string, rt time.Duration) {
+			aClaim := jwt.NewAccountClaims(aPub)
+			aClaim.Name = "A"
+			aClaim.Tags.Add(tag)
+			aClaim.Exports.Add(&jwt.Export{
+				Subject:           "svc.ttl",
+				Type:              jwt.Service,
+				ResponseThreshold: rt,
+			})
+			updateJWT(encodeClaim(t, aClaim, aPub))
+		}
+
+		// Phase 1: Repeated high-frequency JWT refreshes faster than ResponseThreshold
+		// must NOT keep an unanswered response alive indefinitely.
+		inbox1 := nats.NewInbox()
+		sub1, err := ncB.SubscribeSync(inbox1)
+		require_NoError(t, err)
+		defer sub1.Unsubscribe()
+		require_NoError(t, ncB.PublishRequest("svc.ttl", inbox1, []byte("req1")))
+		require_NoError(t, ncB.Flush())
+
+		var m1 *nats.Msg
+		select {
+		case m1 = <-reqCh:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("Timed out waiting for req1")
+		}
+		require_Equal(t, accA.NumPendingResponses("svc.ttl"), 1)
+		require_Equal(t, accB.NumPendingReverseResponses(), 1)
+
+		expired := false
+		deadline := time.Now().Add(4 * thresh)
+		for i := 1; time.Now().Before(deadline); i++ {
+			time.Sleep(25 * time.Millisecond)
+			refreshA(fmt.Sprintf("freq-%d", i), thresh)
+			if accA.NumPendingAllResponses() == 0 && accB.NumPendingReverseResponses() == 0 {
+				expired = true
+				break
+			}
+		}
+		if !expired {
+			t.Fatalf("Expected in-flight response to expire despite repeated refreshes (pendingA=%d reverseB=%d)",
+				accA.NumPendingAllResponses(), accB.NumPendingReverseResponses())
+		}
+
+		// Late reply after expiry must be dropped.
+		require_NoError(t, m1.Respond([]byte("too-late")))
+		require_NoError(t, ncA.Flush())
+		require_NoError(t, ncB.Flush())
+		if msg, err := sub1.NextMsg(50 * time.Millisecond); err != nats.ErrTimeout {
+			t.Fatalf("Expected late reply after expiry to be dropped, got msg=%v err=%v", msg, err)
+		}
+
+		// Phase 2: A single refresh near the threshold must arm the new export's timer
+		// for only the remaining lifetime rather than another full ResponseThreshold.
+		const longThresh = 600 * time.Millisecond
+		refreshA("long-thresh", longThresh)
+
+		inbox2 := nats.NewInbox()
+		sub2, err := ncB.SubscribeSync(inbox2)
+		require_NoError(t, err)
+		defer sub2.Unsubscribe()
+		require_NoError(t, ncB.PublishRequest("svc.ttl", inbox2, []byte("req2")))
+		require_NoError(t, ncB.Flush())
+
+		select {
+		case <-reqCh:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("Timed out waiting for req2")
+		}
+		require_Equal(t, accA.NumPendingResponses("svc.ttl"), 1)
+
+		// Age si.ts so only ~60ms remain out of the 600ms threshold, then refresh once.
+		accA.mu.Lock()
+		for _, si := range accA.exports.responses {
+			si.ts = time.Now().Add(-(longThresh - 60*time.Millisecond)).UnixNano()
+		}
+		accA.mu.Unlock()
+
+		refreshA("near-expiry", longThresh)
+		checkFor(t, 350*time.Millisecond, 15*time.Millisecond, func() error {
+			if n := accA.NumPendingAllResponses(); n != 0 {
+				return fmt.Errorf("expected response to expire on remaining lifetime (< %v), got %d pending", longThresh, n)
+			}
+			if n := accB.NumPendingReverseResponses(); n != 0 {
+				return fmt.Errorf("expected 0 reverse responses on B after remaining-lifetime expiry, got %d", n)
+			}
+			return nil
+		})
+
+		// Phase 3: An already-overdue response is expired synchronously during reconciliation.
+		inbox3 := nats.NewInbox()
+		sub3, err := ncB.SubscribeSync(inbox3)
+		require_NoError(t, err)
+		defer sub3.Unsubscribe()
+		require_NoError(t, ncB.PublishRequest("svc.ttl", inbox3, []byte("req3")))
+		require_NoError(t, ncB.Flush())
+
+		select {
+		case <-reqCh:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("Timed out waiting for req3")
+		}
+		require_Equal(t, accA.NumPendingResponses("svc.ttl"), 1)
+
+		accA.mu.Lock()
+		for _, si := range accA.exports.responses {
+			si.ts = time.Now().Add(-(longThresh + 50*time.Millisecond)).UnixNano()
+		}
+		accA.mu.Unlock()
+
+		refreshA("overdue-reconcile", longThresh)
+		require_Equal(t, accA.NumPendingAllResponses(), 0)
+		require_Equal(t, accB.NumPendingReverseResponses(), 0)
 	})
 }
 

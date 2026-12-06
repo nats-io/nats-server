@@ -337,9 +337,10 @@ type serviceLatency struct {
 
 // exportMap tracks the exported streams and services.
 type exportMap struct {
-	streams   map[string]*streamExport
-	services  map[string]*serviceExport
-	responses map[string]*serviceImport
+	streams    map[string]*streamExport
+	services   map[string]*serviceExport
+	responses  map[string]*serviceImport
+	rebuilding int // non-zero while updateAccountClaimsWithRefresh is rebuilding exports
 }
 
 // importMap tracks the imported streams and services.
@@ -2604,6 +2605,23 @@ func (se *serviceExport) setResponseThresholdTimer() {
 	se.rtmr = time.AfterFunc(se.respThresh, se.checkExpiredResponses)
 }
 
+// setResponseThresholdTimerFor arms or resets the response threshold timer to
+// fire after d. Account lock should be held.
+func (se *serviceExport) setResponseThresholdTimerFor(d time.Duration) {
+	if se.retired {
+		return
+	}
+	if d <= 0 {
+		d = time.Nanosecond
+	}
+	if se.rtmr != nil {
+		se.rtmr.Stop()
+		se.rtmr.Reset(d)
+		return
+	}
+	se.rtmr = time.AfterFunc(d, se.checkExpiredResponses)
+}
+
 // Account lock should be held
 func (se *serviceExport) clearResponseThresholdTimer() bool {
 	if se.rtmr == nil {
@@ -2742,6 +2760,7 @@ func (a *Account) addRespServiceImport(dest *Account, to string, osi *serviceImp
 	nrr := string(osi.acc.newServiceReply(tracking))
 
 	dest.mu.Lock()
+	osiInvalid := osi.invalid
 	osiSe, osiLat, osiRT, osiShare := osi.se, osi.latency, osi.rt, osi.share
 	var osiClaim *jwt.Import
 	var osiExpAcc *Account
@@ -2759,17 +2778,12 @@ func (a *Account) addRespServiceImport(dest *Account, to string, osi *serviceImp
 		osiExpAcc = osi.expAcc
 		osiExpSubj = osi.expSubj
 	}
-	// Record the reverse map entry before installing into a.exports.responses so
-	// concurrent cleanup (e.g. claims refresh) is guaranteed to find and remove it.
-	dest.imports.addRespEntry(to, &serviceRespEntry{a, nrr})
-	dest.mu.Unlock()
-
-	a.mu.Lock()
-	if osiExpAcc == a && osiExpSubj != _EMPTY_ {
-		if se := a.getServiceExport(osiExpSubj); se != nil {
-			osiSe = se
-		}
+	if !osiInvalid {
+		// Record the reverse map entry before installing into a.exports.responses so
+		// concurrent cleanup (e.g. claims refresh) is guaranteed to find and remove it.
+		dest.imports.addRespEntry(to, &serviceRespEntry{a, nrr})
 	}
+	dest.mu.Unlock()
 
 	// dest is the requestor's account. a is the service responder with the export.
 	// Marked as internal here, that is how we distinguish.
@@ -2785,6 +2799,32 @@ func (a *Account) addRespServiceImport(dest *Account, to string, osi *serviceImp
 		mt:       mt,
 		response: true,
 		share:    osiShare,
+		invalid:  osiInvalid,
+	}
+	if osiInvalid {
+		return si
+	}
+
+	a.mu.Lock()
+	var rejected bool
+	if osiExpAcc == a && osiExpSubj != _EMPTY_ {
+		if osiSe == nil || osiSe.retired || (a.exports.services[osiExpSubj] != osiSe && !a.isActiveServiceExportLocked(osiSe)) {
+			if se, ok := a.findAuthorizedServiceExportLocked(dest, osiExpSubj, osiClaim); ok && se != nil && !se.retired && se.respType == osiRT {
+				osiSe = se
+				si.se = se
+			} else if a.exports.rebuilding == 0 {
+				rejected = true
+			}
+		}
+	} else if osiExpAcc == nil && osiSe != nil && osiSe.acc == a && osiSe.retired && a.exports.rebuilding == 0 {
+		rejected = true
+	}
+
+	if rejected {
+		si.invalid = true
+		a.mu.Unlock()
+		dest.checkForReverseEntry(to, si, false)
+		return si
 	}
 
 	if a.exports.responses == nil {
@@ -3094,14 +3134,47 @@ func (a *Account) isActiveServiceExportLocked(target *serviceExport) bool {
 
 // reconcileExportResponses revalidates in-flight service responses against the
 // current service exports after a claims update, rebinding valid entries to the
-// new *serviceExport (and its response threshold timer) and removing any whose
-// export was deleted, revoked, or changed response type.
+// new *serviceExport (and scheduling its response threshold timer for the
+// shortest remaining lifetime) while removing any that have already expired or
+// whose export was deleted, revoked, or changed response type.
 // Account lock MUST NOT be held upon entry.
 func (a *Account) reconcileExportResponses(oldServices map[string]*serviceExport) {
-	var staleResponses []*serviceImport
+	type cleanupResp struct {
+		si          *serviceImport
+		sendTimeout bool
+	}
+	var cleanup []cleanupResp
+	var minRemaining map[*serviceExport]time.Duration
 
 	a.mu.Lock()
 	c := a.ic
+	now := time.Now().UnixNano()
+	rebindOrExpire := func(nrr string, si *serviceImport, se *serviceExport) {
+		elapsed := now - si.ts
+		if elapsed >= int64(se.respThresh) {
+			delete(a.exports.responses, nrr)
+			si.invalid = true
+			cleanup = append(cleanup, cleanupResp{
+				si:          si,
+				sendTimeout: si.tracking && si.rc != nil && !si.didDeliver,
+			})
+			return
+		}
+		si.se = se
+		remaining := se.respThresh
+		if elapsed > 0 {
+			remaining -= time.Duration(elapsed)
+		}
+		if remaining < time.Nanosecond {
+			remaining = time.Nanosecond
+		}
+		if minRemaining == nil {
+			minRemaining = make(map[*serviceExport]time.Duration)
+		}
+		if cur, ok := minRemaining[se]; !ok || remaining < cur {
+			minRemaining[se] = remaining
+		}
+	}
 	for _, oldSe := range oldServices {
 		if oldSe != nil {
 			oldSe.retired = true
@@ -3117,7 +3190,7 @@ func (a *Account) reconcileExportResponses(oldServices map[string]*serviceExport
 			// Reply-to-reply on an intermediate account (expAcc != a) or a
 			// response not tied to a service export of this account.
 			if si.expAcc == nil && si.se != nil && si.se.acc == a && !si.se.retired {
-				si.se.setResponseThresholdTimer()
+				rebindOrExpire(nrr, si, si.se)
 			}
 			continue
 		}
@@ -3129,23 +3202,32 @@ func (a *Account) reconcileExportResponses(oldServices map[string]*serviceExport
 			}
 			delete(a.exports.responses, nrr)
 			si.invalid = true
-			staleResponses = append(staleResponses, si)
+			cleanup = append(cleanup, cleanupResp{si: si})
 			continue
 		}
 		if si.se != nil && si.se != se && si.se.acc == a {
 			si.se.retired = true
 			si.se.clearResponseThresholdTimer()
 		}
-		si.se = se
-		se.setResponseThresholdTimer()
+		rebindOrExpire(nrr, si, se)
+	}
+	for se, d := range minRemaining {
+		se.setResponseThresholdTimerFor(d)
+	}
+	if a.exports.rebuilding > 0 {
+		a.exports.rebuilding--
 	}
 	a.mu.Unlock()
 
-	// Clean up stale responses outside a.mu to preserve lock ordering
+	// Clean up stale or expired responses outside a.mu to preserve lock ordering
 	// (never lock si.acc.mu while holding a.mu).
-	for _, si := range staleResponses {
+	for _, entry := range cleanup {
+		si := entry.si
 		if len(si.sid) > 0 && c != nil {
 			c.processUnsub(si.sid)
+		}
+		if entry.sendTimeout {
+			a.sendBackendErrorTrackingLatency(si, rsiTimeout)
 		}
 		if si.acc != nil {
 			si.acc.checkForReverseEntry(si.to, si, false)
@@ -3746,6 +3828,7 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 	// unauthorized responses are pruned once the new exports are installed.
 	a.exports.streams = nil
 	a.exports.services = nil
+	a.exports.rebuilding++
 
 	// Imports are checked unlocked in processInbound, so we can't change out the struct here. Need to process inline.
 	if a.imports.streams != nil {
