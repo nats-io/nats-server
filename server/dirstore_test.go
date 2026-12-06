@@ -416,9 +416,9 @@ func TestDirStoreMergeTieBreak(t *testing.T) {
 		claim.Tags.Add("other")
 		jwt2, err = claim.Encode(accKey)
 		require_NoError(t, err)
-		c1, err := jwt.DecodeGeneric(jwt1)
+		c1, err := jwt.DecodeGenericWithKey(jwt1, pubKey)
 		require_NoError(t, err)
-		c2, err := jwt.DecodeGeneric(jwt2)
+		c2, err := jwt.DecodeGenericWithKey(jwt2, pubKey)
 		require_NoError(t, err)
 		if c1.IssuedAt == c2.IssuedAt {
 			break
@@ -1076,7 +1076,7 @@ func TestDirStoreMergeKeepsDeleted(t *testing.T) {
 		}))
 	}
 	live := func(store *DirJWTStore, pubKey string) bool {
-		_, err := os.Stat(filepath.Join(store.directory, pubKey+fileExtension))
+		_, err := os.Stat(filepath.Join(store.directory, normalizeDirStoreKey(pubKey)+fileExtension))
 		return err == nil
 	}
 	a, b := newStore(), newStore()
@@ -1108,7 +1108,7 @@ func TestDirStoreMergeKeepsDeleted(t *testing.T) {
 	// b must apply the tombstone from a.
 	merge(a, b)
 	require_False(t, live(b, pubKey))
-	_, err = os.Stat(filepath.Join(b.directory, pubKey+fileExtension+deletedSuffix))
+	_, err = os.Stat(filepath.Join(b.directory, normalizeDirStoreKey(pubKey)+fileExtension+deletedSuffix))
 	require_NoError(t, err)
 
 	// A newer JWT creates the account again. JWTs are issued with second precision.
@@ -1145,7 +1145,7 @@ func TestDirStoreMergeKeepsDeleted(t *testing.T) {
 	createTestAccount(t, a, 0, fourthKey)
 	require_Error(t, a.delete(fourthPubKey, time.Now().Unix()-10, nil), errJWTReissued)
 	require_True(t, live(a, fourthPubKey))
-	_, err = os.Stat(filepath.Join(a.directory, fourthPubKey+fileExtension+deletedSuffix))
+	_, err = os.Stat(filepath.Join(a.directory, normalizeDirStoreKey(fourthPubKey)+fileExtension+deletedSuffix))
 	require_True(t, os.IsNotExist(err))
 }
 

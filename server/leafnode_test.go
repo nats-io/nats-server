@@ -6767,7 +6767,7 @@ func TestLeafNodeSignatureCB(t *testing.T) {
 	defer s.Shutdown()
 
 	_, akp := createAccount(s)
-	kp, _ := nkeys.CreateUser()
+	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 	pub, _ := kp.PublicKey()
 	nuc := jwt.NewUserClaims(pub)
 	ujwt, err := nuc.Encode(akp)
@@ -10853,11 +10853,10 @@ func TestLeafNodeAccountUpdateKeepsRemoteInterest(t *testing.T) {
 	aCreds := newUser(t, aKp)
 
 	// The leaf user may receive anything, but may not publish "events".
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, aKp.Algorithm())
 	seed, _ := ukp.Seed()
 	upub, _ := ukp.PublicKey()
-	uclaim := newJWTTestUserClaims()
-	uclaim.Subject = upub
+	uclaim := jwt.NewUserClaims(upub)
 	uclaim.Pub.Deny.Add("events")
 	ujwt, err := uclaim.Encode(aKp)
 	require_NoError(t, err)
@@ -10948,11 +10947,10 @@ func TestLeafNodeAccountDefaultPermsUpdateKeepsLeafPerms(t *testing.T) {
 	aJwt := encodeClaim(t, aClaim, aPub)
 
 	userCreds := func(allowAll bool) string {
-		ukp, _ := nkeys.CreateUser()
+		ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, aKp.Algorithm())
 		seed, _ := ukp.Seed()
 		upub, _ := ukp.PublicKey()
-		uclaim := newJWTTestUserClaims()
-		uclaim.Subject = upub
+		uclaim := jwt.NewUserClaims(upub)
 		if allowAll {
 			uclaim.Pub.Allow.Add(">")
 			uclaim.Sub.Allow.Add(">")

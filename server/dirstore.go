@@ -365,6 +365,7 @@ func (store *DirJWTStore) Merge(pack string) error {
 			return fmt.Errorf("line in package didn't contain 2 entries: %q", line)
 		}
 		pubKey, tombstone := strings.CutPrefix(split[0], packTombstonePrefix)
+		pubKey = normalizeDirStoreKey(pubKey)
 		if !nkeys.IsValidAccountID(pubKey) {
 			return fmt.Errorf("key to merge is not a valid public account key")
 		}
@@ -428,6 +429,16 @@ func (store *DirJWTStore) Reload() error {
 		}
 		return nil
 	})
+}
+
+func normalizeDirStoreKey(publicKey string) string {
+	if nkeys.IsValidID(publicKey) {
+		return publicKey
+	}
+	if id, err := nkeys.IDFromPublicKey(publicKey); err == nil {
+		return id
+	}
+	return publicKey
 }
 
 func (store *DirJWTStore) pathForKey(publicKey string) string {
@@ -614,6 +625,7 @@ func (store *DirJWTStore) recordRolloverLocked(links []rolloverLink) ([]string, 
 // Load checks the memory store and returns the matching JWT or an error
 // Assumes lock is NOT held
 func (store *DirJWTStore) load(publicKey string) (string, error) {
+	publicKey = normalizeDirStoreKey(publicKey)
 	store.Lock()
 	defer store.Unlock()
 	lookupKey := store.resolveLatestKeyLocked(publicKey)
@@ -677,6 +689,7 @@ func (store *DirJWTStore) delete(publicKey string, deletedAt int64, deleted *jwt
 	} else if store.deleteType == NoDelete {
 		return fmt.Errorf("store is not set up to for delete")
 	}
+	publicKey = normalizeDirStoreKey(publicKey)
 	store.Lock()
 	defer store.Unlock()
 	if store.pathForKey(publicKey) == _EMPTY_ {
@@ -805,6 +818,7 @@ func decodeUnverified(token string) *jwt.AccountClaims {
 }
 
 func (store *DirJWTStore) verifyAndNormalizeKey(publicKey, theJWT string) (string, *jwt.AccountClaims, error) {
+	publicKey = normalizeDirStoreKey(publicKey)
 	store.Lock()
 	verifyFn := store.verify
 	store.Unlock()
