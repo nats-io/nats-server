@@ -90,3 +90,7 @@ held when calling newServiceReply.
 
     siReplyOnce -> Account
     siReplyOnce -> client
+
+The "MemAccResolver.mu" lock protects the in-memory rollover binding map on
+MemAccResolver. It is a leaf lock and must not be held while acquiring any other
+server, account, or resolver lock.

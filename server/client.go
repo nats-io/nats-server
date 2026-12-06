@@ -272,6 +272,7 @@ type client struct {
 	mpay       int32
 	msubs      int32
 	mcl        int32
+	mccl       int32
 	mu         sync.RWMutex
 	cid        uint64
 	start      time.Time
@@ -763,6 +764,10 @@ func (c *client) initClient() {
 	c.mcl = int32(opts.MaxControlLine)
 	if c.mcl == 0 {
 		c.mcl = MAX_CONTROL_LINE_SIZE
+	}
+	c.mccl = int32(opts.MaxConnectLine)
+	if c.mccl == 0 {
+		c.mccl = MAX_CONNECT_LINE_SIZE
 	}
 
 	c.subs = make(map[string]*subscription)
@@ -1406,6 +1411,31 @@ func (c *client) setExpiration(claims *jwt.ClaimsData, validFor time.Duration) {
 	} else {
 		c.setExpirationTimer(expiresAt)
 	}
+}
+
+// shortenExpiration arms or shortens the client's expiration timer so the
+// connection terminates no later than expiresUnix.
+func (c *client) shortenExpiration(expiresUnix int64) {
+	if expiresUnix <= 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.isClosed() {
+		return
+	}
+	target := time.Unix(expiresUnix, 0)
+	if !c.expires.IsZero() && !target.Before(c.expires) {
+		return
+	}
+	if c.atmr != nil {
+		c.atmr.Stop()
+	}
+	d := time.Until(target)
+	if d < 0 {
+		d = 0
+	}
+	c.setExpirationTimerUnlocked(d)
 }
 
 // This will load up the deny structure used for filtering delivered

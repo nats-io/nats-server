@@ -22,7 +22,6 @@ import (
 	"io"
 	"maps"
 	"os"
-	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -3205,7 +3204,7 @@ func (s *Server) jsLeaderServerStreamMoveRequest(sub *subscription, c *client, _
 	accName := tokenAt(subject, 6)
 	streamName := tokenAt(subject, 7)
 
-	if acc.GetName() != accName && acc != s.SystemAccount() {
+	if !acc.hasAccountID(accName) && acc != s.SystemAccount() {
 		return
 	}
 
@@ -3228,12 +3227,13 @@ func (s *Server) jsLeaderServerStreamMoveRequest(sub *subscription, c *client, _
 		srcPeer = s.nameToPeer(js, req.Server, req.Cluster, req.Domain)
 	}
 
-	targetAcc, ok := s.accounts.Load(accName)
+	targetAcc, ok := s.loadAccount(accName)
 	if !ok {
 		resp.Error = NewJSNoAccountError()
 		s.sendAPIErrResponse(ci, acc, subject, reply, string(msg), s.jsonResponse(&resp))
 		return
 	}
+	accName = targetAcc.GetName()
 
 	js.mu.Lock()
 	defer js.mu.Unlock()
@@ -3345,7 +3345,7 @@ func (s *Server) jsLeaderServerStreamMoveRequest(sub *subscription, c *client, _
 	s.Noticef("Requested move for stream '%s > %s' R=%d from %+v to %+v",
 		accName, streamName, cfg.Replicas, s.peerSetToNames(currPeers), s.peerSetToNames(peers))
 
-	s.jsClusteredStreamUpdateRequestLocked(&ciNew, targetAcc.(*Account), subject, reply, rmsg, &cfg, peers, newCluster, false)
+	s.jsClusteredStreamUpdateRequestLocked(&ciNew, targetAcc, subject, reply, rmsg, &cfg, peers, newCluster, false)
 }
 
 // Request to have the metaleader cancel an in-progress reconfiguration of a stream,
@@ -3386,16 +3386,17 @@ func (s *Server) jsLeaderServerStreamCancelMoveRequest(sub *subscription, c *cli
 	accName := tokenAt(subject, 6)
 	streamName := tokenAt(subject, 7)
 
-	if acc.GetName() != accName && acc != s.SystemAccount() {
+	if !acc.hasAccountID(accName) && acc != s.SystemAccount() {
 		return
 	}
 
-	_, ok := s.accounts.Load(accName)
+	targetAcc, ok := s.loadAccount(accName)
 	if !ok {
 		resp.Error = NewJSNoAccountError()
 		s.sendAPIErrResponse(ci, acc, subject, reply, string(msg), s.jsonResponse(&resp))
 		return
 	}
+	accName = targetAcc.GetName()
 
 	js.mu.Lock()
 	defer js.mu.Unlock()
@@ -3470,7 +3471,7 @@ func (s *Server) jsLeaderAccountPurgeRequest(sub *subscription, c *client, _ *Ac
 				return
 			}
 		}
-		if err := os.RemoveAll(filepath.Join(js.config.StoreDir, accName)); err != nil {
+		if err := os.RemoveAll(s.jsAccountStoreDirByName(js.config.StoreDir, accName)); err != nil {
 			resp.Error = NewJSStreamGeneralError(err)
 			s.sendAPIErrResponse(ci, acc, subject, reply, string(msg), s.jsonResponse(&resp))
 			return
@@ -3502,6 +3503,13 @@ func (s *Server) jsLeaderAccountPurgeRequest(sub *subscription, c *client, _ *Ac
 		resp.Error = NewJSClusterNotAvailError()
 		s.sendAPIErrResponse(ci, acc, subject, reply, string(msg), s.jsonResponse(&resp))
 		return
+	}
+
+	// Normalize rolled-over successor ID to canonical account name for Raft assignment lookup.
+	if loaded, ok := s.loadAccount(accName); ok && loaded != nil {
+		accName = loaded.GetName()
+	} else if ac, lerr := s.lookupAccount(accName); lerr == nil && ac != nil {
+		accName = ac.GetName()
 	}
 
 	js.mu.Lock()

@@ -70,6 +70,10 @@ type NkeyUser struct {
 	AllowedConnectionTypes map[string]struct{} `json:"connection_types,omitempty"`
 	ProxyRequired          bool                `json:"proxy_required,omitempty"`
 	defaultPerms           bool
+	bearerToken            bool
+	jwtIssuer              string
+	jwtIssuerAccount       string
+	jwtAlg                 string
 	// Limits from the user JWT, set if built from one.
 	limits *jwt.NatsLimits
 }
@@ -658,6 +662,7 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options) (au
 		nkey *NkeyUser
 		ujwt string
 		juc  *jwt.UserClaims
+		ut   *jwt.UnverifiedToken
 		acc  *Account
 		user *User
 		ok   bool
@@ -875,7 +880,7 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options) (au
 		// Don't set juc here, leave that to the next s.trustedKeys != nil block,
 		// so that we don't try to trust a JWT when we aren't in operator mode. We
 		// will allow it to be passed through auth callout though.
-		if _, err := jwt.DecodeUserClaims(c.opts.Password); err == nil {
+		if parsed, err := jwt.ParseUnverified(c.opts.Password); err == nil && parsed.Type() == jwt.UserClaim {
 			ujwt = c.opts.Password
 		}
 	}
@@ -885,7 +890,7 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options) (au
 		if ujwt == _EMPTY_ {
 			// Need to be sure that it's a NATS JWT, otherwise we will not correctly
 			// attempt the default sentinel below.
-			if _, err = jwt.DecodeUserClaims(c.opts.JWT); err == nil {
+			if parsed, err := jwt.ParseUnverified(c.opts.JWT); err == nil && parsed.Type() == jwt.UserClaim {
 				ujwt = c.opts.JWT
 			}
 		}
@@ -902,20 +907,9 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options) (au
 			c.Debugf("Authentication requires a user JWT")
 			return false
 		}
-		if juc, err = jwt.DecodeUserClaims(ujwt); err != nil {
+		if ut, err = jwt.ParseUnverified(ujwt); err != nil || ut.Type() != jwt.UserClaim {
 			s.mu.Unlock()
 			c.Debugf("User JWT not valid: %v", err)
-			return false
-		}
-		if proxyRequired = juc.ProxyRequired; proxyRequired && !trustedProxy {
-			s.mu.Unlock()
-			return setProxyAuthError(ErrAuthProxyRequired)
-		}
-		vr := jwt.CreateValidationResults()
-		juc.Validate(vr)
-		if vr.IsBlocking(true) {
-			s.mu.Unlock()
-			c.Debugf("User JWT no longer valid: %+v", vr)
 			return false
 		}
 		pinnedAcounts = opts.resolverPinnedAccounts
@@ -1023,29 +1017,71 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options) (au
 	}
 	s.mu.Unlock()
 
-	// If we have a jwt and a userClaim, make sure we have the Account, etc associated.
-	// We need to look up the account. This will use an account resolver if one is present.
-	if juc != nil {
-		issuer := juc.Issuer
-		if juc.IssuerAccount != _EMPTY_ {
-			issuer = juc.IssuerAccount
+	// If we have a parsed user JWT, look up the Account first so we can resolve
+	// parent issuer public keys (required for post-quantum ML-DSA tokens) before
+	// cryptographically verifying the user JWT signature.
+	if ut != nil {
+		issuer := ut.Issuer()
+		if issAcc := ut.IssuerAccount(); issAcc != _EMPTY_ {
+			issuer = issAcc
 		}
 		if pinnedAcounts != nil {
-			if _, ok := pinnedAcounts[issuer]; !ok {
+			_, pinned := pinnedAcounts[issuer]
+			if !pinned {
+				if loaded, ok := s.loadAccount(issuer); ok {
+					pinned = isAccountPinned(loaded, pinnedAcounts)
+				}
+			}
+			if !pinned {
+				// Account may be a rolled-over successor ID not yet loaded into memory.
+				if fetched, ferr := s.LookupAccount(issuer); ferr == nil && fetched != nil && isAccountPinned(fetched, pinnedAcounts) {
+					acc = fetched
+					pinned = true
+				}
+			}
+			if !pinned {
 				c.Debugf("Account %s not listed as operator pinned account", issuer)
 				atomic.AddUint64(&s.pinnedAccFail, 1)
 				return false
 			}
 		}
-		if acc, err = s.LookupAccount(issuer); acc == nil {
-			c.Debugf("Account JWT lookup error: %v", err)
-			return false
+		if acc == nil {
+			if acc, err = s.LookupAccount(issuer); acc == nil {
+				c.Debugf("Account JWT lookup error: %v", err)
+				return false
+			}
 		}
 		acc.mu.RLock()
 		aissuer := acc.Issuer
 		acc.mu.RUnlock()
 		if !s.isTrustedIssuer(aissuer) {
 			c.Debugf("Account JWT not signed by trusted operator")
+			return false
+		}
+		verified, err := ut.Verify(acc.resolveKey, s.verifyOptions()...)
+		if err != nil {
+			c.Debugf("User JWT not valid: %v", err)
+			return false
+		}
+		juc = verified.(*jwt.UserClaims)
+		if proxyRequired = juc.ProxyRequired; proxyRequired && !trustedProxy {
+			return setProxyAuthError(ErrAuthProxyRequired)
+		}
+		vr := jwt.CreateValidationResults()
+		juc.Validate(vr)
+		if vr.IsBlocking(true) {
+			c.Debugf("User JWT no longer valid: %+v", vr)
+			return false
+		}
+		predExp, isPred := acc.predecessorTrustExpiry(juc.Issuer, juc.IssuerAccount)
+		if isPred && predExp > 0 && time.Now().UTC().Unix() >= predExp {
+			c.Debugf("Predecessor account key trust has expired")
+			return false
+		}
+		// Reject tokens signed directly by a non-principal, non-predecessor signing key
+		// when IssuerAccount is omitted (matching AccountClaims.DidSign).
+		if juc.IssuerAccount == _EMPTY_ && juc.Issuer != acc.currentSubject() && !acc.isPredecessorID(juc.Issuer) {
+			c.Debugf("User JWT issuer is not known")
 			return false
 		}
 		if scope, ok := acc.hasIssuer(juc.Issuer); !ok {
@@ -1124,9 +1160,18 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options) (au
 					return false
 				}
 			}
-			pub, err := nkeys.FromPublicKey(juc.Subject)
+			pubKey := juc.SubjectPublicKey()
+			if pubKey == _EMPTY_ {
+				c.Debugf("User nkey public key missing")
+				return false
+			}
+			pub, err := nkeys.FromPublicKey(pubKey)
 			if err != nil {
 				c.Debugf("User nkey not valid: %v", err)
+				return false
+			}
+			if !s.isKeyAlgorithmAllowed(pub.Algorithm()) {
+				c.Debugf("User nkey algorithm %q not allowed", pub.Algorithm())
 				return false
 			}
 			if err := pub.Verify(c.nonce, sig); err != nil {
@@ -1149,6 +1194,8 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options) (au
 		}
 
 		nkey = buildInternalNkeyUser(juc, allowedConnTypes, acc)
+		nkey.bearerToken = juc.BearerToken
+		nkey.jwtAlg = ut.Algorithm()
 		if err := c.RegisterNkeyUser(nkey); err != nil {
 			return false
 		}
@@ -1186,8 +1233,12 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options) (au
 		c.nameTag = juc.Name
 		c.mu.Unlock()
 
-		// Check if we need to set an auth timer if the user jwt expires.
-		c.setExpiration(juc.Claims(), validFor)
+		// Check if we need to set an auth timer if the user jwt or predecessor trust expires.
+		claimsForExp := *juc.Claims()
+		if isPred && predExp > 0 && (claimsForExp.Expires == 0 || predExp < claimsForExp.Expires) {
+			claimsForExp.Expires = predExp
+		}
+		c.setExpiration(&claimsForExp, validFor)
 
 		acc.mu.RLock()
 		c.Debugf("Authenticated JWT: %s %q (claim-name: %q, claim-tags: %q) "+
@@ -1219,6 +1270,10 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options) (au
 			pub, err := nkeys.FromPublicKey(c.opts.Nkey)
 			if err != nil {
 				c.Debugf("User nkey not valid: %v", err)
+				return false
+			}
+			if !s.isKeyAlgorithmAllowed(pub.Algorithm()) {
+				c.Debugf("User nkey algorithm %q not allowed", pub.Algorithm())
 				return false
 			}
 			if err := pub.Verify(c.nonce, sig); err != nil {
@@ -1297,6 +1352,9 @@ func (s *Server) proxyCheck(c *client, opts *Options) (bool, bool) {
 	keys := slices.Clone(s.proxiesKeyPairs)
 	s.mu.RUnlock()
 	for _, kp := range keys {
+		if !s.isKeyAlgorithmAllowed(kp.Algorithm()) {
+			continue
+		}
 		// We stop at the first that is valid.
 		if err := kp.Verify(c.nonce, sig); err == nil {
 			pub, _ := kp.PublicKey()
@@ -1641,6 +1699,10 @@ func (s *Server) isLeafNodeAuthorized(c *client) bool {
 		pub, err := nkeys.FromPublicKey(c.opts.Nkey)
 		if err != nil {
 			c.Debugf("User nkey not valid: %v", err)
+			return false
+		}
+		if !s.isKeyAlgorithmAllowed(pub.Algorithm()) {
+			c.Debugf("User nkey algorithm %q not allowed", pub.Algorithm())
 			return false
 		}
 		if err := pub.Verify(c.nonce, sig); err != nil {

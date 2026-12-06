@@ -7542,7 +7542,7 @@ func (js *jetStream) processClusterDeleteStream(sa *streamAssignment, isMember, 
 			}
 		}
 	}
-	accDir := filepath.Join(js.config.StoreDir, sa.Client.serviceAccount())
+	accDir := s.jsAccountStoreDirByName(js.config.StoreDir, sa.Client.serviceAccount())
 	streamDir := filepath.Join(accDir, streamsDir)
 	os.RemoveAll(filepath.Join(streamDir, sa.Config.Name))
 
@@ -8272,7 +8272,7 @@ func (js *jetStream) processClusterDeleteConsumer(ca *consumerAssignment, wasLea
 		}
 	}
 
-	accDir := filepath.Join(js.config.StoreDir, ca.Client.serviceAccount())
+	accDir := s.jsAccountStoreDirByName(js.config.StoreDir, ca.Client.serviceAccount())
 	consumersDir := filepath.Join(accDir, streamsDir, ca.Stream, consumerDir)
 	os.RemoveAll(filepath.Join(consumersDir, ca.Name))
 

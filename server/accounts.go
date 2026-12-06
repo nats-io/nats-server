@@ -93,21 +93,23 @@ type Account struct {
 	jsLimits     map[string]JetStreamAccountLimits
 	nrgAccount   string
 	limits
-	expired      atomic.Bool
-	incomplete   bool
-	signingKeys  map[string]jwt.Scope
-	extAuth      *jwt.ExternalAuthorization
-	srv          *Server // server this account is registered with (possibly nil)
-	lds          string  // loop detection subject for leaf nodes
-	siReply      []byte  // service reply prefix, will form wildcard subscription.
-	siReplyOnce  sync.Once
-	eventIds     *nuid.NUID
-	eventIdsMu   sync.Mutex
-	defaultPerms *Permissions
-	tags         jwt.TagList
-	nameTag      string
-	lastLimErr   int64
-	routePoolIdx int
+	expired        atomic.Bool
+	incomplete     bool
+	signingKeys    map[string]jwt.Scope
+	signingKeyPubs map[string]string
+	identities     atomic.Pointer[accountIdentities]
+	extAuth        *jwt.ExternalAuthorization
+	srv            *Server // server this account is registered with (possibly nil)
+	lds            string  // loop detection subject for leaf nodes
+	siReply        []byte  // service reply prefix, will form wildcard subscription.
+	siReplyOnce    sync.Once
+	eventIds       *nuid.NUID
+	eventIdsMu     sync.Mutex
+	defaultPerms   *Permissions
+	tags           jwt.TagList
+	nameTag        string
+	lastLimErr     int64
+	routePoolIdx   int
 	// If the trace destination is specified and a message with a traceParentHdr
 	// is received, and has the least significant bit of the last token set to 1,
 	// then if traceDestSampling is > 0 and < 100, a random value will be selected
@@ -117,6 +119,127 @@ type Account struct {
 	// Guarantee that only one goroutine can be running either checkJetStreamMigrate
 	// or clearObserverState at a given time for this account to prevent interleaving.
 	jscmMu sync.Mutex
+}
+
+type accountPredecessorState struct {
+	account      string
+	trustExpires int64
+}
+
+type accountIdentities struct {
+	name         string
+	subject      string
+	publicKey    string
+	predecessors []accountPredecessorState
+}
+
+func (a *Account) currentSubject() string {
+	if ids := a.identities.Load(); ids != nil && ids.subject != _EMPTY_ {
+		return ids.subject
+	}
+	return a.Name
+}
+
+func (a *Account) subjectPublicKey() string {
+	if ids := a.identities.Load(); ids != nil && ids.publicKey != _EMPTY_ {
+		return ids.publicKey
+	}
+	if nkeys.IsValidPublicKey(a.Name) {
+		return a.Name
+	}
+	return _EMPTY_
+}
+
+func (a *Account) hasAccountID(id string) bool {
+	if a == nil || id == _EMPTY_ {
+		return false
+	}
+	if id == a.Name {
+		return true
+	}
+	ids := a.identities.Load()
+	if ids == nil {
+		return false
+	}
+	if id == ids.subject {
+		return true
+	}
+	for _, p := range ids.predecessors {
+		if p.account == id {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *Account) isPredecessorID(id string) bool {
+	if a == nil || id == _EMPTY_ {
+		return false
+	}
+	ids := a.identities.Load()
+	if ids == nil {
+		return false
+	}
+	for _, p := range ids.predecessors {
+		if p.account == id {
+			return true
+		}
+	}
+	return false
+}
+
+// predecessorTrustExpiry returns (exp, true) if issuer or issuerAccount relies
+// on a rolled-over predecessor identity. Once wall-clock now >= exp, the old
+// key trust chain has cryptographically expired.
+func (a *Account) predecessorTrustExpiry(issuer, issuerAccount string) (int64, bool) {
+	if a == nil {
+		return 0, false
+	}
+	ids := a.identities.Load()
+	if ids == nil || len(ids.predecessors) == 0 {
+		return 0, false
+	}
+	var earliest int64
+	var matched bool
+	for _, p := range ids.predecessors {
+		if issuer == p.account || (issuerAccount != _EMPTY_ && issuerAccount == p.account) {
+			if !matched || (p.trustExpires > 0 && (earliest == 0 || p.trustExpires < earliest)) {
+				earliest = p.trustExpires
+			}
+			matched = true
+		}
+	}
+	return earliest, matched
+}
+
+// resolveKey resolves a canonical issuer ID to its full encoded NKey public key
+// from this account's principal or signing keys. Implements jwt.KeyResolver.
+func (a *Account) resolveKey(issuerID string) (string, bool) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.resolveKeyNoLock(issuerID)
+}
+
+// resolveKeyNoLock is the unlocked version of resolveKey.
+func (a *Account) resolveKeyNoLock(issuerID string) (string, bool) {
+	if a == nil || issuerID == _EMPTY_ {
+		return _EMPTY_, false
+	}
+	if pub, ok := a.signingKeyPubs[issuerID]; ok && pub != _EMPTY_ {
+		return pub, true
+	}
+	if issuerID == a.currentSubject() {
+		if pub := a.subjectPublicKey(); pub != _EMPTY_ {
+			return pub, true
+		}
+	}
+	if _, ok := a.signingKeys[issuerID]; ok && nkeys.IsValidPublicKey(issuerID) {
+		return issuerID, true
+	}
+	if issuerID == a.Name && nkeys.IsValidPublicKey(a.Name) {
+		return a.Name, true
+	}
+	return _EMPTY_, false
 }
 
 const (
@@ -2911,7 +3034,7 @@ func (a *Account) checkAuth(ea *exportAuth, account *Account, imClaim *jwt.Impor
 	}
 	// Check if the export is protected and enforces presence of importing account identity
 	if ea.accountPos > 0 {
-		return ea.accountPos <= uint(len(tokens)) && tokens[ea.accountPos-1] == account.Name
+		return ea.accountPos <= uint(len(tokens)) && account.hasAccountID(tokens[ea.accountPos-1])
 	}
 	// Check if token required
 	if ea.tokenReq {
@@ -3023,7 +3146,10 @@ func (a *Account) streamActivationExpired(exportAcc *Account, subject string) {
 	}
 	a.mu.RUnlock()
 
-	if si.acc.checkActivation(a, si.claim, nil, false) {
+	si.acc.mu.RLock()
+	valid := si.acc.checkActivation(a, si.claim, nil, false)
+	si.acc.mu.RUnlock()
+	if valid {
 		// The token has been updated most likely and we are good to go.
 		return
 	}
@@ -3052,7 +3178,10 @@ func (a *Account) serviceActivationExpired(dstAcc *Account, subject string) {
 	}
 	a.mu.RUnlock()
 
-	if si.acc.checkActivation(a, si.claim, nil, false) {
+	si.acc.mu.RLock()
+	valid := si.acc.checkActivation(a, si.claim, nil, false)
+	si.acc.mu.RUnlock()
+	if valid {
 		// The token has been updated most likely and we are good to go.
 		return
 	}
@@ -3087,6 +3216,7 @@ func isRevoked(revocations map[string]int64, subject string, issuedAt int64) boo
 
 // checkActivation will check the activation token for validity.
 // ea may only be nil in cases where revocation may not be checked, say triggered by expiration timer.
+// a.mu read lock must be held on entry.
 func (a *Account) checkActivation(importAcc *Account, claim *jwt.Import, ea *exportAuth, expTimer bool) bool {
 	if claim == nil || claim.Token == _EMPTY_ {
 		return false
@@ -3094,30 +3224,62 @@ func (a *Account) checkActivation(importAcc *Account, claim *jwt.Import, ea *exp
 	// Create a quick clone so we can inline Token JWT.
 	clone := *claim
 
-	vr := jwt.CreateValidationResults()
-	clone.Validate(importAcc.Name, vr)
-	if vr.IsBlocking(true) {
+	var verifyOpts []jwt.VerifyOption
+	if a.srv != nil {
+		verifyOpts = a.srv.verifyOptions()
+	}
+
+	// Verify activation token cryptographically using the exporting account's keys.
+	claims, err := jwt.DecodeWithResolver(clone.Token, a.resolveKeyNoLock, verifyOpts...)
+	if err != nil {
 		return false
 	}
-	act, err := jwt.DecodeActivationClaims(clone.Token)
-	if err != nil {
+	act, ok := claims.(*jwt.ActivationClaims)
+	if !ok {
 		return false
 	}
 	if !a.isIssuerClaimTrusted(act) {
 		return false
 	}
-	vr = jwt.CreateValidationResults()
+	// Check that the activation's subject matches the importing account (or any of its predecessor IDs).
+	if !importAcc.hasAccountID(act.Subject) {
+		return false
+	}
+	// Check that the import's exporter account matches this account (or predecessor) and token type/subject match.
+	if !a.hasAccountID(clone.Account) {
+		return false
+	}
+	if !(a.hasAccountID(act.Issuer) || (act.IssuerAccount != _EMPTY_ && a.hasAccountID(act.IssuerAccount)) || act.Issuer == clone.Account || act.IssuerAccount == clone.Account) {
+		return false
+	}
+	if act.ImportType != clone.Type {
+		return false
+	}
+	subj := clone.Subject
+	if clone.IsService() && clone.To != _EMPTY_ {
+		subj = clone.To
+	}
+	if !subj.IsContainedIn(act.ImportSubject) {
+		return false
+	}
+	vr := jwt.CreateValidationResults()
 	act.Validate(vr)
 	if vr.IsBlocking(true) {
 		return false
 	}
-	if act.Expires != 0 {
+	effectiveExp := act.Expires
+	if predExp, isPred := a.predecessorTrustExpiry(act.Issuer, act.IssuerAccount); isPred && predExp > 0 {
+		if effectiveExp == 0 || predExp < effectiveExp {
+			effectiveExp = predExp
+		}
+	}
+	if effectiveExp != 0 {
 		tn := time.Now().Unix()
-		if act.Expires <= tn {
+		if effectiveExp <= tn {
 			return false
 		}
 		if expTimer {
-			expiresAt := time.Duration(act.Expires - tn)
+			expiresAt := time.Duration(effectiveExp - tn)
 			time.AfterFunc(expiresAt*time.Second, func() {
 				importAcc.activationExpired(a, string(act.ImportSubject), claim.Type)
 			})
@@ -3126,19 +3288,52 @@ func (a *Account) checkActivation(importAcc *Account, claim *jwt.Import, ea *exp
 	if ea == nil {
 		return true
 	}
-	// Check for token revocation..
-	return !isRevoked(ea.actsRevoked, act.Subject, act.IssuedAt)
+	// Check for token revocation across the literal subject and all alias IDs of importAcc.
+	if isRevoked(ea.actsRevoked, act.Subject, act.IssuedAt) {
+		return false
+	}
+	if importAcc != nil {
+		if importAcc.Name != _EMPTY_ && importAcc.Name != act.Subject && isRevoked(ea.actsRevoked, importAcc.Name, act.IssuedAt) {
+			return false
+		}
+		if ids := importAcc.identities.Load(); ids != nil {
+			if ids.subject != _EMPTY_ && ids.subject != act.Subject && isRevoked(ea.actsRevoked, ids.subject, act.IssuedAt) {
+				return false
+			}
+			for _, p := range ids.predecessors {
+				if p.account != _EMPTY_ && p.account != act.Subject && isRevoked(ea.actsRevoked, p.account, act.IssuedAt) {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
 
 // Returns true if the activation claim is trusted. That is the issuer matches
-// the account or is an entry in the signing keys.
+// the account or is an entry in the signing keys, and any predecessor key trust
+// window has not expired.
 func (a *Account) isIssuerClaimTrusted(claims *jwt.ActivationClaims) bool {
-	// if no issuer account, issuer is the account
-	if claims.IssuerAccount == _EMPTY_ {
-		return true
+	if predExp, isPred := a.predecessorTrustExpiry(claims.Issuer, claims.IssuerAccount); isPred && predExp > 0 && time.Now().UTC().Unix() >= predExp {
+		return false
 	}
-	// If the IssuerAccount is not us, then this is considered an error.
-	if a.Name != claims.IssuerAccount {
+	// if no issuer account, issuer must be an active authorized account/predecessor key.
+	if claims.IssuerAccount == _EMPTY_ {
+		if a.Issuer != _EMPTY_ {
+			_, ok := a.hasIssuerNoLock(claims.Issuer)
+			return ok
+		}
+		if claims.Issuer == a.currentSubject() {
+			return true
+		}
+		if a.isPredecessorID(claims.Issuer) {
+			_, ok := a.hasIssuerNoLock(claims.Issuer)
+			return ok
+		}
+		return claims.Issuer == a.Name
+	}
+	// If the IssuerAccount is not us (or a predecessor), then this is considered an error.
+	if !a.hasAccountID(claims.IssuerAccount) {
 		if a.srv != nil {
 			a.srv.Errorf("Invalid issuer account %q in activation claim (subject: %q - type: %q) for account %q",
 				claims.IssuerAccount, claims.Activation.ImportSubject, claims.Activation.ImportType, a.Name)
@@ -3483,24 +3678,66 @@ func (a *Account) externalAuthXKey() string {
 	return _EMPTY_
 }
 
+// isAccountPinned returns true if any identity of a (canonical ID, current subject,
+// or predecessor) is listed in pinnedAccounts.
+func isAccountPinned(a *Account, pinnedAccounts map[string]struct{}) bool {
+	if a == nil || len(pinnedAccounts) == 0 {
+		return false
+	}
+	if _, ok := pinnedAccounts[a.Name]; ok {
+		return true
+	}
+	if ids := a.identities.Load(); ids != nil {
+		if ids.subject != _EMPTY_ {
+			if _, ok := pinnedAccounts[ids.subject]; ok {
+				return true
+			}
+		}
+		for _, p := range ids.predecessors {
+			if _, ok := pinnedAccounts[p.account]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Check if an account switch for external authorization is allowed.
 func (a *Account) isAllowedAcount(acc string) bool {
 	if a == nil {
 		return false
 	}
 	a.mu.RLock()
-	defer a.mu.RUnlock()
-	if a.extAuth != nil {
+	extAuth := a.extAuth
+	s := a.srv
+	a.mu.RUnlock()
+	if extAuth != nil {
 		// if we have a single allowed account, and we have a wildcard
 		// we accept it
-		if len(a.extAuth.AllowedAccounts) == 1 &&
-			a.extAuth.AllowedAccounts[0] == jwt.AnyAccount {
+		if len(extAuth.AllowedAccounts) == 1 &&
+			extAuth.AllowedAccounts[0] == jwt.AnyAccount {
 			return true
 		}
-		// otherwise must match exactly
-		for _, a := range a.extAuth.AllowedAccounts {
-			if a == acc {
+		// Check direct match first.
+		for _, allowed := range extAuth.AllowedAccounts {
+			if allowed == acc {
 				return true
+			}
+		}
+		// Check rolled account alias match (either acc or allowed entry may be A or N).
+		if s != nil {
+			target, ok := s.loadAccount(acc)
+			if !ok {
+				if fetched, err := s.lookupAccount(acc); err == nil {
+					target = fetched
+				}
+			}
+			if target != nil {
+				for _, allowed := range extAuth.AllowedAccounts {
+					if target.hasAccountID(allowed) {
+						return true
+					}
+				}
 			}
 		}
 	}
@@ -3582,18 +3819,57 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 
 	alteredScope := map[string]struct{}{}
 
-	// update account signing keys
+	// update account identities snapshot (subject, full public key, and predecessor trust windows)
+	var preds []accountPredecessorState
+	if len(ac.Predecessors) > 0 {
+		if scs, err := ac.VerifySuccessionChain(); err == nil && len(scs) == len(ac.Predecessors) {
+			preds = make([]accountPredecessorState, len(ac.Predecessors))
+			for i, p := range ac.Predecessors {
+				preds[i] = accountPredecessorState{
+					account:      p.Account,
+					trustExpires: scs[i].Expires,
+				}
+			}
+		} else {
+			// Fail closed on predecessor trust if the succession chain could not be verified.
+			preds = make([]accountPredecessorState, len(ac.Predecessors))
+			for i, p := range ac.Predecessors {
+				preds[i] = accountPredecessorState{account: p.Account, trustExpires: 1}
+			}
+		}
+	}
+	a.identities.Store(&accountIdentities{
+		name:         a.Name,
+		subject:      ac.Subject,
+		publicKey:    ac.SubjectPublicKey(),
+		predecessors: preds,
+	})
+
+	// update account signing keys (keyed by canonical ID, with parallel ID -> full pubkey map)
 	a.signingKeys = nil
+	a.signingKeyPubs = nil
 	_, strict := s.strictSigningKeyUsage[a.Issuer]
 	if len(ac.SigningKeys) > 0 || !strict {
 		a.signingKeys = make(map[string]jwt.Scope)
+		a.signingKeyPubs = make(map[string]string)
 	}
 	signersChanged := false
 	for k, scope := range ac.SigningKeys {
-		a.signingKeys[k] = scope
+		kid := canonicalKeyID(k)
+		a.signingKeys[kid] = scope
+		a.signingKeyPubs[kid] = k
 	}
 	if !strict {
-		a.signingKeys[a.Name] = nil
+		subj := ac.Subject
+		if subj == _EMPTY_ {
+			subj = a.Name
+		}
+		a.signingKeys[subj] = nil
+		if pub := ac.SubjectPublicKey(); pub != _EMPTY_ {
+			a.signingKeyPubs[subj] = pub
+		} else {
+			a.signingKeyPubs[subj] = subj
+		}
 	}
 	if len(a.signingKeys) != len(old.signingKeys) {
 		signersChanged = true
@@ -4027,11 +4303,13 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 		mpayChanged := oldMpay != atomic.LoadInt32(&c.mpay)
 		// if we have an nkey user we are a callout user - save
 		// the issuedAt, and nkey user id to honor revocations
-		var nkeyUserID string
+		var nkeyUserID, jwtIssuer, jwtIssuerAcc string
 		var issuedAt int64
 		if c.user != nil {
 			issuedAt = c.user.Issued
 			nkeyUserID = c.user.Nkey
+			jwtIssuer = c.user.jwtIssuer
+			jwtIssuerAcc = c.user.jwtIssuerAccount
 		}
 		theJWT := c.opts.JWT
 		if mpayChanged {
@@ -4041,9 +4319,39 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 		if defaultPermsChanged && c.updateDefaultPermissions(defaultPerms) && defaultPerms != nil {
 			c.processSubsOnConfigReload(nil)
 		}
+		// Check if an already-connected client (standard JWT or auth callout) relies
+		// on a predecessor key trust window: evict immediately if expired, or arm/shorten
+		// its expiration timer so it disconnects automatically when the window closes.
+		if len(ac.Predecessors) > 0 {
+			if jwtIssuer == _EMPTY_ && theJWT != _EMPTY_ {
+				if ut, err := jwt.ParseUnverified(theJWT); err == nil && ut.Type() == jwt.UserClaim {
+					jwtIssuer = ut.Issuer()
+					jwtIssuerAcc = ut.IssuerAccount()
+				}
+			}
+			if jwtIssuer != _EMPTY_ {
+				if predExp, isPred := a.predecessorTrustExpiry(jwtIssuer, jwtIssuerAcc); isPred && predExp > 0 {
+					if time.Now().UTC().Unix() >= predExp {
+						c.Debugf("Predecessor account key trust has expired")
+						c.closeConnection(AuthenticationViolation)
+						continue
+					}
+					c.shortenExpiration(predExp)
+				}
+			}
+		}
 		// Check for being revoked here. We use ac one to avoid the account lock.
 		if (ac.Revocations != nil || ac.Limits.DisallowBearer) && theJWT != _EMPTY_ {
-			if juc, err := jwt.DecodeUserClaims(theJWT); err != nil {
+			ut, err := jwt.ParseUnverified(theJWT)
+			var juc *jwt.UserClaims
+			if err == nil {
+				var ok bool
+				juc, ok = ut.UnverifiedClaims().(*jwt.UserClaims)
+				if !ok {
+					err = errors.New("not user claim")
+				}
+			}
+			if err != nil {
 				c.Debugf("User JWT not valid: %v", err)
 				c.authViolation()
 				continue
@@ -4089,6 +4397,9 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 				continue
 			}
 			sk := c.user.SigningKey
+			if sk == _EMPTY_ {
+				sk = c.user.jwtIssuer
+			}
 			c.mu.Unlock()
 			if sk == _EMPTY_ {
 				continue
@@ -4104,8 +4415,25 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 	// Updating other accounts below takes their lock, so release ours first.
 	a.cmu.Unlock()
 
-	if _, ok := s.incompleteAccExporterMap.Load(old.Name); ok && refreshImportingAccounts {
-		s.incompleteAccExporterMap.Delete(old.Name)
+	incompleteExporterMatched := false
+	if _, ok := s.incompleteAccExporterMap.LoadAndDelete(old.Name); ok {
+		incompleteExporterMatched = true
+	}
+	if ids := a.identities.Load(); ids != nil {
+		if ids.subject != _EMPTY_ && ids.subject != old.Name {
+			if _, ok := s.incompleteAccExporterMap.LoadAndDelete(ids.subject); ok {
+				incompleteExporterMatched = true
+			}
+		}
+		for _, p := range ids.predecessors {
+			if p.account != _EMPTY_ && p.account != old.Name {
+				if _, ok := s.incompleteAccExporterMap.LoadAndDelete(p.account); ok {
+					incompleteExporterMatched = true
+				}
+			}
+		}
+	}
+	if incompleteExporterMatched && refreshImportingAccounts {
 		s.accounts.Range(func(key, value any) bool {
 			acc := value.(*Account)
 			acc.mu.RLock()
@@ -4139,7 +4467,8 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 // Helper to build an internal account structure from a jwt.AccountClaims.
 // Lock MUST NOT be held upon entry.
 func (s *Server) buildInternalAccount(ac *jwt.AccountClaims) *Account {
-	acc := NewAccount(ac.Subject)
+	canonicalID := ac.CanonicalAccountID()
+	acc := NewAccount(canonicalID)
 	acc.Issuer = ac.Issuer
 	// Set this here since we are placing in s.tmpAccounts below and may be
 	// referenced by an route RS+, etc.
@@ -4148,7 +4477,7 @@ func (s *Server) buildInternalAccount(ac *jwt.AccountClaims) *Account {
 	// We don't want to register an account that is in the process of
 	// being built, however, to solve circular import dependencies, we
 	// need to store it here.
-	if v, loaded := s.tmpAccounts.LoadOrStore(ac.Subject, acc); loaded {
+	if v, loaded := s.tmpAccounts.LoadOrStore(canonicalID, acc); loaded {
 		return v.(*Account)
 	}
 
@@ -4194,8 +4523,16 @@ func buildPermissionsFromJwt(uc *jwt.Permissions) *Permissions {
 
 // Helper to build internal NKeyUser.
 func buildInternalNkeyUser(uc *jwt.UserClaims, acts map[string]struct{}, acc *Account) *NkeyUser {
-	nu := &NkeyUser{Nkey: uc.Subject, Account: acc, AllowedConnectionTypes: acts, Issued: uc.IssuedAt, limits: &uc.NatsLimits}
-	if uc.IssuerAccount != _EMPTY_ {
+	nu := &NkeyUser{
+		Nkey:                   uc.Subject,
+		Account:                acc,
+		AllowedConnectionTypes: acts,
+		Issued:                 uc.IssuedAt,
+		jwtIssuer:              uc.Issuer,
+		jwtIssuerAccount:       uc.IssuerAccount,
+		limits:                 &uc.NatsLimits,
+	}
+	if uc.IssuerAccount != _EMPTY_ || (acc != nil && uc.Issuer != _EMPTY_ && uc.Issuer != acc.currentSubject()) {
 		nu.SigningKey = uc.Issuer
 	}
 
@@ -4214,7 +4551,7 @@ func buildInternalNkeyUser(uc *jwt.UserClaims, acts map[string]struct{}, acc *Ac
 }
 
 func fetchAccount(res AccountResolver, name string) (string, error) {
-	if !nkeys.IsValidPublicAccountKey(name) {
+	if !nkeys.IsValidAccountID(name) {
 		return _EMPTY_, fmt.Errorf("will only fetch valid account keys")
 	}
 	return res.Fetch(copyString(name))
@@ -4260,21 +4597,84 @@ func (*resolverDefaultsOpsImpl) Store(_, _ string) error {
 // MemAccResolver is a memory only resolver.
 // Mostly for testing.
 type MemAccResolver struct {
-	sm sync.Map
+	sm       sync.Map
+	mu       sync.RWMutex
+	bindings map[string]string
 	resolverDefaultsOpsImpl
+}
+
+func (m *MemAccResolver) resolveLatest(name string) string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	cur := name
+	for i := 0; i <= jwt.MaxPredecessorChain+1; i++ {
+		next, ok := m.bindings[cur]
+		if !ok || next == _EMPTY_ || next == cur {
+			break
+		}
+		cur = next
+	}
+	return cur
 }
 
 // Fetch will fetch the account jwt claims from the internal sync.Map.
 func (m *MemAccResolver) Fetch(name string) (string, error) {
-	if j, ok := m.sm.Load(name); ok {
+	lookup := m.resolveLatest(name)
+	if j, ok := m.sm.Load(lookup); ok {
 		return j.(string), nil
+	}
+	if lookup != name {
+		if j, ok := m.sm.Load(name); ok {
+			return j.(string), nil
+		}
 	}
 	return _EMPTY_, ErrMissingAccount
 }
 
 // Store will store the account jwt claims in the internal sync.Map.
-func (m *MemAccResolver) Store(name, jwt string) error {
-	m.sm.Store(name, jwt)
+func (m *MemAccResolver) Store(name, claimJWT string) error {
+	storeKey := name
+	if ut, err := jwt.ParseUnverified(claimJWT); err == nil && ut.Type() == jwt.AccountClaim {
+		if ac, ok := ut.UnverifiedClaims().(*jwt.AccountClaims); ok {
+			if len(ac.Predecessors) > 0 {
+				if _, err := ac.VerifySuccessionChain(); err != nil {
+					return fmt.Errorf("invalid account succession chain: %w", err)
+				}
+			}
+			m.mu.Lock()
+			if existing, rolled := m.bindings[ac.Subject]; rolled && existing != _EMPTY_ && existing != ac.Subject {
+				m.mu.Unlock()
+				return fmt.Errorf("account %q already rolled over to %q, cannot revert", ac.Subject, existing)
+			}
+			if len(ac.Predecessors) > 0 {
+				for i, p := range ac.Predecessors {
+					nextID := ac.Subject
+					if i+1 < len(ac.Predecessors) {
+						nextID = ac.Predecessors[i+1].Account
+					}
+					if existing, exists := m.bindings[p.Account]; exists && existing != nextID {
+						m.mu.Unlock()
+						return fmt.Errorf("predecessor account %q already bound to %q, cannot rebind to %q", p.Account, existing, nextID)
+					}
+				}
+				if m.bindings == nil {
+					m.bindings = make(map[string]string)
+				}
+				for i, p := range ac.Predecessors {
+					nextID := ac.Subject
+					if i+1 < len(ac.Predecessors) {
+						nextID = ac.Predecessors[i+1].Account
+					}
+					m.bindings[p.Account] = nextID
+				}
+			}
+			m.mu.Unlock()
+			if ac.Subject != _EMPTY_ && ac.HasAccountID(name) {
+				storeKey = ac.Subject
+			}
+		}
+	}
+	m.sm.Store(storeKey, claimJWT)
 	return nil
 }
 
@@ -4424,36 +4824,65 @@ func handleListRequest(store *DirJWTStore, s *Server, reply string) {
 
 func handleDeleteRequest(store *DirJWTStore, s *Server, msg []byte, reply string) {
 	var accIds []any
-	var subj, sysAccName string
-	if sysAcc := s.SystemAccount(); sysAcc != nil {
-		sysAccName = sysAcc.GetName()
+	var subj string
+	var sysAcc *Account
+	if s != nil {
+		sysAcc = s.SystemAccount()
+	}
+	resolveOp := func(issuerID string) (string, bool) {
+		if s != nil {
+			if pub, ok := s.resolveOperatorKey(issuerID); ok {
+				return pub, true
+			}
+			// If server has trusted keys configured, enforce its live expiration check.
+			if s.hasTrustedKeys() {
+				return _EMPTY_, false
+			}
+		}
+		pub, ok := store.operator[issuerID]
+		return pub, ok
+	}
+	var verifyOpts []jwt.VerifyOption
+	if s != nil {
+		verifyOpts = s.verifyOptions()
 	}
 	// Only operator and operator signing key are allowed to delete
-	gk, err := jwt.DecodeGeneric(string(msg))
+	gk, err := jwt.DecodeGenericWithResolver(string(msg), resolveOp, verifyOpts...)
 	if err == nil {
 		subj = gk.Subject
 		if store.deleteType == NoDelete {
 			err = fmt.Errorf("delete must be enabled in server config")
-		} else if subj != gk.Issuer {
+		} else if canonicalKeyID(subj) != gk.Issuer {
 			err = fmt.Errorf("not self signed")
-		} else if _, ok := store.operator[gk.Issuer]; !ok {
+		} else if _, ok := resolveOp(gk.Issuer); !ok {
 			err = fmt.Errorf("not trusted")
 		} else if list, ok := gk.Data["accounts"]; !ok {
 			err = fmt.Errorf("malformed request")
 		} else if accIds, ok = list.([]any); !ok {
 			err = fmt.Errorf("malformed request")
 		} else {
-			for _, entry := range accIds {
-				if acc, ok := entry.(string); !ok ||
-					acc == _EMPTY_ || !nkeys.IsValidPublicAccountKey(acc) {
+			for i, entry := range accIds {
+				acc, ok := entry.(string)
+				if !ok || acc == _EMPTY_ {
 					err = fmt.Errorf("malformed request")
 					break
-				} else if acc == sysAccName {
+				}
+				acc = canonicalKeyID(acc)
+				if !nkeys.IsValidAccountID(acc) {
+					err = fmt.Errorf("malformed request")
+					break
+				} else if sysAcc != nil && sysAcc.hasAccountID(acc) {
 					err = fmt.Errorf("not allowed to delete system account")
 					break
 				}
+				accIds[i] = acc
 			}
 		}
+	} else if errors.Is(err, jwt.ErrUnknownIssuer) {
+		if ut, perr := jwt.ParseGenericUnverified(string(msg)); perr == nil {
+			subj = ut.Subject()
+		}
+		err = fmt.Errorf("not trusted")
 	}
 	if err != nil {
 		respondToUpdate(s, reply, _EMPTY_, fmt.Sprintf("delete accounts request by %s failed", subj), err)
@@ -4477,18 +4906,22 @@ func handleDeleteRequest(store *DirJWTStore, s *Server, msg []byte, reply string
 	}
 }
 
-func getOperatorKeys(s *Server) (map[string]struct{}, error) {
-	keys := make(map[string]struct{})
+func getOperatorKeys(s *Server) (map[string]string, error) {
+	keys := make(map[string]string)
 	if opts := s.getOpts(); opts != nil {
 		for _, op := range opts.TrustedOperators {
 			// Encode strict signing key usage in the trusted key set. A strict
 			// operator's identity key is excluded, while all of its signing keys
 			// remain trusted. This supports operators with different strictness.
 			if !op.StrictSigningKeyUsage {
-				keys[op.Subject] = struct{}{}
+				pub := op.SubjectPublicKey()
+				if pub == _EMPTY_ {
+					pub = op.Subject
+				}
+				keys[canonicalKeyID(pub)] = pub
 			}
 			for _, key := range op.SigningKeys {
-				keys[key] = struct{}{}
+				keys[canonicalKeyID(key)] = key
 			}
 		}
 	}
@@ -4519,8 +4952,8 @@ func validateAccountClaimMappings(claim *jwt.AccountClaims) error {
 	if claim == nil {
 		return nil
 	}
-	// The claim subject is the account public key, which is the name of the account once built.
-	pctx := subjectPlaceholderContext{account: claim.Subject}
+	// Use canonical account ID, matching Account.Name used in updateAccountClaimsWithRefresh.
+	pctx := subjectPlaceholderContext{account: claim.CanonicalAccountID()}
 	for rawSrc, wms := range claim.Mappings {
 		src, err := expandSubjectPlaceholders(string(rawSrc), pctx)
 		if err != nil {
@@ -4584,11 +5017,10 @@ func expandImportClaimPlaceholders(i *jwt.Import, ctx subjectPlaceholderContext)
 }
 
 func removeCb(s *Server, pubKey string) {
-	v, ok := s.accounts.Load(pubKey)
+	a, ok := s.loadAccount(pubKey)
 	if !ok {
 		return
 	}
-	a := v.(*Account)
 	s.Debugf("Disable account %s due to remove", pubKey)
 	a.mu.Lock()
 	// lock out new clients
@@ -4627,12 +5059,15 @@ func (dr *DirAccResolver) Start(s *Server) error {
 	defer dr.Unlock()
 	dr.Server = s
 	dr.operator = opKeys
+	dr.DirJWTStore.verify = func(claimJWT string) (*jwt.AccountClaims, error) {
+		ac, _, err := s.verifyAccountClaims(claimJWT)
+		return ac, err
+	}
 	dr.DirJWTStore.changed = func(pubKey string) {
-		if v, ok := s.accounts.Load(pubKey); ok {
+		if acc, ok := s.loadAccount(pubKey); ok {
 			if theJwt, err := dr.LoadAcc(pubKey); err != nil {
 				s.Errorf("DirResolver - Update got error on load: %v", err)
 			} else {
-				acc := v.(*Account)
 				if err = s.updateAccountWithClaimJWT(acc, theJwt); err != nil {
 					s.Errorf("DirResolver - Update for account %q resulted in error %v", pubKey, err)
 				} else {
@@ -4666,17 +5101,20 @@ func (dr *DirAccResolver) Start(s *Server) error {
 				s.Debugf("DirResolver - jwt update skipped due to bad subject %q", subj)
 				return
 			}
-			if claim, err := jwt.DecodeAccountClaims(string(msg)); err != nil {
-				respondToUpdate(s, resp, "n/a", "jwt update resulted in error", err)
+			if claim, err := s.decodeAccountClaims(string(msg)); err != nil {
+				if errors.Is(err, jwt.ErrUnknownIssuer) {
+					err = errors.New("account JWT issuer is not trusted")
+				}
+				respondToUpdate(s, resp, pubKey, "jwt update resulted in error", err)
 			} else if err := claimValidate(claim); err != nil {
 				respondToUpdate(s, resp, claim.Subject, "jwt validation failed", err)
-			} else if claim.Subject != pubKey {
+			} else if !claim.HasAccountID(pubKey) {
 				err := errors.New("subject does not match jwt content")
 				respondToUpdate(s, resp, pubKey, "jwt update resulted in error", err)
-			} else if _, ok := opKeys[claim.Issuer]; !ok {
+			} else if !s.isTrustedIssuer(claim.Issuer) {
 				err := errors.New("account JWT issuer is not trusted")
 				respondToUpdate(s, resp, pubKey, "jwt update resulted in error", err)
-			} else if err := dr.save(pubKey, string(msg)); err != nil {
+			} else if err := dr.save(claim.Subject, string(msg)); err != nil {
 				respondToUpdate(s, resp, pubKey, "jwt update resulted in error", err)
 			} else {
 				respondToUpdate(s, resp, pubKey, "jwt updated", nil)
@@ -4689,9 +5127,16 @@ func (dr *DirAccResolver) Start(s *Server) error {
 		// As this is a raw message, we need to extract payload and only decode claims from it,
 		// in case request is sent with headers.
 		_, msg = c.msgParts(msg)
-		if claim, err := jwt.DecodeAccountClaims(string(msg)); err != nil {
-			respondToUpdate(s, resp, "n/a", "jwt update resulted in error", err)
-		} else if _, ok := opKeys[claim.Issuer]; !ok {
+		if claim, err := s.decodeAccountClaims(string(msg)); err != nil {
+			subj := "n/a"
+			if errors.Is(err, jwt.ErrUnknownIssuer) {
+				if ut, perr := jwt.ParseUnverified(string(msg)); perr == nil && ut.Subject() != _EMPTY_ {
+					subj = ut.Subject()
+				}
+				err = errors.New("account JWT issuer is not trusted")
+			}
+			respondToUpdate(s, resp, subj, "jwt update resulted in error", err)
+		} else if !s.isTrustedIssuer(claim.Issuer) {
 			err := errors.New("account JWT issuer is not trusted")
 			respondToUpdate(s, resp, claim.Subject, "jwt update resulted in error", err)
 		} else if err := claimValidate(claim); err != nil {
@@ -4932,8 +5377,15 @@ func (s *Server) fetch(res AccountResolver, name string, timeout time.Duration) 
 	case m := <-respC:
 		if len(m) == 0 {
 			err = errors.New("account jwt not found")
-		} else if err = res.Store(name, string(m)); err == nil {
-			theJWT = string(m)
+		} else {
+			var ac *jwt.AccountClaims
+			if ac, _, err = s.verifyAccountClaims(string(m)); err == nil {
+				if ac == nil || !ac.HasAccountID(name) {
+					err = ErrAccountValidation
+				} else if err = res.Store(ac.Subject, string(m)); err == nil {
+					theJWT = string(m)
+				}
+			}
 		}
 	}
 	s.mu.Lock()
@@ -4967,11 +5419,15 @@ func (dr *CacheDirAccResolver) Start(s *Server) error {
 	defer dr.Unlock()
 	dr.Server = s
 	dr.operator = opKeys
+	dr.DirJWTStore.verify = func(claimJWT string) (*jwt.AccountClaims, error) {
+		ac, _, err := s.verifyAccountClaims(claimJWT)
+		return ac, err
+	}
 	dr.DirJWTStore.changed = func(pubKey string) {
-		if v, ok := s.accounts.Load(pubKey); !ok {
+		if acc, ok := s.loadAccount(pubKey); !ok {
 		} else if theJwt, err := dr.LoadAcc(pubKey); err != nil {
 			s.Errorf("DirResolver - Update got error on load: %v", err)
-		} else if err := s.updateAccountWithClaimJWT(v.(*Account), theJwt); err != nil {
+		} else if err := s.updateAccountWithClaimJWT(acc, theJwt); err != nil {
 			s.Errorf("DirResolver - Update resulted in error %v", err)
 		}
 	}
@@ -4991,19 +5447,32 @@ func (dr *CacheDirAccResolver) Start(s *Server) error {
 				s.Debugf("DirResolver - jwt update cache skipped due to bad subject %q", subj)
 				return
 			}
-			if claim, err := jwt.DecodeAccountClaims(string(msg)); err != nil {
+			if claim, err := s.decodeAccountClaims(string(msg)); err != nil {
+				if errors.Is(err, jwt.ErrUnknownIssuer) {
+					err = errors.New("account JWT issuer is not trusted")
+				}
 				respondToUpdate(s, resp, pubKey, "jwt update cache resulted in error", err)
-			} else if claim.Subject != pubKey {
+			} else if !claim.HasAccountID(pubKey) {
 				err := errors.New("subject does not match jwt content")
 				respondToUpdate(s, resp, pubKey, "jwt update cache resulted in error", err)
-			} else if _, ok := opKeys[claim.Issuer]; !ok {
+			} else if !s.isTrustedIssuer(claim.Issuer) {
 				err := errors.New("account JWT issuer is not trusted")
 				respondToUpdate(s, resp, pubKey, "jwt update cache resulted in error", err)
-			} else if _, ok := s.accounts.Load(pubKey); !ok {
-				respondToUpdate(s, resp, pubKey, "jwt update cache skipped", nil)
+			} else if _, ok := s.loadAccount(pubKey); !ok {
+				if _, ok := s.loadAccount(claim.CanonicalAccountID()); !ok {
+					respondToUpdate(s, resp, pubKey, "jwt update cache skipped", nil)
+					return
+				}
+				if err := claimValidate(claim); err != nil {
+					respondToUpdate(s, resp, claim.Subject, "jwt update cache validation failed", err)
+				} else if err := dr.save(claim.Subject, string(msg)); err != nil {
+					respondToUpdate(s, resp, pubKey, "jwt update cache resulted in error", err)
+				} else {
+					respondToUpdate(s, resp, pubKey, "jwt updated cache", nil)
+				}
 			} else if err := claimValidate(claim); err != nil {
 				respondToUpdate(s, resp, claim.Subject, "jwt update cache validation failed", err)
-			} else if err := dr.save(pubKey, string(msg)); err != nil {
+			} else if err := dr.save(claim.Subject, string(msg)); err != nil {
 				respondToUpdate(s, resp, pubKey, "jwt update cache resulted in error", err)
 			} else {
 				respondToUpdate(s, resp, pubKey, "jwt updated cache", nil)
@@ -5016,13 +5485,30 @@ func (dr *CacheDirAccResolver) Start(s *Server) error {
 		// As this is a raw message, we need to extract payload and only decode claims from it,
 		// in case request is sent with headers.
 		_, msg = c.msgParts(msg)
-		if claim, err := jwt.DecodeAccountClaims(string(msg)); err != nil {
-			respondToUpdate(s, resp, "n/a", "jwt update cache resulted in error", err)
-		} else if _, ok := opKeys[claim.Issuer]; !ok {
+		if claim, err := s.decodeAccountClaims(string(msg)); err != nil {
+			subj := "n/a"
+			if errors.Is(err, jwt.ErrUnknownIssuer) {
+				if ut, perr := jwt.ParseUnverified(string(msg)); perr == nil && ut.Subject() != _EMPTY_ {
+					subj = ut.Subject()
+				}
+				err = errors.New("account JWT issuer is not trusted")
+			}
+			respondToUpdate(s, resp, subj, "jwt update cache resulted in error", err)
+		} else if !s.isTrustedIssuer(claim.Issuer) {
 			err := errors.New("account JWT issuer is not trusted")
 			respondToUpdate(s, resp, claim.Subject, "jwt update cache resulted in error", err)
-		} else if _, ok := s.accounts.Load(claim.Subject); !ok {
-			respondToUpdate(s, resp, claim.Subject, "jwt update cache skipped", nil)
+		} else if _, ok := s.loadAccount(claim.Subject); !ok {
+			if _, ok := s.loadAccount(claim.CanonicalAccountID()); !ok {
+				respondToUpdate(s, resp, claim.Subject, "jwt update cache skipped", nil)
+				return
+			}
+			if err := claimValidate(claim); err != nil {
+				respondToUpdate(s, resp, claim.Subject, "jwt update cache validation failed", err)
+			} else if err := dr.save(claim.Subject, string(msg)); err != nil {
+				respondToUpdate(s, resp, claim.Subject, "jwt update cache resulted in error", err)
+			} else {
+				respondToUpdate(s, resp, claim.Subject, "jwt updated cache", nil)
+			}
 		} else if err := claimValidate(claim); err != nil {
 			respondToUpdate(s, resp, claim.Subject, "jwt update cache validation failed", err)
 		} else if err := dr.save(claim.Subject, string(msg)); err != nil {

@@ -372,7 +372,7 @@ func (s *Server) checkStoreDir(cfg *JetStreamConfig) error {
 		// Let's see if this is an account.
 		if accName := fi.Name(); accName != _EMPTY_ {
 			_, ok := s.accounts.Load(accName)
-			if !ok && s.AccountResolver() != nil && nkeys.IsValidPublicAccountKey(accName) {
+			if !ok && s.AccountResolver() != nil && nkeys.IsValidAccountID(accName) {
 				// Account is not local but matches the NKEY account public key,
 				// this is enough indication to move this directory, no need to
 				// fetch the account.
@@ -928,7 +928,6 @@ func (s *Server) configAllJetStreamAccounts(tq chan<- func()) error {
 		jsAccounts = append(jsAccounts, v.(*Account))
 		return true
 	})
-	accounts := &s.accounts
 	s.mu.RUnlock()
 
 	// Process any jetstream enabled accounts here. These will be accounts we are
@@ -945,7 +944,7 @@ func (s *Server) configAllJetStreamAccounts(tq chan<- func()) error {
 	for _, fi := range fis {
 		if accName := fi.Name(); accName != _EMPTY_ {
 			// Only load up ones not already loaded since they are processed above.
-			if _, ok := accounts.Load(accName); !ok {
+			if _, ok := s.loadAccount(accName); !ok {
 				if acc, err := s.lookupAccount(accName); err != nil && acc != nil {
 					if err := s.configJetStream(acc, tq); err != nil {
 						return err
@@ -956,6 +955,103 @@ func (s *Server) configAllJetStreamAccounts(tq chan<- func()) error {
 	}
 
 	return nil
+}
+
+// jsAccountStoreDir resolves the on-disk JetStream directory for an account.
+// For rolled-over accounts (subject N != canonical name A):
+//   - If jetstream/<N> already exists (e.g. moved manually while stopped), use it.
+//   - Else if an existing predecessor directory (e.g. jetstream/<A>) exists:
+//   - If allowMigrate && opts.JetStreamMigrateRolledAccounts, atomically rename it to jetstream/<N>.
+//   - Otherwise continue using the existing predecessor directory without disruption.
+//   - Else (fresh JetStream storage on an already-rolled account), use jetstream/<N>.
+func (s *Server) jsAccountStoreDir(baseDir string, a *Account, allowMigrate bool) string {
+	if a == nil {
+		return baseDir
+	}
+	subj := a.currentSubject()
+	if subj == _EMPTY_ || subj == a.Name {
+		return filepath.Join(baseDir, a.Name)
+	}
+	newDir := filepath.Join(baseDir, subj)
+	if _, err := os.Stat(newDir); err == nil {
+		return newDir
+	}
+	// Look for an existing predecessor directory (newest predecessor first, then canonical a.Name).
+	var foundDir string
+	if ids := a.identities.Load(); ids != nil {
+		for i := len(ids.predecessors) - 1; i >= 0; i-- {
+			cand := filepath.Join(baseDir, ids.predecessors[i].account)
+			if _, err := os.Stat(cand); err == nil {
+				foundDir = cand
+				break
+			}
+		}
+	}
+	if foundDir == _EMPTY_ {
+		cand := filepath.Join(baseDir, a.Name)
+		if _, err := os.Stat(cand); err == nil {
+			foundDir = cand
+		}
+	}
+	if foundDir != _EMPTY_ {
+		if allowMigrate && s.getOpts().JetStreamMigrateRolledAccounts {
+			if err := os.Rename(foundDir, newDir); err == nil {
+				s.Noticef("JetStream migrated rolled account store %q to %q", foundDir, newDir)
+				return newDir
+			} else {
+				s.Warnf("JetStream could not migrate rolled account store %q to %q: %v", foundDir, newDir, err)
+			}
+		}
+		return foundDir
+	}
+	return newDir
+}
+
+func (s *Server) jsAccountStoreDirByName(baseDir, accName string) string {
+	if acc, ok := s.loadAccount(accName); ok && acc != nil {
+		acc.mu.RLock()
+		jsa := acc.js
+		acc.mu.RUnlock()
+		if jsa != nil && jsa.storeDir != _EMPTY_ {
+			return jsa.storeDir
+		}
+		return s.jsAccountStoreDir(baseDir, acc, false)
+	}
+	return filepath.Join(baseDir, accName)
+}
+
+func (s *Server) jsAccDefaultDomain(opts *Options, acc *Account, accName string) (string, bool) {
+	if opts == nil || len(opts.JsAccDefaultDomain) == 0 {
+		return _EMPTY_, false
+	}
+	if d, ok := opts.JsAccDefaultDomain[accName]; ok {
+		return d, true
+	}
+	if acc == nil && accName != _EMPTY_ {
+		acc, _ = s.loadAccount(accName)
+	}
+	if acc != nil {
+		if acc.Name != _EMPTY_ && acc.Name != accName {
+			if d, ok := opts.JsAccDefaultDomain[acc.Name]; ok {
+				return d, true
+			}
+		}
+		if ids := acc.identities.Load(); ids != nil {
+			if ids.subject != _EMPTY_ && ids.subject != accName {
+				if d, ok := opts.JsAccDefaultDomain[ids.subject]; ok {
+					return d, true
+				}
+			}
+			for _, p := range ids.predecessors {
+				if p.account != _EMPTY_ && p.account != accName {
+					if d, ok := opts.JsAccDefaultDomain[p.account]; ok {
+						return d, true
+					}
+				}
+			}
+		}
+	}
+	return _EMPTY_, false
 }
 
 // Mark our started time.
@@ -1256,7 +1352,9 @@ func (a *Account) EnableJetStream(limits map[string]JetStreamAccountLimits, tq c
 	sysNode := s.Node()
 
 	jsa := &jsAccount{js: js, account: a, limits: limits, streams: make(map[string]*stream), sendq: sendq, usage: make(map[string]*jsaStorage)}
-	jsa.storeDir = filepath.Join(js.config.StoreDir, a.Name)
+	// Only migrate rolled account directories during initial JetStream startup,
+	// before js.setStarted() completes — never rename directories at runtime.
+	jsa.storeDir = s.jsAccountStoreDir(js.config.StoreDir, a, js.started.IsZero())
 
 	// Make sure the account's streams directory exists before the account is
 	// published, so that stream creation can't race with its setup. Do this
@@ -3026,7 +3124,7 @@ func validateJetStreamOptions(o *Options) error {
 			}
 		} else {
 			for a := range o.JsAccDefaultDomain {
-				if !nkeys.IsValidPublicAccountKey(a) {
+				if !nkeys.IsValidAccountID(a) {
 					return fmt.Errorf("default_js_domain contains account name %q, which is not a valid public account nkey", a)
 				}
 			}

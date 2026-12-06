@@ -29,6 +29,7 @@ import (
 	"github.com/klauspost/compress/s2"
 
 	"github.com/nats-io/jwt/v2"
+	"github.com/nats-io/nkeys"
 	"github.com/nats-io/nuid"
 )
 
@@ -658,6 +659,81 @@ func (m *maxControlLineOption) Apply(server *Server) {
 	}
 	server.mu.Unlock()
 	server.Noticef("Reloaded: max_control_line = %d", mcl)
+}
+
+// maxConnectLineOption implements the option interface for the
+// `max_connect_line` setting.
+type maxConnectLineOption struct {
+	noopOption
+	newValue int32
+}
+
+// Apply the setting by updating each client and leafnode connection.
+func (m *maxConnectLineOption) Apply(server *Server) {
+	mccl := int32(m.newValue)
+	server.mu.Lock()
+	for _, client := range server.clients {
+		atomic.StoreInt32(&client.mccl, mccl)
+	}
+	for _, leaf := range server.leafs {
+		atomic.StoreInt32(&leaf.mccl, mccl)
+	}
+	server.mu.Unlock()
+	server.Noticef("Reloaded: max_connect_line = %d", mccl)
+}
+
+// allowedAlgorithmsOption implements the option interface for the
+// `allowed_algorithms` setting.
+type allowedAlgorithmsOption struct {
+	noopOption
+	newValue []string
+}
+
+// Apply updates the server's active algorithm allowlist and evicts live
+// connections authenticated with algorithms no longer permitted.
+func (a *allowedAlgorithmsOption) Apply(server *Server) {
+	server.mu.Lock()
+	server.setAllowedAlgorithmsLocked(a.newValue)
+	conns := make([]*client, 0, len(server.clients)+len(server.leafs))
+	for _, c := range server.clients {
+		conns = append(conns, c)
+	}
+	for _, c := range server.leafs {
+		conns = append(conns, c)
+	}
+	server.mu.Unlock()
+
+	for _, c := range conns {
+		c.mu.Lock()
+		var jwtAlg, pubKey string
+		if c.user != nil {
+			jwtAlg = c.user.jwtAlg
+		}
+		pubKey = c.pubKey
+		acc := c.acc
+		c.mu.Unlock()
+
+		disallowed := false
+		if jwtAlg != _EMPTY_ && !server.isJWTAlgorithmAllowed(jwtAlg) {
+			disallowed = true
+		}
+		if !disallowed && pubKey != _EMPTY_ && nkeys.IsValidID(pubKey) && !server.isKeyAlgorithmAllowed(nkeys.Algorithm(pubKey)) {
+			disallowed = true
+		}
+		if !disallowed && acc != nil {
+			acc.mu.RLock()
+			aIssuer := acc.Issuer
+			acc.mu.RUnlock()
+			if aIssuer != _EMPTY_ && !server.isTrustedIssuer(aIssuer) {
+				disallowed = true
+			}
+		}
+		if disallowed {
+			c.Debugf("Closing connection using disallowed algorithm after reload")
+			c.closeConnection(AuthenticationViolation)
+		}
+	}
+	server.Noticef("Reloaded: allowed_algorithms = %v", a.newValue)
 }
 
 // maxPayloadOption implements the option interface for the `max_payload`
@@ -1888,6 +1964,10 @@ func diffOptions(s *Server, oldOpts, newOpts *Options) ([]option, error) {
 			diffOpts = append(diffOpts, &portsFileDirOption{newValue: newValue.(string), oldValue: oldValue.(string)})
 		case "maxcontrolline":
 			diffOpts = append(diffOpts, &maxControlLineOption{newValue: newValue.(int32)})
+		case "maxconnectline":
+			diffOpts = append(diffOpts, &maxConnectLineOption{newValue: newValue.(int32)})
+		case "allowedalgorithms":
+			diffOpts = append(diffOpts, &allowedAlgorithmsOption{newValue: newValue.([]string)})
 		case "maxpayload":
 			diffOpts = append(diffOpts, &maxPayloadOption{newValue: newValue.(int32)})
 		case "pinginterval":
@@ -2135,6 +2215,9 @@ func diffOptions(s *Server, oldOpts, newOpts *Options) ([]option, error) {
 			if new != old {
 				diffOpts = append(diffOpts, &profBlockRateReload{newValue: new})
 			}
+		case "jetstreammigraterolledaccounts":
+			// Applied on initial JetStream startup only; allow config reloads without error.
+			continue
 		case "configdigest":
 			// skip changes in config digest, this is handled already while
 			// processing the config.

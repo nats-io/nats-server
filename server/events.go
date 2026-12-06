@@ -1687,14 +1687,20 @@ func (s *Server) accountClaimUpdate(sub *subscription, c *client, _ *Account, su
 	if len(msg) == 0 {
 		err := errors.New("request body is empty")
 		respondToUpdate(s, resp, pubKey, "jwt update error", err)
-	} else if claim, err := jwt.DecodeAccountClaims(string(msg)); err != nil {
+	} else if claim, _, err := s.verifyAccountClaims(string(msg)); err != nil {
 		respondToUpdate(s, resp, pubKey, "jwt update resulted in error", err)
-	} else if claim.Subject != pubKey {
+	} else if !claim.HasAccountID(pubKey) {
 		err := errors.New("subject does not match jwt content")
 		respondToUpdate(s, resp, pubKey, "jwt update resulted in error", err)
-	} else if v, ok := s.accounts.Load(pubKey); !ok {
-		respondToUpdate(s, resp, pubKey, "jwt update skipped", nil)
-	} else if err := s.updateAccountWithClaimJWT(v.(*Account), string(msg)); err != nil {
+	} else if acc, ok := s.loadAccount(pubKey); !ok {
+		if acc, ok = s.loadAccount(claim.CanonicalAccountID()); !ok {
+			respondToUpdate(s, resp, pubKey, "jwt update skipped", nil)
+		} else if err := s.updateAccountWithClaimJWT(acc, string(msg)); err != nil {
+			respondToUpdate(s, resp, pubKey, "jwt update resulted in error", err)
+		} else {
+			respondToUpdate(s, resp, pubKey, "jwt updated", nil)
+		}
+	} else if err := s.updateAccountWithClaimJWT(acc, string(msg)); err != nil {
 		respondToUpdate(s, resp, pubKey, "jwt update resulted in error", err)
 	} else {
 		respondToUpdate(s, resp, pubKey, "jwt updated", nil)

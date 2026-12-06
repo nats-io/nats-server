@@ -1339,7 +1339,7 @@ func (s *Server) mqttCreateAccountSessionManager(acc *Account, quitCh chan struc
 	// The domain to communicate with may be required for JS calls.
 	// Search from specific (per account setting) to generic (mqtt setting)
 	if opts.JsAccDefaultDomain != nil {
-		if d, ok := opts.JsAccDefaultDomain[accName]; ok {
+		if d, ok := s.jsAccDefaultDomain(opts, nil, accName); ok {
 			if d != _EMPTY_ {
 				as.jsa.domain = d
 			}

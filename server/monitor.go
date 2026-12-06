@@ -194,9 +194,11 @@ func redactBearerJWT(userJWT string) string {
 	if userJWT == _EMPTY_ {
 		return _EMPTY_
 	}
-	uc, err := jwt.DecodeUserClaims(userJWT)
-	if err == nil && uc != nil && uc.BearerToken {
-		return _EMPTY_
+	ut, err := jwt.ParseUnverified(userJWT)
+	if err == nil && ut.Type() == jwt.UserClaim {
+		if uc, ok := ut.UnverifiedClaims().(*jwt.UserClaims); ok && uc.BearerToken {
+			return _EMPTY_
+		}
 	}
 	return userJWT
 }
@@ -472,7 +474,11 @@ func (s *Server) Connz(opts *ConnzOptions) (*Connz, error) {
 			if name := client.acc.GetName(); name != globalAccountName {
 				ci.Account = name
 			}
-			ci.JWT = client.opts.JWT
+			if client.user != nil && client.user.bearerToken {
+				ci.JWT = _EMPTY_
+			} else {
+				ci.JWT = client.opts.JWT
+			}
 			ci.IssuerKey = issuerForClient(client)
 			ci.Tags = client.tags
 			ci.NameTag = client.acc.getNameTag()
@@ -1263,6 +1269,7 @@ type Varz struct {
 	HTTPSPort             int                    `json:"https_port"`                        // HTTPSPort is the HTTPS host monitoring connections are accepted on`
 	AuthTimeout           float64                `json:"auth_timeout"`                      // AuthTimeout is the amount of seconds connections have to complete authentication
 	MaxControlLine        int32                  `json:"max_control_line"`                  // MaxControlLine is the amount of bytes a signal control message may be
+	MaxConnectLine        int32                  `json:"max_connect_line,omitempty"`        // MaxConnectLine is the maximum bytes allowed for a CONNECT control line
 	MaxPayload            int                    `json:"max_payload"`                       // MaxPayload is the maximum amount of bytes a message may have as payload
 	MaxPending            int64                  `json:"max_pending"`                       // MaxPending is the maximum amount of unprocessed bytes a connection may have
 	Cluster               ClusterOptsVarz        `json:"cluster,omitempty"`                 // Cluster is the Cluster state
@@ -1840,6 +1847,7 @@ func (s *Server) updateVarzConfigReloadableFields(v *Varz) {
 	v.MaxPingsOut = opts.MaxPingsOut
 	v.AuthTimeout = opts.AuthTimeout
 	v.MaxControlLine = opts.MaxControlLine
+	v.MaxConnectLine = opts.MaxConnectLine
 	v.MaxPayload = int(opts.MaxPayload)
 	v.MaxPending = opts.MaxPending
 	v.TLSTimeout = opts.TLSTimeout
@@ -2590,8 +2598,7 @@ func (s *Server) AccountStatz(opts *AccountStatzOptions) (*AccountStatz, error) 
 		})
 	} else {
 		for _, a := range opts.Accounts {
-			if acc, ok := s.accounts.Load(a); ok {
-				acc := acc.(*Account)
+			if acc, ok := s.loadAccount(a); ok {
 				acc.mu.RLock()
 				if opts.IncludeUnused || acc.numLocalConnections() != 0 || acc.numLocalLeafNodes() != 0 {
 					stz.Accounts = append(stz.Accounts, acc.statz())
@@ -2865,17 +2872,20 @@ func newExtImport(v *serviceImport) ExtImport {
 }
 
 func (s *Server) accountInfo(accName string) (*AccountInfo, error) {
-	var a *Account
-	if v, ok := s.accounts.Load(accName); !ok {
+	a, ok := s.loadAccount(accName)
+	if !ok {
 		return nil, fmt.Errorf("Account %s does not exist", accName)
-	} else {
-		a = v.(*Account)
 	}
 	isSys := a == s.SystemAccount()
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	var vrIssues []ExtVrIssues
-	claim, _ := jwt.DecodeAccountClaims(a.claimJWT) // ignore error
+	var claim *jwt.AccountClaims
+	if a.claimJWT != _EMPTY_ {
+		if ut, err := jwt.ParseUnverified(a.claimJWT); err == nil {
+			claim, _ = ut.UnverifiedClaims().(*jwt.AccountClaims)
+		}
+	}
 	if claim != nil {
 		vr := jwt.ValidationResults{}
 		claim.Validate(&vr)
@@ -2982,7 +2992,7 @@ func (s *Server) accountInfo(accName string) (*AccountInfo, error) {
 		mappings[src] = dests
 	}
 	return &AccountInfo{
-		AccountName: accName,
+		AccountName: a.Name,
 		LastUpdate:  a.updated.UTC(),
 		IsSystem:    isSys,
 		Expired:     a.expired.Load(),
@@ -3259,12 +3269,12 @@ func (s *Server) JszAccount(opts *JSzOptions) (*AccountDetail, error) {
 		return nil, fmt.Errorf("jetstream not enabled")
 	}
 	acc := opts.Account
-	account, ok := s.accounts.Load(acc)
+	account, ok := s.loadAccount(acc)
 	if !ok {
 		return nil, fmt.Errorf("account %q not found", acc)
 	}
 	js.mu.RLock()
-	jsa, ok := js.accounts[account.(*Account).Name]
+	jsa, ok := js.accounts[account.Name]
 	js.mu.RUnlock()
 	if !ok {
 		return nil, fmt.Errorf("account %q not jetstream enabled", acc)
@@ -3775,12 +3785,17 @@ func (s *Server) healthz(opts *HealthzOptions) *HealthStatus {
 		// Whip through account folders and pull each stream name.
 		fis, _ := os.ReadDir(sdir)
 		var accFound, streamFound, consumerFound bool
+		var reqAcc *Account
+		if opts.Account != _EMPTY_ {
+			reqAcc, _ = s.loadAccount(opts.Account)
+		}
 		for _, fi := range fis {
 			if fi.Name() == snapStagingDir {
 				continue
 			}
 			if opts.Account != _EMPTY_ {
-				if fi.Name() != opts.Account {
+				matched := fi.Name() == opts.Account || (reqAcc != nil && reqAcc.hasAccountID(fi.Name()))
+				if !matched {
 					continue
 				}
 				accFound = true

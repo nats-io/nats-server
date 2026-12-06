@@ -28,6 +28,73 @@ import (
 // All JWTs once encoded start with this
 const jwtPrefix = "eyJ"
 
+// canonicalKeyID returns the canonical NKey ID for a full public key (56 chars for
+// Ed25519; 60/85/111 chars for ML-DSA-44/65/87), or returns pubOrID unchanged if it
+// is already an ID or invalid.
+func canonicalKeyID(pubOrID string) string {
+	if pubOrID == _EMPTY_ {
+		return _EMPTY_
+	}
+	if id, err := nkeys.IDFromPublicKey(pubOrID); err == nil {
+		return id
+	}
+	return pubOrID
+}
+
+func validateAllowedAlgorithms(algs []string) error {
+	for _, alg := range algs {
+		if !jwt.IsAllowedAlgorithm(alg) {
+			return fmt.Errorf("unsupported algorithm %q in allowed_algorithms", alg)
+		}
+	}
+	return nil
+}
+
+func nkeyAlgForJWTAlg(alg string) (nkeys.Alg, bool) {
+	switch alg {
+	case jwt.AlgorithmMLDSA44:
+		return nkeys.AlgMLDSA44, true
+	case jwt.AlgorithmMLDSA65:
+		return nkeys.AlgMLDSA65, true
+	case jwt.AlgorithmMLDSA87:
+		return nkeys.AlgMLDSA87, true
+	}
+	switch strings.ToLower(alg) {
+	case jwt.AlgorithmNkey, jwt.AlgorithmNkeyOld:
+		return nkeys.AlgEd25519, true
+	default:
+		return nkeys.AlgUnknown, false
+	}
+}
+
+func allowedKeyAlgsFromList(algs []string) map[nkeys.Alg]struct{} {
+	if len(algs) == 0 {
+		algs = jwt.AllowedAlgorithms()
+	}
+	m := make(map[nkeys.Alg]struct{}, len(algs))
+	for _, a := range algs {
+		if ka, ok := nkeyAlgForJWTAlg(a); ok {
+			m[ka] = struct{}{}
+		}
+	}
+	return m
+}
+
+func serverKeyAlgForAllowed(algs []string) nkeys.Alg {
+	allowed := allowedKeyAlgsFromList(algs)
+	for _, pref := range []nkeys.Alg{
+		nkeys.AlgMLDSA44,
+		nkeys.AlgMLDSA65,
+		nkeys.AlgMLDSA87,
+		nkeys.AlgEd25519,
+	} {
+		if _, ok := allowed[pref]; ok {
+			return pref
+		}
+	}
+	return nkeys.AlgMLDSA44
+}
+
 // ReadOperatorJWT will read a jwt file for an operator claim. This can be a decorated file.
 func ReadOperatorJWT(jwtfile string) (*jwt.OperatorClaims, error) {
 	_, claim, err := readOperatorJWT(jwtfile)
@@ -76,9 +143,20 @@ func validateTrustedOperators(o *Options) error {
 		return nil
 	}
 	if o.DefaultSentinel != _EMPTY_ {
-		juc, err := jwt.DecodeUserClaims(o.DefaultSentinel)
-		if err != nil {
+		ut, err := jwt.ParseUnverified(o.DefaultSentinel)
+		if err != nil || ut.Type() != jwt.UserClaim {
 			return fmt.Errorf("default sentinel JWT not valid")
+		}
+		juc, ok := ut.UnverifiedClaims().(*jwt.UserClaims)
+		if !ok {
+			return fmt.Errorf("default sentinel JWT not valid")
+		}
+		// Self-verify classical Ed25519 sentinels eagerly; PQ sentinels will be
+		// cryptographically verified against the account key at connect time.
+		if !nkeys.Algorithm(juc.Issuer).IsPostQuantum() {
+			if _, err := ut.Verify(nil); err != nil {
+				return fmt.Errorf("default sentinel JWT not valid")
+			}
 		}
 
 		if !juc.BearerToken && juc.IssuerAccount != "" && juc.HasEmptyPermissions() {
@@ -105,10 +183,18 @@ func validateTrustedOperators(o *Options) error {
 		if op.SystemAccount == _EMPTY_ {
 			continue
 		}
-		if operatorSystemAccount != _EMPTY_ && op.SystemAccount != operatorSystemAccount {
+		if o.systemAccountPubKey == _EMPTY_ && nkeys.IsValidPublicAccountKey(op.SystemAccount) {
+			o.systemAccountPubKey = op.SystemAccount
+		}
+		opSysID := canonicalKeyID(op.SystemAccount)
+		if operatorSystemAccount != _EMPTY_ && opSysID != operatorSystemAccount {
 			return fmt.Errorf("system_account in operator JWTs must be identical")
 		}
-		operatorSystemAccount = op.SystemAccount
+		operatorSystemAccount = opSysID
+	}
+	if o.SystemAccount != _EMPTY_ && nkeys.IsValidPublicAccountKey(o.SystemAccount) {
+		o.systemAccountPubKey = o.SystemAccount
+		o.SystemAccount = canonicalKeyID(o.SystemAccount)
 	}
 	if o.SystemAccount != _EMPTY_ && operatorSystemAccount != _EMPTY_ && o.SystemAccount != operatorSystemAccount {
 		return fmt.Errorf("system_account in config and operator JWT must be identical")
@@ -124,8 +210,33 @@ func validateTrustedOperators(o *Options) error {
 		}
 	}
 
+	allowedKeyAlgs := allowedKeyAlgsFromList(o.AllowedAlgorithms)
+	var allowedJWTAlgs map[string]struct{}
+	if len(o.AllowedAlgorithms) > 0 {
+		allowedJWTAlgs = make(map[string]struct{}, len(o.AllowedAlgorithms))
+		for _, a := range o.AllowedAlgorithms {
+			allowedJWTAlgs[strings.ToLower(a)] = struct{}{}
+		}
+	}
 	srvMajor, srvMinor, srvUpdate, _ := versionComponents(VERSION)
-	for _, opc := range o.TrustedOperators {
+	for i, opc := range o.TrustedOperators {
+		vr := jwt.CreateValidationResults()
+		opc.Validate(vr)
+		if vr.IsBlocking(true) {
+			return fmt.Errorf("operator %s is not valid: %v", opc.Subject, vr.Issues[0])
+		}
+		if _, ok := allowedKeyAlgs[nkeys.Algorithm(opc.Issuer)]; !ok {
+			return fmt.Errorf("operator %s uses disallowed algorithm %q", opc.Subject, nkeys.Algorithm(opc.Issuer))
+		}
+		if len(allowedJWTAlgs) > 0 && i < len(o.operatorJWT) && o.operatorJWT[i] != _EMPTY_ {
+			if ut, err := jwt.ParseUnverified(o.operatorJWT[i]); err == nil {
+				if alg := ut.Algorithm(); alg != _EMPTY_ {
+					if _, ok := allowedJWTAlgs[strings.ToLower(alg)]; !ok {
+						return fmt.Errorf("operator %s uses disallowed JWT algorithm %q", opc.Subject, alg)
+					}
+				}
+			}
+		}
 		if major, minor, update, err := jwt.ParseServerVersion(opc.AssertServerVersion); err != nil {
 			return fmt.Errorf("operator %s expects version %s got error instead: %s",
 				opc.Subject, opc.AssertServerVersion, err)
@@ -150,7 +261,11 @@ func validateTrustedOperators(o *Options) error {
 			o.TrustedKeys = make([]string, 0, 4)
 		}
 		if !opc.StrictSigningKeyUsage {
-			o.TrustedKeys = append(o.TrustedKeys, opc.Subject)
+			if pub := opc.SubjectPublicKey(); pub != _EMPTY_ {
+				o.TrustedKeys = append(o.TrustedKeys, pub)
+			} else {
+				o.TrustedKeys = append(o.TrustedKeys, opc.Subject)
+			}
 		}
 		o.TrustedKeys = append(o.TrustedKeys, opc.SigningKeys...)
 	}
@@ -161,7 +276,7 @@ func validateTrustedOperators(o *Options) error {
 	}
 	if len(o.resolverPinnedAccounts) > 0 {
 		for key := range o.resolverPinnedAccounts {
-			if !nkeys.IsValidPublicAccountKey(key) {
+			if !nkeys.IsValidAccountID(key) {
 				return fmt.Errorf("pinned account key %q is not a valid public account nkey", key)
 			}
 		}

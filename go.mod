@@ -1,17 +1,17 @@
 module github.com/nats-io/nats-server/v2
 
-go 1.26.0
+go 1.27.0
 
-toolchain go1.26.11
+toolchain go1.27.4
 
 require (
 	github.com/antithesishq/antithesis-sdk-go v0.9.0-default-no-op
 	github.com/google/go-tpm v0.9.8
 	github.com/klauspost/compress v1.20.4
 	github.com/minio/highwayhash v1.0.4
-	github.com/nats-io/jwt/v2 v2.8.3
+	github.com/nats-io/jwt/v2 v2.8.4-0.20261206001623-c7beb6c6715f
 	github.com/nats-io/nats.go v1.55.0
-	github.com/nats-io/nkeys v0.4.17
+	github.com/nats-io/nkeys v0.4.19-0.20261205143250-03ad4d12de88
 	github.com/nats-io/nuid v1.0.1
 	golang.org/x/crypto v0.58.0
 	golang.org/x/sys v0.50.0

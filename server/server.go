@@ -180,6 +180,8 @@ type Server struct {
 	kp                  nkeys.KeyPair
 	xkp                 nkeys.KeyPair
 	xpub                string
+	pqxkp               nkeys.KeyPair
+	pqxpub              string
 	info                Info
 	configFile          string
 	optsMu              sync.RWMutex
@@ -196,7 +198,9 @@ type Server struct {
 	isMetaLeader        atomic.Bool
 	jsClustered         atomic.Bool
 	accounts            sync.Map
-	tmpAccounts         sync.Map // Temporarily stores accounts that are being built
+	accountAliases      sync.Map          // Maps rolled-over alias IDs (e.g. N or intermediate predecessors) -> canonical acc.Name
+	rolloverBindings    map[string]string // Durable in-memory one-shot predecessor -> direct successor map (protected by s.mu)
+	tmpAccounts         sync.Map          // Temporarily stores accounts that are being built
 	activeAccounts      int32
 	accResolver         AccountResolver
 	clients             map[uint64]*client
@@ -286,9 +290,12 @@ type Server struct {
 	ldmCh chan bool
 
 	// Trusted public operator keys.
-	trustedKeys []string
+	trustedKeys   []string
+	trustedKeyMap map[string][]trustedOperatorKey
 	// map of trusted keys to operator setting StrictSigningKeyUsage
 	strictSigningKeyUsage map[string]struct{}
+	// Allowed JOSE/NKey algorithms policy (lock-free atomic snapshot).
+	allowedPolicy atomic.Pointer[allowedAlgsPolicy]
 
 	// We use this to minimize mem copies for requests to monitoring
 	// endpoint /varz (when it comes from http).
@@ -396,7 +403,7 @@ func getSystemAccountIssuer(operators []*jwt.OperatorClaims, systemAccount strin
 	accountIssuer := func(op *jwt.OperatorClaims) string {
 		if op.StrictSigningKeyUsage {
 			if len(op.SigningKeys) > 0 {
-				return op.SigningKeys[0]
+				return canonicalKeyID(op.SigningKeys[0])
 			}
 			return _EMPTY_
 		}
@@ -745,16 +752,27 @@ func NewServer(opts *Options) (*Server, error) {
 	tlsReq := opts.TLSConfig != nil
 	verify := (tlsReq && opts.TLSConfig.ClientAuth == tls.RequireAndVerifyClientCert)
 
-	// Create our server's nkey identity.
-	kp, _ := nkeys.CreateServer()
-	pub, _ := kp.PublicKey()
+	// Validate some options. This is here because we cannot assume that
+	// server will always be started with configuration parsing (that could
+	// report issues). Its options can be (incorrectly) set by hand when
+	// server is embedded. If there is an error, return nil.
+	if err := validateOptions(opts); err != nil {
+		return nil, err
+	}
 
-	// Create an xkey for encrypting messages from this server.
-	var xkp nkeys.KeyPair
-	var xpub string
+	// Create our server's nkey identity matching allowed_algorithms.
+	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteServer, serverKeyAlgForAllowed(opts.AllowedAlgorithms))
+	pub, _ := kp.ID()
+
+	// Create xkeys (classical X25519 and post-quantum X-Wing) for encrypting
+	// messages from this server so both xkv1 and xkv2 callouts work simultaneously.
+	var xkp, pqxkp nkeys.KeyPair
+	var xpub, pqxpub string
 	if !fips140.Enabled() {
-		xkp, _ = nkeys.CreateCurveKeys()
+		xkp, _ = nkeys.CreatePairWithAlg(nkeys.PrefixByteCurve, nkeys.AlgX25519)
 		xpub, _ = xkp.PublicKey()
+		pqxkp, _ = nkeys.CreatePairWithAlg(nkeys.PrefixByteCurve, nkeys.AlgXWingMLDSA44)
+		pqxpub, _ = pqxkp.PublicKey()
 	}
 
 	serverName := pub
@@ -763,14 +781,6 @@ func NewServer(opts *Options) (*Server, error) {
 	}
 
 	httpBasePath := normalizeBasePath(opts.HTTPBasePath)
-
-	// Validate some options. This is here because we cannot assume that
-	// server will always be started with configuration parsing (that could
-	// report issues). Its options can be (incorrectly) set by hand when
-	// server is embedded. If there is an error, return nil.
-	if err := validateOptions(opts); err != nil {
-		return nil, err
-	}
 
 	info := Info{
 		ID:           pub,
@@ -803,6 +813,8 @@ func NewServer(opts *Options) (*Server, error) {
 		kp:                 kp,
 		xkp:                xkp,
 		xpub:               xpub,
+		pqxkp:              pqxkp,
+		pqxpub:             pqxpub,
 		configFile:         opts.ConfigFile,
 		info:               info,
 		opts:               opts,
@@ -837,6 +849,9 @@ func NewServer(opts *Options) (*Server, error) {
 	if opts.TLSRateLimit > 0 {
 		s.connRateCounter = newRateCounter(opts.tlsConfigOpts.RateLimit)
 	}
+
+	// Initialize allowed algorithms policy.
+	s.setAllowedAlgorithmsLocked(opts.AllowedAlgorithms)
 
 	// Trusted root operator keys.
 	if !s.processTrustedKeys() {
@@ -984,8 +999,15 @@ func NewServer(opts *Options) (*Server, error) {
 			if a == nil {
 				sac := NewAccount(opts.SystemAccount)
 				sac.Issuer = getSystemAccountIssuer(opts.TrustedOperators, opts.SystemAccount)
-				sac.signingKeys = map[string]jwt.Scope{}
-				sac.signingKeys[opts.SystemAccount] = nil
+				sac.signingKeys = map[string]jwt.Scope{opts.SystemAccount: nil}
+				if opts.systemAccountPubKey != _EMPTY_ {
+					sac.signingKeyPubs = map[string]string{opts.SystemAccount: opts.systemAccountPubKey}
+					sac.identities.Store(&accountIdentities{
+						name:      opts.SystemAccount,
+						subject:   opts.SystemAccount,
+						publicKey: opts.systemAccountPubKey,
+					})
+				}
 				s.registerAccountNoLock(sac)
 			}
 		}
@@ -1212,6 +1234,9 @@ func validateOptions(o *Options) error {
 	}
 	if o.ServerName != _EMPTY_ && strings.Contains(o.ServerName, " ") {
 		return errors.New("server name cannot contain spaces")
+	}
+	if err := validateAllowedAlgorithms(o.AllowedAlgorithms); err != nil {
+		return err
 	}
 	// Check that the trust configuration is correct.
 	if err := validateTrustedOperators(o); err != nil {
@@ -1594,11 +1619,19 @@ func (s *Server) configureResolver() error {
 				return fmt.Errorf("resolver preloads only available for writeable resolver types MEM/DIR/CACHE_DIR")
 			}
 			for k, v := range opts.resolverPreloads {
-				_, err := jwt.DecodeAccountClaims(v)
-				if err != nil {
+				ut, err := jwt.ParseUnverified(v)
+				if err != nil || ut.Type() != jwt.AccountClaim {
 					return fmt.Errorf("preload account error for %q: %v", k, err)
 				}
-				ar.Store(k, v)
+				ac, _ := ut.UnverifiedClaims().(*jwt.AccountClaims)
+				if _, err := ut.Verify(s.resolveOperatorKey, s.verifyOptions()...); err != nil {
+					if !errors.Is(err, jwt.ErrUnknownIssuer) || (ac != nil && len(ac.Predecessors) > 0) {
+						return fmt.Errorf("preload account error for %q: %v", k, err)
+					}
+				}
+				if err := ar.Store(canonicalKeyID(k), v); err != nil {
+					return fmt.Errorf("preload account error for %q: %v", k, err)
+				}
 			}
 		}
 	}
@@ -1610,9 +1643,36 @@ func (s *Server) checkResolvePreloads() {
 	opts := s.getOpts()
 	// We can just check the read-only opts versions here, that way we do not need
 	// to grab server lock or access s.accResolver.
+	resolveFromOpts := func(issuerID string) (string, bool) {
+		for _, tk := range opts.TrustedKeys {
+			if canonicalKeyID(tk) == issuerID {
+				return tk, true
+			}
+		}
+		for _, op := range opts.TrustedOperators {
+			if pub, ok := op.ResolveKey(issuerID); ok {
+				return pub, true
+			}
+		}
+		return _EMPTY_, false
+	}
+	verifyOpts := s.verifyOptions()
 	for k, v := range opts.resolverPreloads {
-		claims, err := jwt.DecodeAccountClaims(v)
-		if err != nil {
+		ut, err := jwt.ParseUnverified(v)
+		if err != nil || ut.Type() != jwt.AccountClaim {
+			s.Errorf("Preloaded account [%s] not valid", k)
+			continue
+		}
+		var claims *jwt.AccountClaims
+		if verified, err := ut.Verify(resolveFromOpts, verifyOpts...); err == nil {
+			claims, _ = verified.(*jwt.AccountClaims)
+		} else if errors.Is(err, jwt.ErrUnknownIssuer) {
+			claims, _ = ut.UnverifiedClaims().(*jwt.AccountClaims)
+		} else {
+			s.Errorf("Preloaded account [%s] not valid", k)
+			continue
+		}
+		if claims == nil {
 			s.Errorf("Preloaded account [%s] not valid", k)
 			continue
 		}
@@ -1673,7 +1733,125 @@ func (s *Server) ActivePeers() (peers []string) {
 	return peers
 }
 
-// isTrustedIssuer will check that the issuer is a trusted public key.
+type trustedOperatorKey struct {
+	pubKey    string
+	notBefore int64
+	expires   int64
+}
+
+func (k trustedOperatorKey) isActive(now int64) bool {
+	if k.notBefore > 0 && k.notBefore > now {
+		return false
+	}
+	if k.expires > 0 && now >= k.expires {
+		return false
+	}
+	return true
+}
+
+type allowedAlgsPolicy struct {
+	algs    []string
+	algSet  map[string]struct{}
+	keyAlgs map[nkeys.Alg]struct{}
+}
+
+func (s *Server) setAllowedAlgorithmsLocked(algs []string) {
+	var copied []string
+	var algSet map[string]struct{}
+	if len(algs) > 0 {
+		copied = append([]string(nil), algs...)
+		algSet = make(map[string]struct{}, len(algs))
+		for _, a := range algs {
+			algSet[strings.ToLower(a)] = struct{}{}
+		}
+	}
+	s.allowedPolicy.Store(&allowedAlgsPolicy{
+		algs:    copied,
+		algSet:  algSet,
+		keyAlgs: allowedKeyAlgsFromList(copied),
+	})
+}
+
+func (s *Server) verifyOptions() []jwt.VerifyOption {
+	p := s.allowedPolicy.Load()
+	if p == nil || len(p.algs) == 0 {
+		return nil
+	}
+	return []jwt.VerifyOption{jwt.WithAllowedAlgorithms(p.algs...)}
+}
+
+func (s *Server) isKeyAlgorithmAllowed(alg nkeys.Alg) bool {
+	p := s.allowedPolicy.Load()
+	if p == nil {
+		return true
+	}
+	_, ok := p.keyAlgs[alg]
+	return ok
+}
+
+func (s *Server) isJWTAlgorithmAllowed(alg string) bool {
+	p := s.allowedPolicy.Load()
+	if p == nil || len(p.algSet) == 0 {
+		return true
+	}
+	_, ok := p.algSet[strings.ToLower(alg)]
+	return ok
+}
+
+func (s *Server) serverXKeyFor(remotePubXKey string) (nkeys.KeyPair, string) {
+	if nkeys.Algorithm(remotePubXKey) == nkeys.AlgXWingMLDSA44 {
+		return s.pqxkp, s.pqxpub
+	}
+	return s.xkp, s.xpub
+}
+
+func (s *Server) resolveOperatorKeyLocked(issuerID string) (string, bool) {
+	if issuerID == _EMPTY_ {
+		return _EMPTY_, false
+	}
+	now := time.Now().UTC().Unix()
+	for _, tk := range s.trustedKeys {
+		if canonicalKeyID(tk) != issuerID {
+			continue
+		}
+		if entries, ok := s.trustedKeyMap[issuerID]; ok && len(entries) > 0 {
+			for _, e := range entries {
+				if e.pubKey == tk && e.isActive(now) && s.isKeyAlgorithmAllowed(nkeys.Algorithm(e.pubKey)) {
+					return e.pubKey, true
+				}
+			}
+			continue
+		}
+		if s.isKeyAlgorithmAllowed(nkeys.Algorithm(tk)) {
+			return tk, true
+		}
+	}
+	return _EMPTY_, false
+}
+
+func (s *Server) resolveOperatorKey(issuerID string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.resolveOperatorKeyLocked(issuerID)
+}
+
+func (s *Server) addTrustedKeyEntryLocked(pubKey string, notBefore, expires int64) {
+	if pubKey == _EMPTY_ {
+		return
+	}
+	id := canonicalKeyID(pubKey)
+	if s.trustedKeyMap == nil {
+		s.trustedKeyMap = make(map[string][]trustedOperatorKey)
+	}
+	s.trustedKeyMap[id] = append(s.trustedKeyMap[id], trustedOperatorKey{
+		pubKey:    pubKey,
+		notBefore: notBefore,
+		expires:   expires,
+	})
+}
+
+// isTrustedIssuer will check that the issuer is a trusted public key (or canonical ID)
+// and that its owning operator has not expired.
 // This is used to make sure an account was signed by a trusted operator.
 func (s *Server) isTrustedIssuer(issuer string) bool {
 	s.mu.RLock()
@@ -1682,18 +1860,21 @@ func (s *Server) isTrustedIssuer(issuer string) bool {
 	if s.trustedKeys == nil && issuer == _EMPTY_ {
 		return true
 	}
-	for _, tk := range s.trustedKeys {
-		if tk == issuer {
-			return true
-		}
-	}
-	return false
+	_, ok := s.resolveOperatorKeyLocked(canonicalKeyID(issuer))
+	return ok
+}
+
+func (s *Server) hasTrustedKeys() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.trustedKeys != nil
 }
 
 // processTrustedKeys will process binary stamped and
 // options-based trusted nkeys. Returns success.
 func (s *Server) processTrustedKeys() bool {
 	s.strictSigningKeyUsage = map[string]struct{}{}
+	s.trustedKeyMap = nil
 	opts := s.getOpts()
 	if trustedKeys != _EMPTY_ && !s.initStampedTrustedKeys() {
 		return false
@@ -1704,12 +1885,25 @@ func (s *Server) processTrustedKeys() bool {
 			}
 		}
 		s.trustedKeys = append([]string(nil), opts.TrustedKeys...)
-		for _, claim := range opts.TrustedOperators {
-			if !claim.StrictSigningKeyUsage {
-				continue
+		if len(opts.TrustedOperators) > 0 {
+			for _, claim := range opts.TrustedOperators {
+				if !claim.StrictSigningKeyUsage {
+					pub := claim.SubjectPublicKey()
+					if pub == _EMPTY_ {
+						pub = claim.Subject
+					}
+					s.addTrustedKeyEntryLocked(pub, claim.NotBefore, claim.Expires)
+				}
+				for _, key := range claim.SigningKeys {
+					s.addTrustedKeyEntryLocked(key, claim.NotBefore, claim.Expires)
+					if claim.StrictSigningKeyUsage {
+						s.strictSigningKeyUsage[canonicalKeyID(key)] = struct{}{}
+					}
+				}
 			}
-			for _, key := range claim.SigningKeys {
-				s.strictSigningKeyUsage[key] = struct{}{}
+		} else {
+			for _, key := range s.trustedKeys {
+				s.addTrustedKeyEntryLocked(key, 0, 0)
 			}
 		}
 	}
@@ -1745,6 +1939,9 @@ func (s *Server) initStampedTrustedKeys() bool {
 		return false
 	}
 	s.trustedKeys = tks
+	for _, key := range s.trustedKeys {
+		s.addTrustedKeyEntryLocked(key, 0, 0)
+	}
 	return true
 }
 
@@ -1837,8 +2034,8 @@ func (s *Server) NumLoadedAccounts() int {
 func (s *Server) LookupOrRegisterAccount(name string) (account *Account, isNew bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if v, ok := s.accounts.Load(name); ok {
-		return v.(*Account), false
+	if acc, ok := s.loadAccount(name); ok {
+		return acc, false
 	}
 	acc := NewAccount(name)
 	s.registerAccountNoLock(acc)
@@ -1850,7 +2047,7 @@ func (s *Server) LookupOrRegisterAccount(name string) (account *Account, isNew b
 func (s *Server) RegisterAccount(name string) (*Account, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.accounts.Load(name); ok {
+	if _, ok := s.loadAccount(name); ok {
 		return nil, ErrAccountExists
 	}
 	acc := NewAccount(name)
@@ -1861,9 +2058,9 @@ func (s *Server) RegisterAccount(name string) (*Account, error) {
 // SetSystemAccount will set the internal system account.
 // If root operators are present it will also check validity.
 func (s *Server) SetSystemAccount(accName string) error {
-	// Lookup from sync.Map first.
-	if v, ok := s.accounts.Load(accName); ok {
-		return s.setSystemAccount(v.(*Account))
+	// Lookup from sync.Map (including rolled account aliases) first.
+	if acc, ok := s.loadAccount(accName); ok {
+		return s.setSystemAccount(acc)
 	}
 
 	// If we are here we do not have local knowledge of this account.
@@ -1877,8 +2074,10 @@ func (s *Server) SetSystemAccount(accName string) error {
 	// Due to race, we need to make sure that we are not
 	// registering twice.
 	if racc := s.registerAccount(acc); racc != nil {
-		return nil
+		s.registerAccountAliases(racc, ac)
+		return s.setSystemAccount(racc)
 	}
+	s.registerAccountAliases(acc, ac)
 	return s.setSystemAccount(acc)
 }
 
@@ -2086,7 +2285,7 @@ func (s *Server) registerAccountNoLock(acc *Account) *Account {
 	acc.mu.Unlock()
 
 	if opts := s.getOpts(); opts != nil && len(opts.JsAccDefaultDomain) > 0 {
-		if defDomain, ok := opts.JsAccDefaultDomain[accName]; ok {
+		if defDomain, ok := s.jsAccDefaultDomain(opts, acc, accName); ok {
 			if jsEnabled {
 				s.Warnf("Skipping Default Domain %q, set for JetStream enabled account %q", defDomain, accName)
 			} else if defDomain != _EMPTY_ {
@@ -2146,6 +2345,79 @@ func (s *Server) setRouteInfo(acc *Account) {
 	}
 }
 
+// loadAccount looks up an already-loaded account by its canonical name or any
+// registered rollover alias (e.g., successor PQ ID N -> canonical account A).
+func (s *Server) loadAccount(name string) (*Account, bool) {
+	if v, ok := s.accounts.Load(name); ok {
+		return v.(*Account), true
+	}
+	if canon, ok := s.accountAliases.Load(name); ok {
+		if v, ok := s.accounts.Load(canon.(string)); ok {
+			return v.(*Account), true
+		}
+	}
+	return nil, false
+}
+
+// registerAccountAliases maps a rolled account's current subject and all
+// predecessor IDs to its canonical acc.Name without duplicating s.accounts.
+func (s *Server) registerAccountAliases(acc *Account, ac *jwt.AccountClaims) {
+	if acc == nil || ac == nil {
+		return
+	}
+	if ac.Subject != _EMPTY_ && ac.Subject != acc.Name {
+		s.accountAliases.Store(ac.Subject, acc.Name)
+	}
+	for _, p := range ac.Predecessors {
+		if p.Account != _EMPTY_ && p.Account != acc.Name {
+			s.accountAliases.Store(p.Account, acc.Name)
+		}
+	}
+}
+
+// checkAndBindPredecessors enforces the one-shot rollover binding rule and
+// prevents rollback to an already-superseded predecessor account JWT: once a
+// predecessor account P is bound to direct successor S, P can never bind to a
+// different direct successor S2 and an older JWT with Subject == P can no
+// longer revert the account (subsequent multi-hop rollovers P -> S -> S2
+// preserve P -> S and add S -> S2).
+func (s *Server) checkAndBindPredecessors(ac *jwt.AccountClaims) error {
+	if ac == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if existing, ok := s.rolloverBindings[ac.Subject]; ok && existing != _EMPTY_ && existing != ac.Subject {
+		return fmt.Errorf("%w: account %q already rolled over to %q, cannot revert",
+			ErrAccountValidation, ac.Subject, existing)
+	}
+	if len(ac.Predecessors) == 0 {
+		return nil
+	}
+	if s.rolloverBindings == nil {
+		s.rolloverBindings = make(map[string]string)
+	}
+	// Validate every link before recording any so partial failures cannot mutate state.
+	for i, p := range ac.Predecessors {
+		nextID := ac.Subject
+		if i+1 < len(ac.Predecessors) {
+			nextID = ac.Predecessors[i+1].Account
+		}
+		if existing, ok := s.rolloverBindings[p.Account]; ok && existing != nextID {
+			return fmt.Errorf("%w: predecessor account %q already bound to %q, cannot rebind to %q",
+				ErrAccountValidation, p.Account, existing, nextID)
+		}
+	}
+	for i, p := range ac.Predecessors {
+		nextID := ac.Subject
+		if i+1 < len(ac.Predecessors) {
+			nextID = ac.Predecessors[i+1].Account
+		}
+		s.rolloverBindings[p.Account] = nextID
+	}
+	return nil
+}
+
 // lookupAccount is a function to return the account structure
 // associated with an account name.
 // Lock MUST NOT be held upon entry.
@@ -2157,10 +2429,7 @@ func (s *Server) lookupAccount(name string) (*Account, error) {
 // associated with an account name.
 // Lock MUST NOT be held upon entry.
 func (s *Server) lookupOrFetchAccount(name string, fetch bool) (*Account, error) {
-	var acc *Account
-	if v, ok := s.accounts.Load(name); ok {
-		acc = v.(*Account)
-	}
+	acc, _ := s.loadAccount(name)
 	if acc != nil {
 		// If we are expired and we have a resolver, then
 		// return the latest information from the resolver.
@@ -2201,7 +2470,11 @@ func (s *Server) updateAccount(acc *Account) error {
 		return ErrAccountResolverUpdateTooSoon
 	}
 	acc.mu.RUnlock()
-	claimJWT, err := s.fetchRawAccountClaims(acc.Name)
+	fetchName := acc.currentSubject()
+	claimJWT, err := s.fetchRawAccountClaims(fetchName)
+	if err != nil && fetchName != acc.Name {
+		claimJWT, err = s.fetchRawAccountClaims(acc.Name)
+	}
 	if err != nil {
 		return err
 	}
@@ -2223,15 +2496,21 @@ func (s *Server) updateAccountWithClaimJWT(acc *Account, claimJWT string) error 
 	}
 	accClaims, _, err := s.verifyAccountClaims(claimJWT)
 	if err == nil && accClaims != nil {
+		acc.mu.RLock()
+		accName := acc.Name
+		acc.mu.RUnlock()
+		if !accClaims.HasAccountID(accName) {
+			return ErrAccountValidation
+		}
+		if err := s.checkAndBindPredecessors(accClaims); err != nil {
+			return err
+		}
 		acc.mu.Lock()
 		// if an account is updated with a different operator signing key, we want to
 		// show a consistent issuer.
 		acc.Issuer = accClaims.Issuer
-		if acc.Name != accClaims.Subject {
-			acc.mu.Unlock()
-			return ErrAccountValidation
-		}
 		acc.mu.Unlock()
+		s.registerAccountAliases(acc, accClaims)
 		s.UpdateAccountClaims(acc, accClaims)
 		acc.mu.Lock()
 		// needs to be set after update completed.
@@ -2275,15 +2554,46 @@ func (s *Server) fetchAccountClaims(name string) (*jwt.AccountClaims, string, er
 	}
 	var claim *jwt.AccountClaims
 	claim, claimJWT, err = s.verifyAccountClaims(claimJWT)
-	if claim != nil && claim.Subject != name {
+	if claim != nil && !claim.HasAccountID(name) {
 		return nil, _EMPTY_, ErrAccountValidation
+	}
+	if claim != nil {
+		if berr := s.checkAndBindPredecessors(claim); berr != nil {
+			return nil, _EMPTY_, berr
+		}
 	}
 	return claim, claimJWT, err
 }
 
+// decodeAccountClaims decodes and cryptographically verifies an account JWT
+// using the server's trusted operator keys and allowed_algorithms policy.
+func (s *Server) decodeAccountClaims(claimJWT string) (*jwt.AccountClaims, error) {
+	opts := s.verifyOptions()
+	var (
+		claims jwt.Claims
+		err    error
+	)
+	s.mu.RLock()
+	hasTrusted := s.trustedKeys != nil
+	s.mu.RUnlock()
+	if hasTrusted {
+		claims, err = jwt.DecodeWithResolver(claimJWT, s.resolveOperatorKey, opts...)
+	} else {
+		claims, err = jwt.DecodeWithOptions(claimJWT, opts...)
+	}
+	if err != nil {
+		return nil, err
+	}
+	accClaims, ok := claims.(*jwt.AccountClaims)
+	if !ok {
+		return nil, errors.New("not account claim")
+	}
+	return accClaims, nil
+}
+
 // verifyAccountClaims will decode and validate any account claims.
 func (s *Server) verifyAccountClaims(claimJWT string) (*jwt.AccountClaims, string, error) {
-	accClaims, err := jwt.DecodeAccountClaims(claimJWT)
+	accClaims, err := s.decodeAccountClaims(claimJWT)
 	if err != nil {
 		return nil, _EMPTY_, err
 	}
@@ -2305,6 +2615,15 @@ func (s *Server) fetchAccount(name string) (*Account, error) {
 	if accClaims == nil {
 		return nil, err
 	}
+	// If this is a rolled-over account whose canonical predecessor is already
+	// loaded in memory, update the existing Account in place so live clients
+	// and JetStream state continue uninterrupted.
+	if existing, ok := s.loadAccount(accClaims.CanonicalAccountID()); ok {
+		if err = s.updateAccountWithClaimJWT(existing, claimJWT); err != nil {
+			return nil, err
+		}
+		return existing, nil
+	}
 	acc := s.buildInternalAccount(accClaims)
 	// Due to possible race, if registerAccount() returns a non
 	// nil account, it means the same account was already
@@ -2316,6 +2635,7 @@ func (s *Server) fetchAccount(name string) (*Account, error) {
 		}
 		return racc, nil
 	}
+	s.registerAccountAliases(acc, accClaims)
 	// The sub imports may have been setup but will not have had their
 	// subscriptions properly setup. Do that here.
 	var needImportSubs bool
@@ -3740,7 +4060,11 @@ func (s *Server) saveClosedClient(c *client, nc net.Conn, subs map[string]*subsc
 	if c.acc != nil && c.acc.Name != globalAccountName {
 		cc.acc = c.acc.Name
 	}
-	cc.JWT = redactBearerJWT(c.opts.JWT)
+	if c.user != nil && c.user.bearerToken {
+		cc.JWT = _EMPTY_
+	} else {
+		cc.JWT = redactBearerJWT(c.opts.JWT)
+	}
 	cc.IssuerKey = issuerForClient(c)
 	cc.Tags = c.tags
 	cc.NameTag = c.nameTag

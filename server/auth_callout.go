@@ -79,20 +79,21 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 	} else if isOperatorMode {
 		pubAccXKey = acc.externalAuthXKey()
 	}
-	// If set grab server's xkey keypair and public key.
+	// If set grab server's matching xkey keypair and public key (X25519 or X-Wing).
 	if pubAccXKey != _EMPTY_ {
 		// These are only set on creation, so lock not needed.
-		if xkp, xkey = s.xkp, s.info.XKey; xkp == nil {
+		if xkp, xkey = s.serverXKeyFor(pubAccXKey); xkp == nil {
 			errStr = fmt.Sprintf("auth callout not available for account %q", acc.Name)
 			s.Warnf(errStr)
 			return false, errStr
 		}
 	}
 
-	// Create a keypair for the user. We will expect this public user to be in the signed response.
-	// This prevents replay attacks.
-	ukp, _ := nkeys.CreateUser()
-	pub, _ := ukp.PublicKey()
+	// Create a one-time classical Ed25519 keypair for the user. We will expect its
+	// canonical ID in the signed response to prevent replay attacks while staying
+	// compact and compatible with both classical and post-quantum callout services.
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	pub, _ := ukp.ID()
 
 	// Shutdown() stops eventing before it closes the listeners, so a client can
 	// get here after the system account is gone.
@@ -108,74 +109,141 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 	respCh := make(chan string, 1)
 	var replied atomic.Bool
 
-	decodeResponse := func(rc *client, rmsg []byte, acc *Account) (*jwt.UserClaims, error) {
+	decodeResponse := func(rc *client, rmsg []byte, acc *Account) (*jwt.UserClaims, int64, string, error) {
 		account := acc.Name
 		_, msg := rc.msgParts(rmsg)
 
 		// This signals not authorized.
 		// Since this is an account subscription will always have "\r\n".
 		if len(msg) <= LEN_CR_LF {
-			return nil, fmt.Errorf("auth callout violation: %q on account %q", "no reason supplied", account)
+			return nil, 0, _EMPTY_, fmt.Errorf("auth callout violation: %q on account %q", "no reason supplied", account)
 		}
 		// Strip trailing CRLF.
 		msg = msg[:len(msg)-LEN_CR_LF]
-		encrypted := false
 		// If we sent an encrypted request the response could be encrypted as well.
 		// we are expecting the input to be `eyJ` if it is a JWT
 		if xkp != nil && len(msg) > 0 && !bytes.HasPrefix(msg, []byte(jwtPrefix)) {
 			var err error
 			msg, err = xkp.Open(msg, pubAccXKey)
 			if err != nil {
-				return nil, fmt.Errorf("error decrypting auth callout response on account %q: %v", account, err)
+				return nil, 0, _EMPTY_, fmt.Errorf("error decrypting auth callout response on account %q: %v", account, err)
 			}
-			encrypted = true
 		}
 
-		cr, err := jwt.DecodeAuthorizationResponseClaims(string(msg))
+		verifyOpts := s.verifyOptions()
+		var resolveRespKey jwt.KeyResolver
+		if isOperatorMode {
+			resolveRespKey = acc.resolveKey
+		} else if opts.AuthCallout != nil && opts.AuthCallout.Issuer != _EMPTY_ {
+			expectedIssuer := opts.AuthCallout.Issuer
+			expectedID := canonicalKeyID(expectedIssuer)
+			resolveRespKey = func(issuerID string) (string, bool) {
+				if issuerID == expectedID {
+					return expectedIssuer, true
+				}
+				return _EMPTY_, false
+			}
+		}
+
+		respClaims, err := jwt.DecodeWithResolver(string(msg), resolveRespKey, verifyOpts...)
 		if err != nil {
-			return nil, err
+			if errors.Is(err, jwt.ErrUnknownIssuer) {
+				return nil, 0, _EMPTY_, errors.New("auth callout signing key is unknown")
+			}
+			return nil, 0, _EMPTY_, err
+		}
+		cr, ok := respClaims.(*jwt.AuthorizationResponseClaims)
+		if !ok {
+			return nil, 0, _EMPTY_, errors.New("not an authorization response claim")
 		}
 		vr := jwt.CreateValidationResults()
 		cr.Validate(vr)
 		if len(vr.Issues) > 0 {
-			return nil, fmt.Errorf("authorization response had validation errors: %v", vr.Issues[0])
+			return nil, 0, _EMPTY_, fmt.Errorf("authorization response had validation errors: %v", vr.Issues[0])
 		}
 
 		// the subject is the user id
 		if cr.Subject != pub {
-			return nil, errors.New("auth callout violation: auth callout response is not for expected user")
+			return nil, 0, _EMPTY_, errors.New("auth callout violation: auth callout response is not for expected user")
 		}
 
 		// check the audience to be the server ID
 		if cr.Audience != s.info.ID {
-			return nil, errors.New("auth callout violation: auth callout response is not for server")
+			return nil, 0, _EMPTY_, errors.New("auth callout violation: auth callout response is not for server")
 		}
 
-		// if response is encrypted none of this is needed
-		if !encrypted {
-			if isOperatorMode {
-				// The asserted issuer account, if any, must be the callout account.
-				if cr.IssuerAccount != _EMPTY_ && cr.IssuerAccount != account {
-					return nil, fmt.Errorf("auth callout response issuer account %q is not the callout account", cr.IssuerAccount)
+		var respPredExp int64
+		// Always verify response issuer authorization (even when encrypted).
+		if isOperatorMode {
+			if predExp, isPred := acc.predecessorTrustExpiry(cr.Issuer, cr.IssuerAccount); isPred && predExp > 0 {
+				if time.Now().UTC().Unix() >= predExp {
+					return nil, 0, _EMPTY_, errors.New("auth callout signing key predecessor trust has expired")
 				}
-				// The actual signer must be the callout account or one of its signing keys.
-				if cr.Issuer != account {
-					if _, ok := acc.hasIssuer(cr.Issuer); !ok {
-						return nil, errors.New("auth callout signing key is unknown")
-					}
-				}
-			} else if opts.AuthCallout == nil || cr.Issuer != opts.AuthCallout.Issuer {
-				// The signer must be the configured issuer.
-				return nil, errors.New("auth callout signing key is unknown")
+				respPredExp = predExp
 			}
+			// The asserted issuer account, if any, must be the callout account (or a predecessor).
+			if cr.IssuerAccount != _EMPTY_ && !acc.hasAccountID(cr.IssuerAccount) {
+				return nil, 0, _EMPTY_, fmt.Errorf("auth callout response issuer account %q is not the callout account", cr.IssuerAccount)
+			}
+			// The actual signer must be an authorized issuer (honoring strict signing keys).
+			if _, ok := acc.hasIssuer(cr.Issuer); !ok {
+				return nil, 0, _EMPTY_, errors.New("auth callout signing key is unknown")
+			}
+		} else if opts.AuthCallout == nil || cr.Issuer != canonicalKeyID(opts.AuthCallout.Issuer) {
+			// The signer must be the configured issuer.
+			return nil, 0, _EMPTY_, errors.New("auth callout signing key is unknown")
 		}
 
 		// check if had an error message from the auth account
 		if cr.Error != _EMPTY_ {
-			return nil, fmt.Errorf("auth callout service returned an error: %v", cr.Error)
+			return nil, 0, _EMPTY_, fmt.Errorf("auth callout service returned an error: %v", cr.Error)
 		}
 
-		return jwt.DecodeUserClaims(cr.Jwt)
+		// Parse and verify the returned User JWT using the issuing account's keys.
+		ut, err := jwt.ParseUnverified(cr.Jwt)
+		if err != nil {
+			return nil, 0, _EMPTY_, err
+		}
+		if ut.Type() != jwt.UserClaim {
+			return nil, 0, _EMPTY_, errors.New("not user claim")
+		}
+		var verified jwt.Claims
+		if isOperatorMode {
+			uIssuerAcc := ut.Issuer()
+			if ia := ut.IssuerAccount(); ia != _EMPTY_ {
+				uIssuerAcc = ia
+			}
+			if !acc.hasAccountID(uIssuerAcc) && !acc.isAllowedAcount(uIssuerAcc) {
+				return nil, 0, _EMPTY_, fmt.Errorf("account %q not permitted as valid account option for auth callout for account %q",
+					ut.Issuer(), account)
+			}
+			targetAcc, err := s.LookupAccount(uIssuerAcc)
+			if err != nil {
+				return nil, 0, _EMPTY_, fmt.Errorf("no valid account %q for auth callout response on account %q: %v", uIssuerAcc, account, err)
+			}
+			targetAcc.mu.RLock()
+			tIssuer := targetAcc.Issuer
+			targetAcc.mu.RUnlock()
+			if !s.isTrustedIssuer(tIssuer) {
+				return nil, 0, _EMPTY_, errors.New("target account JWT not signed by trusted operator")
+			}
+			verified, err = ut.Verify(targetAcc.resolveKey, verifyOpts...)
+			if err != nil {
+				if errors.Is(err, jwt.ErrUnknownIssuer) {
+					return nil, 0, _EMPTY_, fmt.Errorf("user JWT issuer %q is not known", ut.Issuer())
+				}
+				return nil, 0, _EMPTY_, err
+			}
+		} else {
+			if opts.AuthCallout == nil || opts.AuthCallout.Issuer == _EMPTY_ {
+				return nil, 0, _EMPTY_, errors.New("auth callout signing key is unknown")
+			}
+			verified, err = ut.VerifyWithKey(opts.AuthCallout.Issuer, verifyOpts...)
+			if err != nil {
+				return nil, 0, _EMPTY_, err
+			}
+		}
+		return verified.(*jwt.UserClaims), respPredExp, ut.Algorithm(), nil
 	}
 
 	// getIssuerAccount returns the issuer (as per JWT) - it also asserts that
@@ -184,7 +252,7 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 		// Make sure correct issuer.
 		var issuer string
 		if opts.AuthCallout != nil {
-			issuer = opts.AuthCallout.Issuer
+			issuer = canonicalKeyID(opts.AuthCallout.Issuer)
 		} else {
 			// Operator mode is who we send the request on unless switching accounts.
 			issuer = acc.Name
@@ -202,13 +270,13 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 			jwtIssuer = arc.IssuerAccount
 		}
 
-		if jwtIssuer != issuer {
-			if !isOperatorMode {
-				return _EMPTY_, fmt.Errorf("wrong issuer for auth callout response on account %q, expected %q got %q", account, issuer, jwtIssuer)
-			} else if !acc.isAllowedAcount(jwtIssuer) {
+		if isOperatorMode {
+			if !acc.hasAccountID(jwtIssuer) && !acc.isAllowedAcount(jwtIssuer) {
 				return _EMPTY_, fmt.Errorf("account %q not permitted as valid account option for auth callout for account %q",
 					arc.Issuer, account)
 			}
+		} else if jwtIssuer != issuer {
+			return _EMPTY_, fmt.Errorf("wrong issuer for auth callout response on account %q, expected %q got %q", account, issuer, jwtIssuer)
 		}
 		return jwtIssuer, nil
 	}
@@ -259,6 +327,9 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 			return nil, fmt.Errorf("no valid account %q for auth callout response on account %q: %v", placement, account, err)
 		}
 		if isOperatorMode {
+			if predExp, isPred := targetAcc.predecessorTrustExpiry(arc.Issuer, arc.IssuerAccount); isPred && predExp > 0 && time.Now().UTC().Unix() >= predExp {
+				return nil, fmt.Errorf("user JWT predecessor account key trust has expired")
+			}
 			// this will validate the signing key that emitted the user, and if it is a signing
 			// key it assigns the permissions from the target account
 			if scope, ok := targetAcc.hasIssuer(arc.Issuer); !ok {
@@ -282,7 +353,7 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 		if !replied.CompareAndSwap(false, true) {
 			return
 		}
-		arc, err := decodeResponse(rc, rmsg, racc)
+		arc, respPredExp, userAlg, err := decodeResponse(rc, rmsg, racc)
 		if err != nil {
 			c.authViolation()
 			respCh <- titleCase(err.Error())
@@ -347,6 +418,7 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 
 		// Build internal user and bind to the targeted account.
 		nkuser := buildInternalNkeyUser(arc, allowedConnTypes, targetAcc)
+		nkuser.jwtAlg = userAlg
 		if err := c.RegisterNkeyUser(nkuser); err != nil {
 			c.authViolation()
 			respCh <- fmt.Sprintf("Could not register auth callout user: %v", err)
@@ -368,8 +440,19 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 		c.nameTag = arc.Name
 		c.mu.Unlock()
 
-		// Check if we need to set an auth timer if the user jwt expires.
-		c.setExpiration(arc.Claims(), expiration)
+		// Check if we need to set an auth timer if the user jwt or any predecessor trust expires.
+		claimsForExp := *arc.Claims()
+		if respPredExp > 0 && (claimsForExp.Expires == 0 || respPredExp < claimsForExp.Expires) {
+			claimsForExp.Expires = respPredExp
+		}
+		if isOperatorMode {
+			if userPredExp, isPred := targetAcc.predecessorTrustExpiry(arc.Issuer, arc.IssuerAccount); isPred && userPredExp > 0 {
+				if claimsForExp.Expires == 0 || userPredExp < claimsForExp.Expires {
+					claimsForExp.Expires = userPredExp
+				}
+			}
+		}
+		c.setExpiration(&claimsForExp, expiration)
 
 		respCh <- _EMPTY_
 	}
@@ -383,10 +466,10 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 	}
 	defer acc.unsubscribeInternal(sub)
 
-	// Build our request claims - jwt subject should be nkey
-	jwtSub := acc.Name
+	// Build our request claims - jwt subject should be canonical account ID
+	jwtSub := acc.currentSubject()
 	if opts.AuthCallout != nil {
-		jwtSub = opts.AuthCallout.Issuer
+		jwtSub = canonicalKeyID(opts.AuthCallout.Issuer)
 	}
 
 	// The public key of the server, if set is available on Varz.Key

@@ -8980,7 +8980,7 @@ func (mset *stream) stop(deleteFlag, advisory bool) error {
 			// Ignore errors.
 			store.Delete(false)
 		} else {
-			accDir := filepath.Join(js.config.StoreDir, accName)
+			accDir := js.srv.jsAccountStoreDirByName(js.config.StoreDir, accName)
 			streamDir := filepath.Join(accDir, streamsDir)
 			os.RemoveAll(filepath.Join(streamDir, name))
 		}

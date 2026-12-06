@@ -88,14 +88,16 @@ type JWTChanged func(publicKey string)
 // directory structure
 type DirJWTStore struct {
 	sync.Mutex
-	directory  string
-	shard      bool
-	readonly   bool
-	deleteType deleteType
-	operator   map[string]struct{}
-	expiration *expirationTracker
-	changed    JWTChanged
-	deleted    JWTChanged
+	directory        string
+	shard            bool
+	readonly         bool
+	deleteType       deleteType
+	operator         map[string]string
+	rolloverBindings map[string]string
+	expiration       *expirationTracker
+	changed          JWTChanged
+	deleted          JWTChanged
+	verify           func(claimJWT string) (*jwt.AccountClaims, error)
 }
 
 func newDir(dirPath string, create bool) (string, error) {
@@ -139,6 +141,9 @@ func NewDirJWTStore(dirPath string, shard bool, create bool, _ ...dirJWTStoreOpt
 		directory: fullPath,
 		shard:     shard,
 	}
+	if err := theStore.loadRolloverBindingsLocked(); err != nil {
+		return nil, err
+	}
 	return theStore, nil
 }
 
@@ -170,6 +175,9 @@ func NewExpiringDirJWTStore(dirPath string, shard bool, create bool, delete dele
 		shard:      shard,
 		deleteType: delete,
 		changed:    changeNotification,
+	}
+	if err := theStore.loadRolloverBindingsLocked(); err != nil {
+		return nil, err
 	}
 	if expireCheck <= 0 {
 		if ttl != 0 {
@@ -257,9 +265,11 @@ func (store *DirJWTStore) Pack(maxJWTs int) (string, error) {
 				return err
 			}
 			if store.expiration != nil {
-				claim, err := jwt.DecodeGeneric(string(jwtBytes))
-				if err == nil && claim.Expires > 0 && claim.Expires < time.Now().Unix() {
-					return nil
+				ut, err := jwt.ParseGenericUnverified(string(jwtBytes))
+				if err == nil {
+					if exp := ut.UnverifiedClaims().Claims().Expires; exp > 0 && exp < time.Now().Unix() {
+						return nil
+					}
 				}
 			}
 			pack = append(pack, fmt.Sprintf("%s|%s", pubKey, string(jwtBytes)))
@@ -317,9 +327,11 @@ func (store *DirJWTStore) packWalk(maxJWTs int, tombstones bool, cb func(partial
 				return nil
 			}
 			if exp != nil {
-				claim, err := jwt.DecodeGeneric(string(jwtBytes))
-				if err == nil && claim.Expires > 0 && claim.Expires < time.Now().Unix() {
-					return nil
+				ut, err := jwt.ParseGenericUnverified(string(jwtBytes))
+				if err == nil {
+					if e := ut.UnverifiedClaims().Claims().Expires; e > 0 && e < time.Now().Unix() {
+						return nil
+					}
 				}
 			}
 			add(fmt.Sprintf("%s|%s", pubKey, string(jwtBytes)))
@@ -353,7 +365,7 @@ func (store *DirJWTStore) Merge(pack string) error {
 			return fmt.Errorf("line in package didn't contain 2 entries: %q", line)
 		}
 		pubKey, tombstone := strings.CutPrefix(split[0], packTombstonePrefix)
-		if !nkeys.IsValidPublicAccountKey(pubKey) {
+		if !nkeys.IsValidAccountID(pubKey) {
 			return fmt.Errorf("key to merge is not a valid public account key")
 		}
 		if !tombstone {
@@ -390,6 +402,11 @@ func (store *DirJWTStore) Reload() error {
 	exp.idx = make(map[string]*list.Element)
 	exp.lru = list.New()
 	exp.hash = [sha256.Size]byte{}
+	// Reload persisted rollover bindings from disk as well.
+	if err := store.loadRolloverBindingsLocked(); err != nil {
+		store.Unlock()
+		return err
+	}
 	store.Unlock()
 	return filepath.Walk(store.directory, func(path string, info os.FileInfo, err error) error {
 		if strings.HasSuffix(path, fileExtension) {
@@ -417,7 +434,7 @@ func (store *DirJWTStore) pathForKey(publicKey string) string {
 	if len(publicKey) < 2 {
 		return _EMPTY_
 	}
-	if !nkeys.IsValidPublicKey(publicKey) {
+	if !nkeys.IsValidID(publicKey) {
 		return _EMPTY_
 	}
 	fileName := fmt.Sprintf("%s%s", publicKey, fileExtension)
@@ -429,18 +446,184 @@ func (store *DirJWTStore) pathForKey(publicKey string) string {
 	}
 }
 
+const rolloverBindingsFile = "rollover_bindings.json"
+
+type persistedRolloverBindings struct {
+	Bindings map[string]string `json:"bindings"`
+}
+
+func (store *DirJWTStore) loadRolloverBindingsLocked() error {
+	if store.directory == _EMPTY_ {
+		return nil
+	}
+	data, err := os.ReadFile(filepath.Join(store.directory, rolloverBindingsFile))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to read %s: %w", rolloverBindingsFile, err)
+	}
+	var pb persistedRolloverBindings
+	if err := json.Unmarshal(data, &pb); err != nil {
+		return fmt.Errorf("failed to parse %s: %w", rolloverBindingsFile, err)
+	}
+	if len(pb.Bindings) > 0 {
+		store.rolloverBindings = pb.Bindings
+	}
+	return nil
+}
+
+func (store *DirJWTStore) persistRolloverBindingsLocked(bindings map[string]string) error {
+	if store.readonly || store.directory == _EMPTY_ {
+		return nil
+	}
+	data, err := json.Marshal(persistedRolloverBindings{Bindings: bindings})
+	if err != nil {
+		return err
+	}
+	target := filepath.Join(store.directory, rolloverBindingsFile)
+	tmp := target + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, defaultFilePerms)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func (store *DirJWTStore) resolveLatestKeyLocked(publicKey string) string {
+	cur := publicKey
+	for i := 0; i <= jwt.MaxPredecessorChain+1; i++ {
+		next, ok := store.rolloverBindings[cur]
+		if !ok || next == _EMPTY_ || next == cur {
+			break
+		}
+		cur = next
+	}
+	return cur
+}
+
+func (store *DirJWTStore) rolloverChainKeysLocked(publicKey string) (string, []string) {
+	latest := store.resolveLatestKeyLocked(publicKey)
+	seen := map[string]struct{}{latest: {}}
+	keys := []string{latest}
+	if publicKey != latest {
+		seen[publicKey] = struct{}{}
+		keys = append(keys, publicKey)
+	}
+	for pred := range store.rolloverBindings {
+		if store.resolveLatestKeyLocked(pred) == latest {
+			if _, ok := seen[pred]; !ok {
+				seen[pred] = struct{}{}
+				keys = append(keys, pred)
+			}
+		}
+	}
+	return latest, keys
+}
+
+type rolloverLink struct {
+	pred string
+	next string
+}
+
+func (store *DirJWTStore) checkRolloverLocked(theJWT string, verified *jwt.AccountClaims) ([]rolloverLink, error) {
+	ac := verified
+	if ac == nil {
+		ut, err := jwt.ParseUnverified(theJWT)
+		if err != nil || ut.Type() != jwt.AccountClaim {
+			return nil, nil
+		}
+		var ok bool
+		ac, ok = ut.UnverifiedClaims().(*jwt.AccountClaims)
+		if !ok {
+			return nil, nil
+		}
+		if len(ac.Predecessors) > 0 {
+			if _, err := ac.VerifySuccessionChain(); err != nil {
+				return nil, fmt.Errorf("invalid account succession chain: %w", err)
+			}
+		}
+	}
+	if existing, rolled := store.rolloverBindings[ac.Subject]; rolled && existing != _EMPTY_ && existing != ac.Subject {
+		return nil, fmt.Errorf("account %q already rolled over to %q, cannot revert", ac.Subject, existing)
+	}
+	if len(ac.Predecessors) == 0 {
+		return nil, nil
+	}
+	links := make([]rolloverLink, 0, len(ac.Predecessors))
+	for i, p := range ac.Predecessors {
+		nextID := ac.Subject
+		if i+1 < len(ac.Predecessors) {
+			nextID = ac.Predecessors[i+1].Account
+		}
+		if existing, exists := store.rolloverBindings[p.Account]; exists && existing != nextID {
+			return nil, fmt.Errorf("predecessor account %q already bound to %q, cannot rebind to %q", p.Account, existing, nextID)
+		}
+		links = append(links, rolloverLink{pred: p.Account, next: nextID})
+	}
+	return links, nil
+}
+
+func (store *DirJWTStore) recordRolloverLocked(links []rolloverLink) ([]string, error) {
+	if len(links) == 0 {
+		return nil, nil
+	}
+	dirty := false
+	preds := make([]string, 0, len(links))
+	for _, l := range links {
+		preds = append(preds, l.pred)
+		if store.rolloverBindings[l.pred] != l.next {
+			dirty = true
+		}
+	}
+	if !dirty {
+		return preds, nil
+	}
+	nextBindings := make(map[string]string, len(store.rolloverBindings)+len(links))
+	for k, v := range store.rolloverBindings {
+		nextBindings[k] = v
+	}
+	for _, l := range links {
+		nextBindings[l.pred] = l.next
+	}
+	if err := store.persistRolloverBindingsLocked(nextBindings); err != nil {
+		return nil, err
+	}
+	store.rolloverBindings = nextBindings
+	return preds, nil
+}
+
 // Load checks the memory store and returns the matching JWT or an error
 // Assumes lock is NOT held
 func (store *DirJWTStore) load(publicKey string) (string, error) {
 	store.Lock()
 	defer store.Unlock()
-	if path := store.pathForKey(publicKey); path == _EMPTY_ {
+	lookupKey := store.resolveLatestKeyLocked(publicKey)
+	if path := store.pathForKey(lookupKey); path == _EMPTY_ {
 		return _EMPTY_, fmt.Errorf("invalid public key")
 	} else if data, err := os.ReadFile(path); err != nil {
 		return _EMPTY_, err
 	} else {
 		if store.expiration != nil {
-			store.expiration.updateTrack(publicKey)
+			store.expiration.updateTrack(lookupKey)
 		}
 		return string(data), nil
 	}
@@ -496,6 +679,50 @@ func (store *DirJWTStore) delete(publicKey string, deletedAt int64, deleted *jwt
 	}
 	store.Lock()
 	defer store.Unlock()
+	if store.pathForKey(publicKey) == _EMPTY_ {
+		return fmt.Errorf("invalid public key")
+	}
+	latest, chainKeys := store.rolloverChainKeysLocked(publicKey)
+	latestPath := store.pathForKey(latest)
+	if latestPath == _EMPTY_ {
+		return fmt.Errorf("invalid public key")
+	}
+	latestLive, err := readUnverified(latestPath)
+	if err != nil {
+		return err
+	} else if latestLive != nil && latestLive.IssuedAt > deletedAt {
+		// Ignore the delete if the latest JWT was re-issued after it.
+		return errJWTReissued
+	}
+	if latestLive != nil {
+		for _, p := range latestLive.Predecessors {
+			found := false
+			for _, existing := range chainKeys {
+				if existing == p.Account {
+					found = true
+					break
+				}
+			}
+			if !found {
+				chainKeys = append(chainKeys, p.Account)
+			}
+		}
+	}
+	for _, key := range chainKeys {
+		delCopy := deleted
+		if key != latest {
+			delCopy = nil
+		}
+		if err := store.deleteOneLocked(key, deletedAt, delCopy); err != nil {
+			if key == latest || !errors.Is(err, errJWTReissued) {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (store *DirJWTStore) deleteOneLocked(publicKey string, deletedAt int64, deleted *jwt.AccountClaims) error {
 	name := store.pathForKey(publicKey)
 	if name == _EMPTY_ {
 		return fmt.Errorf("invalid public key")
@@ -523,10 +750,11 @@ func (store *DirJWTStore) delete(publicKey string, deletedAt int64, deleted *jwt
 			if deleted == nil {
 				deleted = &jwt.AccountClaims{}
 			}
-			deleted.Subject, deleted.IssuedAt = publicKey, deletedAt
+			tombClaims := *deleted
+			tombClaims.Subject, tombClaims.IssuedAt = publicKey, deletedAt
 			// The tombstone has no signature, since a deleted JWT must be re-issued anyway.
 			header, _ := json.Marshal(jwt.Header{Type: jwt.TokenTypeJwt, Algorithm: jwt.AlgorithmNkey})
-			payload, err := json.Marshal(deleted)
+			payload, err := json.Marshal(&tombClaims)
 			if err != nil {
 				return err
 			}
@@ -546,7 +774,9 @@ func (store *DirJWTStore) delete(publicKey string, deletedAt int64, deleted *jwt
 		return err
 	}
 	store.expiration.unTrack(publicKey)
-	store.deleted(publicKey)
+	if store.deleted != nil {
+		store.deleted(publicKey)
+	}
 	return nil
 }
 
@@ -574,11 +804,42 @@ func decodeUnverified(token string) *jwt.AccountClaims {
 	return &claims
 }
 
+func (store *DirJWTStore) verifyAndNormalizeKey(publicKey, theJWT string) (string, *jwt.AccountClaims, error) {
+	store.Lock()
+	verifyFn := store.verify
+	store.Unlock()
+	if verifyFn != nil {
+		ac, err := verifyFn(theJWT)
+		if err != nil {
+			return _EMPTY_, nil, err
+		}
+		if ac != nil && ac.Subject != _EMPTY_ && ac.Subject != publicKey {
+			if !ac.HasAccountID(publicKey) {
+				return _EMPTY_, nil, fmt.Errorf("jwt subject nkey and provided nkey do not match")
+			}
+			publicKey = ac.Subject
+		}
+		return publicKey, ac, nil
+	}
+	if ut, err := jwt.ParseUnverified(theJWT); err == nil && ut.Type() == jwt.AccountClaim {
+		if ac, ok := ut.UnverifiedClaims().(*jwt.AccountClaims); ok && ac.Subject != _EMPTY_ && ac.Subject != publicKey {
+			if ac.HasAccountID(publicKey) {
+				publicKey = ac.Subject
+			}
+		}
+	}
+	return publicKey, nil, nil
+}
+
 // Save puts the JWT in a map by public key and performs update callbacks
 // Assumes lock is NOT held
 func (store *DirJWTStore) save(publicKey string, theJWT string) error {
 	if store.readonly {
 		return fmt.Errorf("store is read-only")
+	}
+	publicKey, verifiedAC, err := store.verifyAndNormalizeKey(publicKey, theJWT)
+	if err != nil {
+		return err
 	}
 	store.Lock()
 	path := store.pathForKey(publicKey)
@@ -601,11 +862,25 @@ func (store *DirJWTStore) save(publicKey string, theJWT string) error {
 		store.Unlock()
 		return fmt.Errorf("jwt was deleted, it must be re-issued")
 	}
+	links, err := store.checkRolloverLocked(theJWT, verifiedAC)
+	if err != nil {
+		store.Unlock()
+		return err
+	}
 	changed, err := store.write(path, publicKey, theJWT)
+	var preds []string
+	if err == nil {
+		preds, err = store.recordRolloverLocked(links)
+	}
 	cb := store.changed
 	store.Unlock()
 	if changed && cb != nil {
 		cb(publicKey)
+		for _, p := range preds {
+			if p != publicKey {
+				cb(p)
+			}
+		}
 	}
 	return err
 }
@@ -615,6 +890,10 @@ func (store *DirJWTStore) save(publicKey string, theJWT string) error {
 func (store *DirJWTStore) saveIfNewer(publicKey string, theJWT string) error {
 	if store.readonly {
 		return fmt.Errorf("store is read-only")
+	}
+	publicKey, verifiedAC, err := store.verifyAndNormalizeKey(publicKey, theJWT)
+	if err != nil {
+		return err
 	}
 	path := store.pathForKey(publicKey)
 	if path == _EMPTY_ {
@@ -629,28 +908,34 @@ func (store *DirJWTStore) saveIfNewer(publicKey string, theJWT string) error {
 	// Compare under the lock, so a concurrent save or delete can't be overwritten.
 	store.Lock()
 	if _, err := os.Stat(path); err == nil {
-		if newJWT, err := jwt.DecodeGeneric(theJWT); err != nil {
+		var newUT, existingUT *jwt.UnverifiedToken
+		if newUT, err = jwt.ParseGenericUnverified(theJWT); err != nil {
 			store.Unlock()
 			return err
-		} else if existing, err := os.ReadFile(path); err != nil {
+		}
+		newJWT := newUT.UnverifiedClaims().Claims()
+		if existing, err := os.ReadFile(path); err != nil {
 			store.Unlock()
 			return err
-		} else if existingJWT, err := jwt.DecodeGeneric(string(existing)); err != nil {
+		} else if existingUT, err = jwt.ParseGenericUnverified(string(existing)); err != nil {
 			// skip if it can't be decoded
-		} else if existingJWT.IssuedAt > newJWT.IssuedAt {
-			store.Unlock()
-			return nil
-		} else if existingJWT.IssuedAt == newJWT.IssuedAt && string(existing) >= theJWT {
-			// Keep the same JWT on all servers, if issued in the same second.
-			// The ID can't decide, it doesn't cover the account claims.
-			store.Unlock()
-			return nil
-		} else if newJWT.Subject != publicKey {
-			store.Unlock()
-			return fmt.Errorf("jwt subject nkey and provided nkey do not match")
-		} else if existingJWT.Subject != newJWT.Subject {
-			store.Unlock()
-			return fmt.Errorf("subject of existing and new jwt do not match")
+		} else {
+			existingJWT := existingUT.UnverifiedClaims().Claims()
+			if existingJWT.IssuedAt > newJWT.IssuedAt {
+				store.Unlock()
+				return nil
+			} else if existingJWT.IssuedAt == newJWT.IssuedAt && string(existing) >= theJWT {
+				// Keep the same JWT on all servers, if issued in the same second.
+				// The ID can't decide, it doesn't cover the account claims.
+				store.Unlock()
+				return nil
+			} else if newJWT.Subject != publicKey {
+				store.Unlock()
+				return fmt.Errorf("jwt subject nkey and provided nkey do not match")
+			} else if existingJWT.Subject != newJWT.Subject {
+				store.Unlock()
+				return fmt.Errorf("subject of existing and new jwt do not match")
+			}
 		}
 	}
 	// Don't bring back an account that was deleted after this JWT was issued.
@@ -658,13 +943,27 @@ func (store *DirJWTStore) saveIfNewer(publicKey string, theJWT string) error {
 		store.Unlock()
 		return err
 	}
+	links, err := store.checkRolloverLocked(theJWT, verifiedAC)
+	if err != nil {
+		store.Unlock()
+		return err
+	}
 	cb := store.changed
 	changed, err := store.write(path, publicKey, theJWT)
+	var preds []string
+	if err == nil {
+		preds, err = store.recordRolloverLocked(links)
+	}
 	store.Unlock()
 	if err != nil {
 		return err
 	} else if changed && cb != nil {
 		cb(publicKey)
+		for _, p := range preds {
+			if p != publicKey {
+				cb(p)
+			}
+		}
 	}
 	return nil
 }
@@ -783,8 +1082,10 @@ func (pq *expirationTracker) track(publicKey string, hash *[sha256.Size]byte, th
 			exp = time.Now().Add(pq.ttl).UnixNano()
 		}
 	} else {
-		if g, err := jwt.DecodeGeneric(theJWT); err == nil {
-			exp = time.Unix(g.Expires, 0).UnixNano()
+		if ut, err := jwt.ParseGenericUnverified(theJWT); err == nil {
+			if gExp := ut.UnverifiedClaims().Claims().Expires; gExp != 0 {
+				exp = time.Unix(gExp, 0).UnixNano()
+			}
 		}
 		if exp == 0 {
 			exp = math.MaxInt64 // default to indefinite

@@ -7086,7 +7086,7 @@ func (o *consumer) stopWithFlags(dflag, sdflag, doSignal, advisory bool) error {
 		o.mu.RLock()
 		stream, consumer := o.stream, o.name
 		o.mu.RUnlock()
-		accDir := filepath.Join(js.config.StoreDir, a.GetName())
+		accDir := js.srv.jsAccountStoreDirByName(js.config.StoreDir, a.GetName())
 		consumersDir := filepath.Join(accDir, streamsDir, stream, consumerDir)
 		os.RemoveAll(filepath.Join(consumersDir, consumer))
 	}

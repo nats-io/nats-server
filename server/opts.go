@@ -437,93 +437,97 @@ type Options struct {
 	TraceVerbose    bool   `json:"-"`
 
 	// TraceHeaders if true will only trace message headers, not the payload.
-	TraceHeaders               bool          `json:"-"`
-	NoLog                      bool          `json:"-"`
-	NoSigs                     bool          `json:"-"`
-	NoSublistCache             bool          `json:"-"`
-	NoHeaderSupport            bool          `json:"-"`
-	DisableShortFirstPing      bool          `json:"-"`
-	Logtime                    bool          `json:"-"`
-	LogtimeUTC                 bool          `json:"-"`
-	MaxConn                    int           `json:"max_connections"`
-	MaxSubs                    int           `json:"max_subscriptions,omitempty"`
-	MaxSubTokens               uint8         `json:"-"`
-	Nkeys                      []*NkeyUser   `json:"-"`
-	Users                      []*User       `json:"-"`
-	Accounts                   []*Account    `json:"-"`
-	NoAuthUser                 string        `json:"-"`
-	DefaultSentinel            string        `json:"-"`
-	SystemAccount              string        `json:"-"`
-	NoSystemAccount            bool          `json:"-"`
-	Username                   string        `json:"-"`
-	Password                   string        `json:"-"`
-	ProxyRequired              bool          `json:"-"`
-	ProxyProtocol              bool          `json:"-"`
-	Authorization              string        `json:"-"`
-	AuthCallout                *AuthCallout  `json:"-"`
-	PingInterval               time.Duration `json:"ping_interval"`
-	MaxPingsOut                int           `json:"ping_max"`
-	HTTPHost                   string        `json:"http_host"`
-	HTTPPort                   int           `json:"http_port"`
-	HTTPBasePath               string        `json:"http_base_path"`
-	HTTPSPort                  int           `json:"https_port"`
-	AuthTimeout                float64       `json:"auth_timeout"`
-	MaxControlLine             int32         `json:"max_control_line"`
-	MaxPayload                 int32         `json:"max_payload"`
-	MaxPending                 int64         `json:"max_pending"`
-	NoFastProducerStall        bool          `json:"-"`
-	Cluster                    ClusterOpts   `json:"cluster,omitempty"`
-	Gateway                    GatewayOpts   `json:"gateway,omitempty"`
-	LeafNode                   LeafNodeOpts  `json:"leaf,omitempty"`
-	JetStream                  bool          `json:"jetstream"`
-	NoJetStreamStrict          bool          `json:"-"` // Strict by default.
-	JetStreamMaxMemory         int64         `json:"-"`
-	JetStreamMaxStore          int64         `json:"-"`
-	JetStreamDomain            string        `json:"-"`
-	JetStreamExtHint           string        `json:"-"`
-	JetStreamKey               string        `json:"-"`
-	JetStreamOldKey            string        `json:"-"`
-	JetStreamCipher            StoreCipher   `json:"-"`
-	JetStreamUniqueTag         string
-	JetStreamLimits            JSLimitOpts
-	JetStreamTpm               JSTpmOpts
-	JetStreamMaxCatchup        int64
-	JetStreamRequestQueueLimit int64
-	JetStreamInfoQueueLimit    int64
-	JetStreamMetaCompact       uint64
-	JetStreamMetaCompactSize   uint64
-	JetStreamMetaCompactSync   bool
-	JetStreamConcurrentIOs     int
-	StreamMaxBufferedMsgs      int               `json:"-"`
-	StreamMaxBufferedSize      int64             `json:"-"`
-	StoreDir                   string            `json:"-"`
-	SyncInterval               time.Duration     `json:"-"`
-	SyncAlways                 bool              `json:"-"`
-	JsAccDefaultDomain         map[string]string `json:"-"` // account to domain name mapping
-	Websocket                  WebsocketOpts     `json:"-"`
-	MQTT                       MQTTOpts          `json:"-"`
-	ProfPort                   int               `json:"-"`
-	ProfBlockRate              int               `json:"-"`
-	PidFile                    string            `json:"-"`
-	PortsFileDir               string            `json:"-"`
-	LogFile                    string            `json:"-"`
-	LogSizeLimit               int64             `json:"-"`
-	LogMaxFiles                int64             `json:"-"`
-	Syslog                     bool              `json:"-"`
-	RemoteSyslog               string            `json:"-"`
-	Routes                     []*url.URL        `json:"-"`
-	RoutesStr                  string            `json:"-"`
-	TLSTimeout                 float64           `json:"tls_timeout"`
-	TLS                        bool              `json:"-"`
-	TLSVerify                  bool              `json:"-"`
-	TLSVerifyOptional          bool              `json:"-"`
-	TLSMap                     bool              `json:"-"`
-	TLSCert                    string            `json:"-"`
-	TLSKey                     string            `json:"-"`
-	TLSCaCert                  string            `json:"-"`
-	TLSConfig                  *tls.Config       `json:"-"`
-	TLSPinnedCerts             PinnedCertSet     `json:"-"`
-	TLSRateLimit               int64             `json:"-"`
+	TraceHeaders                   bool          `json:"-"`
+	NoLog                          bool          `json:"-"`
+	NoSigs                         bool          `json:"-"`
+	NoSublistCache                 bool          `json:"-"`
+	NoHeaderSupport                bool          `json:"-"`
+	DisableShortFirstPing          bool          `json:"-"`
+	Logtime                        bool          `json:"-"`
+	LogtimeUTC                     bool          `json:"-"`
+	MaxConn                        int           `json:"max_connections"`
+	MaxSubs                        int           `json:"max_subscriptions,omitempty"`
+	MaxSubTokens                   uint8         `json:"-"`
+	Nkeys                          []*NkeyUser   `json:"-"`
+	Users                          []*User       `json:"-"`
+	Accounts                       []*Account    `json:"-"`
+	NoAuthUser                     string        `json:"-"`
+	DefaultSentinel                string        `json:"-"`
+	SystemAccount                  string        `json:"-"`
+	systemAccountPubKey            string        `json:"-"`
+	NoSystemAccount                bool          `json:"-"`
+	Username                       string        `json:"-"`
+	Password                       string        `json:"-"`
+	ProxyRequired                  bool          `json:"-"`
+	ProxyProtocol                  bool          `json:"-"`
+	Authorization                  string        `json:"-"`
+	AuthCallout                    *AuthCallout  `json:"-"`
+	PingInterval                   time.Duration `json:"ping_interval"`
+	MaxPingsOut                    int           `json:"ping_max"`
+	HTTPHost                       string        `json:"http_host"`
+	HTTPPort                       int           `json:"http_port"`
+	HTTPBasePath                   string        `json:"http_base_path"`
+	HTTPSPort                      int           `json:"https_port"`
+	AuthTimeout                    float64       `json:"auth_timeout"`
+	MaxControlLine                 int32         `json:"max_control_line"`
+	MaxConnectLine                 int32         `json:"max_connect_line"`
+	AllowedAlgorithms              []string      `json:"allowed_algorithms,omitempty"`
+	MaxPayload                     int32         `json:"max_payload"`
+	MaxPending                     int64         `json:"max_pending"`
+	NoFastProducerStall            bool          `json:"-"`
+	Cluster                        ClusterOpts   `json:"cluster,omitempty"`
+	Gateway                        GatewayOpts   `json:"gateway,omitempty"`
+	LeafNode                       LeafNodeOpts  `json:"leaf,omitempty"`
+	JetStream                      bool          `json:"jetstream"`
+	NoJetStreamStrict              bool          `json:"-"` // Strict by default.
+	JetStreamMaxMemory             int64         `json:"-"`
+	JetStreamMaxStore              int64         `json:"-"`
+	JetStreamDomain                string        `json:"-"`
+	JetStreamExtHint               string        `json:"-"`
+	JetStreamKey                   string        `json:"-"`
+	JetStreamOldKey                string        `json:"-"`
+	JetStreamCipher                StoreCipher   `json:"-"`
+	JetStreamUniqueTag             string
+	JetStreamLimits                JSLimitOpts
+	JetStreamTpm                   JSTpmOpts
+	JetStreamMaxCatchup            int64
+	JetStreamRequestQueueLimit     int64
+	JetStreamInfoQueueLimit        int64
+	JetStreamMetaCompact           uint64
+	JetStreamMetaCompactSize       uint64
+	JetStreamMetaCompactSync       bool
+	JetStreamConcurrentIOs         int
+	JetStreamMigrateRolledAccounts bool              `json:"-"`
+	StreamMaxBufferedMsgs          int               `json:"-"`
+	StreamMaxBufferedSize          int64             `json:"-"`
+	StoreDir                       string            `json:"-"`
+	SyncInterval                   time.Duration     `json:"-"`
+	SyncAlways                     bool              `json:"-"`
+	JsAccDefaultDomain             map[string]string `json:"-"` // account to domain name mapping
+	Websocket                      WebsocketOpts     `json:"-"`
+	MQTT                           MQTTOpts          `json:"-"`
+	ProfPort                       int               `json:"-"`
+	ProfBlockRate                  int               `json:"-"`
+	PidFile                        string            `json:"-"`
+	PortsFileDir                   string            `json:"-"`
+	LogFile                        string            `json:"-"`
+	LogSizeLimit                   int64             `json:"-"`
+	LogMaxFiles                    int64             `json:"-"`
+	Syslog                         bool              `json:"-"`
+	RemoteSyslog                   string            `json:"-"`
+	Routes                         []*url.URL        `json:"-"`
+	RoutesStr                      string            `json:"-"`
+	TLSTimeout                     float64           `json:"tls_timeout"`
+	TLS                            bool              `json:"-"`
+	TLSVerify                      bool              `json:"-"`
+	TLSVerifyOptional              bool              `json:"-"`
+	TLSMap                         bool              `json:"-"`
+	TLSCert                        string            `json:"-"`
+	TLSKey                         string            `json:"-"`
+	TLSCaCert                      string            `json:"-"`
+	TLSConfig                      *tls.Config       `json:"-"`
+	TLSPinnedCerts                 PinnedCertSet     `json:"-"`
+	TLSRateLimit                   int64             `json:"-"`
 	// When set to true, the server will perform the TLS handshake before
 	// sending the INFO protocol. For clients that are not configured
 	// with a similar option, their connection will fail with some sort
@@ -867,6 +871,9 @@ func (o *Options) Clone() *Options {
 		for i, g := range o.Gateway.Gateways {
 			clone.Gateway.Gateways[i] = g.clone()
 		}
+	}
+	if len(o.AllowedAlgorithms) > 0 {
+		clone.AllowedAlgorithms = append([]string(nil), o.AllowedAlgorithms...)
 	}
 	// FIXME(dlc) - clone leaf node stuff.
 	return clone
@@ -1380,6 +1387,33 @@ func (o *Options) processConfigFileLine(k string, v any, errors *[]error, warnin
 			return
 		}
 		o.MaxControlLine = int32(v.(int64))
+	case "max_connect_line":
+		if v.(int64) < 0 {
+			err := &configErr{tk, fmt.Sprintf("%s value cannot be negative", k)}
+			*errors = append(*errors, err)
+			return
+		}
+		if v.(int64) > 1<<31-1 {
+			err := &configErr{tk, fmt.Sprintf("%s value is too big", k)}
+			*errors = append(*errors, err)
+			return
+		}
+		o.MaxConnectLine = int32(v.(int64))
+	case "allowed_algorithms":
+		algs, err := parseStringArray("allowed_algorithms", tk, &lt, v, errors)
+		if err != nil {
+			return
+		}
+		if len(algs) == 0 {
+			*errors = append(*errors, &configErr{tk, "allowed_algorithms cannot be empty"})
+			return
+		}
+		for _, alg := range algs {
+			if !jwt.IsAllowedAlgorithm(alg) {
+				*errors = append(*errors, &configErr{tk, fmt.Sprintf("unsupported algorithm %q in allowed_algorithms", alg)})
+			}
+		}
+		o.AllowedAlgorithms = algs
 	case "max_payload":
 		if v.(int64) > 1<<31-1 {
 			err := &configErr{tk, fmt.Sprintf("%s value is too big", k)}
@@ -1745,11 +1779,17 @@ func (o *Options) processConfigFileLine(k string, v any, errors *[]error, warnin
 				continue
 			} else {
 				// Make sure this is a valid account JWT, that is a config error.
-				// We will warn of expirations, etc later.
-				if _, err := jwt.DecodeAccountClaims(jwtstr); err != nil {
+				// Full operator signature verification runs once options are complete.
+				if ut, err := jwt.ParseUnverified(jwtstr); err != nil || ut.Type() != jwt.AccountClaim {
 					err := &configErr{tk, "invalid account JWT"}
 					*errors = append(*errors, err)
 					continue
+				} else if !nkeys.Algorithm(ut.Issuer()).IsPostQuantum() {
+					if _, err := ut.Verify(nil); err != nil {
+						err := &configErr{tk, "invalid account JWT"}
+						*errors = append(*errors, err)
+						continue
+					}
 				}
 				o.resolverPreloads[key] = jwtstr
 			}
@@ -2818,6 +2858,12 @@ func parseJetStream(v any, opts *Options, errors *[]error, warnings *[]error) er
 					return &configErr{tk, fmt.Sprintf("Expected a parseable size for %q, got %v", mk, mv)}
 				}
 				opts.StreamMaxBufferedMsgs = int(mlen)
+			case "migrate_rolled_accounts":
+				migrate, ok := mv.(bool)
+				if !ok {
+					return &configErr{tk, fmt.Sprintf("Expected 'true' or 'false' for bool value, got '%s'", mv)}
+				}
+				opts.JetStreamMigrateRolledAccounts = migrate
 			case "request_queue_limit":
 				lim, ok := mv.(int64)
 				if !ok {
@@ -3210,7 +3256,7 @@ func parseRemoteLeafNodes(v any, errors *[]error, warnings *[]error) ([]*RemoteL
 				remote.Credentials = p
 			case "nkey", "seed":
 				nk := v.(string)
-				if pb, _, err := nkeys.DecodeSeed([]byte(nk)); err != nil || pb != nkeys.PrefixByteUser {
+				if pb, _, _, err := nkeys.DecodeSeed([]byte(nk)); err != nil || pb != nkeys.PrefixByteUser {
 					err := &configErr{tk, fmt.Sprintf("Remote leafnode nkey is not a valid seed: %q", v)}
 					*errors = append(*errors, err)
 					continue
@@ -6275,6 +6321,9 @@ func setBaselineOptions(opts *Options) {
 
 	if opts.MaxControlLine == 0 {
 		opts.MaxControlLine = MAX_CONTROL_LINE_SIZE
+	}
+	if opts.MaxConnectLine <= 0 {
+		opts.MaxConnectLine = max(MAX_CONNECT_LINE_SIZE, opts.MaxControlLine)
 	}
 	if opts.MaxPayload == 0 {
 		opts.MaxPayload = MAX_PAYLOAD_SIZE
