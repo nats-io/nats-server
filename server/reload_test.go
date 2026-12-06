@@ -645,7 +645,7 @@ func TestConfigReloadRotateTLSMultiCert(t *testing.T) {
 }
 
 func TestConfigReloadTrustedOperatorAndTrustedKeysUnsupported(t *testing.T) {
-	kp, _ := nkeys.CreateAccount()
+	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	aPub, _ := kp.PublicKey()
 	claim := jwt.NewAccountClaims(aPub)
 	aJwt, err := claim.Encode(oKp)
@@ -716,7 +716,7 @@ func TestConfigReloadDefaultSentinel(t *testing.T) {
 	preloadConfig, err := json.MarshalIndent(preload, "", " ")
 	require_NoError(t, err)
 
-	uKP, err := nkeys.CreateUser()
+	uKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, aKP.Algorithm())
 	require_NoError(t, err)
 	uPub, err := uKP.PublicKey()
 	require_NoError(t, err)
@@ -4534,7 +4534,7 @@ func TestConfigReloadAuthDoesNotBreakRouteInterest(t *testing.T) {
 
 func TestConfigReloadAccountResolverTLSConfig(t *testing.T) {
 	kp, _ := nkeys.FromSeed(oSeed)
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, kp.Algorithm())
 	apub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(apub)
 	ajwt, err := nac.Encode(kp)
@@ -7759,7 +7759,7 @@ func TestConfigReloadDoesNotDisconnectJWTClientSendingNkey(t *testing.T) {
 	preloadConfig, err := json.MarshalIndent(preload, "", " ")
 	require_NoError(t, err)
 
-	uKP, err := nkeys.CreateUser()
+	uKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, aKP.Algorithm())
 	require_NoError(t, err)
 	uPub, err := uKP.PublicKey()
 	require_NoError(t, err)

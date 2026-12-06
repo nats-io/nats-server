@@ -13768,11 +13768,11 @@ func TestLeafNodeNoAccPanicOnLeafSubBeforeConnectOperatorMode(t *testing.T) {
 	// Setup operator JWT-based server with leafnode port.
 	// This confirms that even with full operator/JWT auth configured,
 	// a raw TCP connection can bypass auth and trigger the panic.
-	sysAcc, _ := nkeys.CreateAccount()
-	sysAccPub, _ := sysAcc.PublicKey()
-
 	okp, _ := nkeys.FromSeed(oSeed)
 	opub, _ := okp.PublicKey()
+
+	sysAcc, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
+	sysAccPub, _ := sysAcc.PublicKey()
 
 	// Create operator claim with system account.
 	oc := jwt.NewOperatorClaims(opub)

@@ -750,7 +750,7 @@ func TestReload(t *testing.T) {
 		t.Helper()
 		accKey, err := nkeys.CreateAccount()
 		require_NoError(t, err)
-		pKey, err := accKey.PublicKey()
+		pKey, err := accKey.ID()
 		require_NoError(t, err)
 		pubKey, err := accKey.PublicKey()
 		require_NoError(t, err)

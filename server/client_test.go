@@ -4372,7 +4372,7 @@ func TestInProcessAllowedConnectionType(t *testing.T) {
 
 			buildMemAccResolver(s)
 
-			kp, _ := nkeys.CreateAccount()
+			kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 			aPub, _ := kp.PublicKey()
 			claim := jwt.NewAccountClaims(aPub)
 			aJwt, err := claim.Encode(oKp)

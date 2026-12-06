@@ -559,7 +559,7 @@ func TestAuthCalloutMQTTJwtPassedInConnectOptions(t *testing.T) {
 		}
 	`, storeDir)
 
-	ukp, err := nkeys.CreateUser()
+	ukp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	upub, err := ukp.PublicKey()
 	require_NoError(t, err)
@@ -1253,7 +1253,7 @@ func TestAuthCalloutVerifiedUserCalloutsWithSig(t *testing.T) {
 // For creating the authorized users in operator mode.
 func createAuthServiceUser(t *testing.T, accKp nkeys.KeyPair) (pub, creds string) {
 	t.Helper()
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, accKp.Algorithm())
 	seed, _ := ukp.Seed()
 	upub, _ := ukp.PublicKey()
 	uclaim := newJWTTestUserClaims()
@@ -1277,7 +1277,7 @@ func createBasicAccountLeaf(t *testing.T, accKp nkeys.KeyPair) (creds string) {
 
 func createBasicAccountBearer(t *testing.T, accKp nkeys.KeyPair) string {
 	t.Helper()
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, accKp.Algorithm())
 	upub, _ := ukp.PublicKey()
 	uclaim := newJWTTestUserClaims()
 	uclaim.Name = "default_sentinel"
@@ -1297,7 +1297,7 @@ func createBasicAccountBearer(t *testing.T, accKp nkeys.KeyPair) string {
 
 func createBasicAccount(t *testing.T, name string, accKp nkeys.KeyPair, addDeny bool) (creds string) {
 	t.Helper()
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, accKp.Algorithm())
 	seed, _ := ukp.Seed()
 	upub, _ := ukp.PublicKey()
 	uclaim := newJWTTestUserClaims()
@@ -1318,7 +1318,7 @@ func createBasicAccount(t *testing.T, name string, accKp nkeys.KeyPair, addDeny 
 
 func createScopedUser(t *testing.T, accKp nkeys.KeyPair, sk nkeys.KeyPair) (creds string) {
 	t.Helper()
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, sk.Algorithm())
 	seed, _ := ukp.Seed()
 	upub, _ := ukp.PublicKey()
 	uclaim := newJWTTestUserClaims()
@@ -2712,7 +2712,7 @@ func TestAuthCalloutOperatorModeAuthUserNkeyInjectionDoesNotSkipCallout(t *testi
 	defer ac.Cleanup()
 
 	// An ordinary user in the AUTH account, which must go through the callout.
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 	upubOrdinary, _ := ukp.PublicKey()
 	uclaim := newJWTTestUserClaims()
 	uclaim.Name = "ordinary"
@@ -3152,7 +3152,7 @@ func TestAuthCalloutBadUser(t *testing.T) {
 
 	handler := func(m *nats.Msg) {
 		_, si, _, _, _ := decodeAuthRequest(t, m.Data)
-		kp, err := nkeys.CreateUser()
+		kp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 		require_NoError(t, err)
 		upk, err := kp.PublicKey()
 		require_NoError(t, err)
@@ -4433,7 +4433,7 @@ func TestAuthCalloutLeafNodeOperatorModeMismatchedCreds(t *testing.T) {
 	ukp1, _ := nkeys.CreateUser()
 	seed1, _ := ukp1.Seed()
 
-	ukp2, _ := nkeys.CreateUser()
+	ukp2, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, ckp.Algorithm())
 	upub2, _ := ukp2.PublicKey()
 
 	// Create JWT for user2 but pair with seed from user1.

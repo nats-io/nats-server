@@ -103,7 +103,7 @@ func TestJetStreamJWTLimits(t *testing.T) {
 	// limits exceeding actual configured value of DiskStorage
 	limitsExceeded := jwt.JetStreamLimits{MemoryStorage: 8192 * 1024, DiskStorage: 16384 * 1024, Streams: 5, Consumer: 6}
 	// create account using jetstream with both limits
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	aPub, _ := akp.PublicKey()
 	claim := jwt.NewAccountClaims(aPub)
 	claim.Limits.JetStreamLimits = limits1
@@ -119,7 +119,7 @@ func TestJetStreamJWTLimits(t *testing.T) {
 	aJwt4, err := claim.Encode(oKp)
 	require_NoError(t, err)
 	// account user
-	uKp, _ := nkeys.CreateUser()
+	uKp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 	uSeed, _ := uKp.Seed()
 	uclaim = newJWTTestUserClaims()
 	uclaim.Subject, _ = uKp.PublicKey()
@@ -214,7 +214,7 @@ func TestJetStreamJWTDisallowBearer(t *testing.T) {
 	sysJwt := encodeClaim(t, jwt.NewAccountClaims(syspub), syspub)
 	sysCreds := newUser(t, sysKp)
 
-	accKp, err := nkeys.CreateAccount()
+	accKp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	require_NoError(t, err)
 	accIdPub, err := accKp.PublicKey()
 	require_NoError(t, err)
@@ -2182,7 +2182,7 @@ func TestJetStreamJWTUpdateWithPreExistingStream(t *testing.T) {
 		}
 	}
 	createUserCreds := func(akp nkeys.KeyPair) string {
-		uKp1, _ := nkeys.CreateUser()
+		uKp1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 		uSeed1, _ := uKp1.Seed()
 		uclaim := newJWTTestUserClaims()
 		uclaim.Subject, _ = uKp1.PublicKey()
@@ -2191,9 +2191,9 @@ func TestJetStreamJWTUpdateWithPreExistingStream(t *testing.T) {
 		return genCredsFile(t, userJwt1, uSeed1)
 	}
 	// Create system account.
-	sysKp, _ := nkeys.CreateAccount()
+	sysKp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	sysPub, _ := sysKp.PublicKey()
-	sysUKp, _ := nkeys.CreateUser()
+	sysUKp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, sysKp.Algorithm())
 	sysUSeed, _ := sysUKp.Seed()
 	uclaim := newJWTTestUserClaims()
 	uclaim.Subject, _ = sysUKp.PublicKey()
@@ -2202,13 +2202,13 @@ func TestJetStreamJWTUpdateWithPreExistingStream(t *testing.T) {
 	sysKp.Seed()
 	sysCreds := genCredsFile(t, sysUserJwt, sysUSeed)
 	// Create exporting account.
-	akpE, _ := nkeys.CreateAccount()
+	akpE, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	aPubE, _ := akpE.PublicKey()
 	claimE := jwt.NewAccountClaims(aPubE)
 	aJwtE, err := claimE.Encode(oKp)
 	require_NoError(t, err)
 	// Create importing account.
-	akpI, _ := nkeys.CreateAccount()
+	akpI, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	aPubI, _ := akpI.PublicKey()
 	claimI := jwt.NewAccountClaims(aPubI)
 	claimI.Limits.JetStreamLimits = jwt.JetStreamLimits{MemoryStorage: 1024 * 1024, DiskStorage: 1024 * 1024}
