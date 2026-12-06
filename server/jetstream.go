@@ -589,9 +589,12 @@ const jsWillExtend = "will_extend"
 // and extension is not manually disabled
 func (s *Server) canExtendOtherDomain() bool {
 	opts := s.getOpts()
-	sysAcc := s.SystemAccount().GetName()
+	sysAcc := s.SystemAccount()
+	if sysAcc == nil {
+		return false
+	}
 	for _, r := range opts.LeafNode.Remotes {
-		if r.LocalAccount == sysAcc {
+		if sysAcc.hasAccountID(r.LocalAccount) {
 			for _, denySub := range r.DenyImports {
 				if subjectIsSubsetMatch(denySub, raftAllSubj) {
 					return false

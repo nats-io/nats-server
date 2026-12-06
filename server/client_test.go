@@ -3124,6 +3124,7 @@ func TestClientApplyAccountLimitsSigningKeysRace(t *testing.T) {
 	require_NoError(t, err)
 
 	// The scope stored in the account's signing keys map.
+	sid, _ := skp.ID()
 	scope := jwt.NewUserScope()
 	scope.Key = spub
 	scope.Template.Limits.Payload = jwt.NoLimit
@@ -3132,7 +3133,7 @@ func TestClientApplyAccountLimitsSigningKeysRace(t *testing.T) {
 	acc := &Account{Name: apub, Issuer: apub}
 	acc.mpay = jwt.NoLimit
 	acc.msubs = jwt.NoLimit
-	acc.signingKeys = map[string]jwt.Scope{spub: scope}
+	acc.signingKeys = map[string]jwt.Scope{sid: scope}
 
 	srv := &Server{opts: &Options{}}
 	c := &client{srv: srv, acc: acc, kind: CLIENT}
@@ -3156,7 +3157,7 @@ func TestClientApplyAccountLimitsSigningKeysRace(t *testing.T) {
 		for range iters {
 			acc.mu.Lock()
 			acc.signingKeys = make(map[string]jwt.Scope)
-			acc.signingKeys[spub] = scope
+			acc.signingKeys[sid] = scope
 			acc.signingKeys[acc.Name] = nil
 			acc.mu.Unlock()
 		}

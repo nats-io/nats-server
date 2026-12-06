@@ -1315,7 +1315,7 @@ func (c *client) overMaxConnectLineLimit(arg []byte, mcl, mccl int32) error {
 	}
 	if int64(len(arg)) > effective {
 		err := NewErrorCtx(ErrMaxControlLine, "State %d, max_connect_line %d, Buffer len %d (snip: %s...)",
-			c.state, int(effective), len(c.argBuf), protoSnippet(0, MAX_CONTROL_LINE_SNIPPET_SIZE, arg))
+			c.state, effective, len(arg), protoSnippet(0, MAX_CONTROL_LINE_SNIPPET_SIZE, arg))
 		c.sendErr(err.Error())
 		c.closeConnection(MaxControlLineExceeded)
 		return err

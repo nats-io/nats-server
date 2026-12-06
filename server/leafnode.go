@@ -823,7 +823,7 @@ func connectToRemoteLeafNode(s *Server, remote *leafNodeCfg, firstConnect bool) 
 	dialer := s.leafNodeOpts.dialer
 	var isSysAcc bool
 	if s.eventsEnabled() {
-		isSysAcc = remote.LocalAccount == s.sys.account.Name
+		isSysAcc = s.sys.account.hasAccountID(remote.LocalAccount)
 	}
 	jetstreamMigrateDelay := remote.JetStreamClusterMigrateDelay
 	s.mu.RUnlock()

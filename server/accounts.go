@@ -4603,9 +4603,7 @@ type MemAccResolver struct {
 	resolverDefaultsOpsImpl
 }
 
-func (m *MemAccResolver) resolveLatest(name string) string {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+func (m *MemAccResolver) resolveLatestLocked(name string) string {
 	cur := name
 	for i := 0; i <= jwt.MaxPredecessorChain+1; i++ {
 		next, ok := m.bindings[cur]
@@ -4619,59 +4617,64 @@ func (m *MemAccResolver) resolveLatest(name string) string {
 
 // Fetch will fetch the account jwt claims from the internal sync.Map.
 func (m *MemAccResolver) Fetch(name string) (string, error) {
-	lookup := m.resolveLatest(name)
-	if j, ok := m.sm.Load(lookup); ok {
-		return j.(string), nil
+	name = normalizeDirStoreKey(name)
+	m.mu.RLock()
+	lookup := m.resolveLatestLocked(name)
+	j, ok := m.sm.Load(lookup)
+	if !ok && lookup != name {
+		j, ok = m.sm.Load(name)
 	}
-	if lookup != name {
-		if j, ok := m.sm.Load(name); ok {
-			return j.(string), nil
-		}
+	m.mu.RUnlock()
+	if ok {
+		return j.(string), nil
 	}
 	return _EMPTY_, ErrMissingAccount
 }
 
 // Store will store the account jwt claims in the internal sync.Map.
 func (m *MemAccResolver) Store(name, claimJWT string) error {
+	name = normalizeDirStoreKey(name)
 	storeKey := name
+	var ac *jwt.AccountClaims
 	if ut, err := jwt.ParseUnverified(claimJWT); err == nil && ut.Type() == jwt.AccountClaim {
-		if ac, ok := ut.UnverifiedClaims().(*jwt.AccountClaims); ok {
-			if len(ac.Predecessors) > 0 {
-				if _, err := ac.VerifySuccessionChain(); err != nil {
+		if parsed, ok := ut.UnverifiedClaims().(*jwt.AccountClaims); ok {
+			if len(parsed.Predecessors) > 0 {
+				if _, err := parsed.VerifySuccessionChain(); err != nil {
 					return fmt.Errorf("invalid account succession chain: %w", err)
 				}
 			}
-			m.mu.Lock()
-			if existing, rolled := m.bindings[ac.Subject]; rolled && existing != _EMPTY_ && existing != ac.Subject {
-				m.mu.Unlock()
-				return fmt.Errorf("account %q already rolled over to %q, cannot revert", ac.Subject, existing)
-			}
-			if len(ac.Predecessors) > 0 {
-				for i, p := range ac.Predecessors {
-					nextID := ac.Subject
-					if i+1 < len(ac.Predecessors) {
-						nextID = ac.Predecessors[i+1].Account
-					}
-					if existing, exists := m.bindings[p.Account]; exists && existing != nextID {
-						m.mu.Unlock()
-						return fmt.Errorf("predecessor account %q already bound to %q, cannot rebind to %q", p.Account, existing, nextID)
-					}
+			ac = parsed
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if ac != nil {
+		if existing, rolled := m.bindings[ac.Subject]; rolled && existing != _EMPTY_ && existing != ac.Subject {
+			return fmt.Errorf("account %q already rolled over to %q, cannot revert", ac.Subject, existing)
+		}
+		if len(ac.Predecessors) > 0 {
+			for i, p := range ac.Predecessors {
+				nextID := ac.Subject
+				if i+1 < len(ac.Predecessors) {
+					nextID = ac.Predecessors[i+1].Account
 				}
-				if m.bindings == nil {
-					m.bindings = make(map[string]string)
-				}
-				for i, p := range ac.Predecessors {
-					nextID := ac.Subject
-					if i+1 < len(ac.Predecessors) {
-						nextID = ac.Predecessors[i+1].Account
-					}
-					m.bindings[p.Account] = nextID
+				if existing, exists := m.bindings[p.Account]; exists && existing != nextID {
+					return fmt.Errorf("predecessor account %q already bound to %q, cannot rebind to %q", p.Account, existing, nextID)
 				}
 			}
-			m.mu.Unlock()
-			if ac.Subject != _EMPTY_ && ac.HasAccountID(name) {
-				storeKey = ac.Subject
+			if m.bindings == nil {
+				m.bindings = make(map[string]string)
 			}
+			for i, p := range ac.Predecessors {
+				nextID := ac.Subject
+				if i+1 < len(ac.Predecessors) {
+					nextID = ac.Predecessors[i+1].Account
+				}
+				m.bindings[p.Account] = nextID
+			}
+		}
+		if ac.Subject != _EMPTY_ && ac.HasAccountID(name) {
+			storeKey = ac.Subject
 		}
 	}
 	m.sm.Store(storeKey, claimJWT)

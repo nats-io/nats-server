@@ -1625,6 +1625,10 @@ func (s *Server) configureResolver() error {
 				}
 				ac, _ := ut.UnverifiedClaims().(*jwt.AccountClaims)
 				if _, err := ut.Verify(s.resolveOperatorKey, s.verifyOptions()...); err != nil {
+					if errors.Is(err, jwt.ErrAlgorithmNotAllowed) {
+						s.Warnf("Preloaded account [%s] rejected by allowed_algorithms: %v", k, err)
+						continue
+					}
 					if !errors.Is(err, jwt.ErrUnknownIssuer) || (ac != nil && len(ac.Predecessors) > 0) {
 						return fmt.Errorf("preload account error for %q: %v", k, err)
 					}

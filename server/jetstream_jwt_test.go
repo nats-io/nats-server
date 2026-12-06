@@ -2299,7 +2299,7 @@ func TestJetStreamAccountResolverNoFetchIfNotMember(t *testing.T) {
 	sysClaim.Name = "SYS"
 	sysJwt := encodeClaim(t, sysClaim, spub)
 	kp, _ := nkeys.CreateAccount()
-	aPub, _ := kp.PublicKey()
+	aPub, _ := kp.ID()
 
 	templ := `
 	listen: 127.0.0.1:-1
@@ -2987,10 +2987,14 @@ func TestJetStreamJWTPQSystemAccountNoAutoMigrateAndManualMove(t *testing.T) {
 
 	storeDirs := []string{t.TempDir(), t.TempDir(), t.TempDir()}
 	routePorts := make([]int, 3)
+	listeners := make([]net.Listener, 3)
 	for i := range 3 {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
 		require_NoError(t, err)
+		listeners[i] = l
 		routePorts[i] = l.Addr().(*net.TCPAddr).Port
+	}
+	for _, l := range listeners {
 		l.Close()
 	}
 	routes := fmt.Sprintf("nats://127.0.0.1:%d, nats://127.0.0.1:%d, nats://127.0.0.1:%d",
@@ -3020,7 +3024,9 @@ func TestJetStreamJWTPQSystemAccountNoAutoMigrateAndManualMove(t *testing.T) {
 				}
 			`, i+1, opJWT, sysID, preload, routePorts[i], routes, storeDirs[i], migrate)))
 			t.Cleanup(func() { removeFile(t, conf) })
-			servers[i] = RunServer(LoadConfig(conf))
+			srv := RunServer(LoadConfig(conf))
+			t.Cleanup(srv.Shutdown)
+			servers[i] = srv
 		}
 		checkClusterFormed(t, servers...)
 		checkFor(t, 10*time.Second, 100*time.Millisecond, func() error {
@@ -3059,13 +3065,57 @@ func TestJetStreamJWTPQSystemAccountNoAutoMigrateAndManualMove(t *testing.T) {
 		})
 	}
 
+	waitForAccountJS := func(servers []*Server, accName string) {
+		t.Helper()
+		checkFor(t, 10*time.Second, 50*time.Millisecond, func() error {
+			for _, srv := range servers {
+				acc, err := srv.LookupAccount(accName)
+				if err != nil {
+					return err
+				}
+				if !acc.JetStreamEnabled() {
+					return errors.New("waiting for JetStream enabled on account")
+				}
+			}
+			return nil
+		})
+	}
+
+	waitForStreamSynced := func(servers []*Server, accName, stream string, expectedMsgs uint64) {
+		t.Helper()
+		checkFor(t, 10*time.Second, 50*time.Millisecond, func() error {
+			for _, srv := range servers {
+				if !srv.JetStreamIsStreamCurrent(accName, stream) {
+					return errors.New("waiting for stream replica to be current")
+				}
+				acc, err := srv.LookupAccount(accName)
+				if err != nil {
+					return err
+				}
+				mset, err := acc.lookupStream(stream)
+				if err != nil {
+					return err
+				}
+				if state := mset.state(); state.Msgs < expectedMsgs {
+					return fmt.Errorf("server %s has %d msgs, want %d", srv.Name(), state.Msgs, expectedMsgs)
+				}
+			}
+			return nil
+		})
+	}
+
 	// Phase 1: Boot cluster with classical system & user accounts and create a replicated stream.
 	preloadOld := fmt.Sprintf("%s: %s\n%s: %s", sysOldPub, sysJWTOld, accOldPub, accJWTOld)
 	servers := startCluster(opJWTOld, sysOldPub, preloadOld, false)
+	waitForAccountJS(servers, accOldPub)
 	ncOld, err := nats.Connect(servers[0].ClientURL(), nats.UserCredentials(uOldFile))
 	require_NoError(t, err)
 	jsOld, err := ncOld.JetStream()
 	require_NoError(t, err)
+	checkFor(t, 10*time.Second, 50*time.Millisecond, func() error {
+		_, err := jsOld.AccountInfo()
+		return err
+	})
 	_, err = jsOld.AddStream(&nats.StreamConfig{
 		Name:     "SYSROLL",
 		Subjects: []string{"sysroll.>"},
@@ -3075,6 +3125,7 @@ func TestJetStreamJWTPQSystemAccountNoAutoMigrateAndManualMove(t *testing.T) {
 	require_NoError(t, err)
 	_, err = jsOld.Publish("sysroll.1", []byte("before-sys-rollover"))
 	require_NoError(t, err)
+	waitForStreamSynced(servers, accOldPub, "SYSROLL", 1)
 	ncOld.Close()
 	stopCluster(servers)
 
@@ -3082,7 +3133,9 @@ func TestJetStreamJWTPQSystemAccountNoAutoMigrateAndManualMove(t *testing.T) {
 	// Regular account must migrate to jetstream/<accNewID>, while system account MUST NOT auto-migrate.
 	preloadNew := fmt.Sprintf("%s: %s\n%s: %s", sysNewID, sysJWTNew, accNewID, accJWTNew)
 	servers = startCluster(opJWTNew, sysNewID, preloadNew, true)
+	waitForAccountJS(servers, accNewID)
 	waitForStreamLeader(servers, accNewID, "SYSROLL")
+	waitForStreamSynced(servers, accNewID, "SYSROLL", 1)
 	ncNew, err := nats.Connect(servers[0].ClientURL(), nats.UserCredentials(uNewFile))
 	require_NoError(t, err)
 	jsNew, err := ncNew.JetStream()
@@ -3116,6 +3169,7 @@ func TestJetStreamJWTPQSystemAccountNoAutoMigrateAndManualMove(t *testing.T) {
 	}
 	servers = startCluster(opJWTNew, sysNewID, preloadNew, false)
 	defer stopCluster(servers)
+	waitForAccountJS(servers, accNewID)
 	waitForStreamLeader(servers, accNewID, "SYSROLL")
 
 	ncMoved, err := nats.Connect(servers[0].ClientURL(), nats.UserCredentials(uNewFile))

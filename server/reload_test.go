@@ -8394,11 +8394,14 @@ func TestReloadPQAllowedAlgorithmsAndMaxConnectLine(t *testing.T) {
 	require_NoError(t, s.Reload())
 	require_Equal(t, s.getOpts().MaxConnectLine, int32(131072))
 
-	// Live Ed25519 connection must be evicted by reload.
+	// Live Ed25519 connection must be evicted by reload (not a read timeout).
 	cLiveEd.SetReadDeadline(time.Now().Add(2 * time.Second))
 	buf := make([]byte, 128)
 	_, readErr := cLiveEd.Read(buf)
 	require_Error(t, readErr)
+	if ne, ok := readErr.(net.Error); ok && ne.Timeout() {
+		t.Fatalf("expected live Ed25519 connection to be closed on reload, got read timeout: %v", readErr)
+	}
 
 	// Cached account signed by now-disallowed Ed25519 operator key is no longer trusted.
 	require_False(t, s.isTrustedIssuer(opEdPub))

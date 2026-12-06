@@ -1303,12 +1303,13 @@ func (s *Server) JetStreamIsStreamCurrent(account, stream string) bool {
 		// Non-clustered mode
 		return true
 	}
-	acc, err := s.LookupAccount(account)
-	if err != nil {
-		return false
+	accName := account
+	acc, _ := s.loadAccount(account)
+	if acc != nil {
+		accName = acc.Name
 	}
 	js.mu.RLock()
-	node, needsNode, ok := cc.streamGroupNode(acc.Name, stream)
+	node, needsNode, ok := cc.streamGroupNode(accName, stream)
 	js.mu.RUnlock()
 	if !ok || (needsNode && node == nil) {
 		return false
@@ -1317,6 +1318,13 @@ func (s *Server) JetStreamIsStreamCurrent(account, stream string) bool {
 		return false
 	}
 
+	if acc == nil {
+		var err error
+		acc, err = s.LookupAccount(account)
+		if err != nil {
+			return false
+		}
+	}
 	mset, err := acc.lookupStream(stream)
 	if err != nil {
 		return false

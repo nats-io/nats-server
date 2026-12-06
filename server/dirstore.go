@@ -317,8 +317,8 @@ func (store *DirJWTStore) packWalk(maxJWTs int, tombstones bool, cb func(partial
 					return nil // only include indexed files
 				}
 			}
-			store.Unlock()
 			jwtBytes, err := os.ReadFile(path)
+			store.Unlock()
 			if err != nil {
 				return err
 			}
@@ -398,16 +398,17 @@ func (store *DirJWTStore) Reload() error {
 	idx := exp.idx
 	changed := store.changed
 	isCache := store.expiration.evictOnLimit
+	// Reload persisted rollover bindings before resetting the live index so a
+	// corrupt or unreadable binding file never clears a healthy index.
+	if err := store.loadRolloverBindingsLocked(); err != nil {
+		store.Unlock()
+		return err
+	}
 	// clear out indexing data structures
 	exp.heap = make([]*jwtItem, 0, len(exp.heap))
 	exp.idx = make(map[string]*list.Element)
 	exp.lru = list.New()
 	exp.hash = [sha256.Size]byte{}
-	// Reload persisted rollover bindings from disk as well.
-	if err := store.loadRolloverBindingsLocked(); err != nil {
-		store.Unlock()
-		return err
-	}
 	store.Unlock()
 	return filepath.Walk(store.directory, func(path string, info os.FileInfo, err error) error {
 		if strings.HasSuffix(path, fileExtension) {
@@ -851,12 +852,29 @@ func (store *DirJWTStore) verifyAndNormalizeKey(publicKey, theJWT string) (strin
 func (store *DirJWTStore) writeAndRecordRolloverLocked(path, publicKey, theJWT string, links []rolloverLink) (bool, []string, error) {
 	var prevData []byte
 	var prevExists bool
+	var evictedKey, evictedPath string
+	var evictedData []byte
 	if len(links) > 0 {
 		if data, rerr := os.ReadFile(path); rerr == nil {
 			prevData = data
 			prevExists = true
 		} else if !os.IsNotExist(rerr) {
 			return false, nil, rerr
+		}
+		// If store.write will evict an LRU victim on add, snapshot it so we can
+		// restore it if binding persistence fails.
+		if store.expiration != nil && store.expiration.evictOnLimit {
+			if _, ok := store.expiration.idx[publicKey]; !ok && int64(store.expiration.Len()) >= store.expiration.limit {
+				if front := store.expiration.lru.Front(); front != nil {
+					victim := front.Value.(*jwtItem)
+					vp := store.pathForKey(victim.publicKey)
+					if vp != _EMPTY_ {
+						if vd, verr := os.ReadFile(vp); verr == nil {
+							evictedKey, evictedPath, evictedData = victim.publicKey, vp, vd
+						}
+					}
+				}
+			}
 		}
 	}
 	changed, err := store.write(path, publicKey, theJWT)
@@ -878,6 +896,12 @@ func (store *DirJWTStore) writeAndRecordRolloverLocked(path, publicKey, theJWT s
 			_ = os.Remove(path)
 			if store.expiration != nil {
 				store.expiration.unTrack(publicKey)
+			}
+		}
+		if evictedKey != _EMPTY_ {
+			if os.WriteFile(evictedPath, evictedData, defaultFilePerms) == nil && store.expiration != nil {
+				h := sha256.Sum256(evictedData)
+				store.expiration.track(evictedKey, &h, string(evictedData))
 			}
 		}
 		return false, nil, err

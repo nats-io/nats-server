@@ -937,9 +937,8 @@ func (s *Server) sendStatsz(subj string) {
 		// If we are here we have no clustering or gateways and are not a leafnode hub.
 		// Check for leafnode remotes that connect the system account.
 		if len(opts.LeafNode.Remotes) > 0 {
-			sysAcc := s.sys.account.GetName()
 			for _, r := range opts.LeafNode.Remotes {
-				if r.LocalAccount == sysAcc {
+				if s.sys.account.hasAccountID(r.LocalAccount) {
 					return false
 				}
 			}

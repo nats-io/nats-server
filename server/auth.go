@@ -1280,6 +1280,9 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options) (au
 				c.Debugf("Signature not verified")
 				return false
 			}
+			c.mu.Lock()
+			c.pubKey = canonicalKeyID(c.opts.Nkey)
+			c.mu.Unlock()
 		}
 		if regErr = c.RegisterNkeyUser(nkey); regErr != nil {
 			return false
@@ -1709,6 +1712,9 @@ func (s *Server) isLeafNodeAuthorized(c *client) bool {
 			c.Debugf("Signature not verified")
 			return false
 		}
+		c.mu.Lock()
+		c.pubKey = canonicalKeyID(c.opts.Nkey)
+		c.mu.Unlock()
 		return s.registerLeafWithAccount(c, opts.LeafNode.Account)
 	} else if len(opts.LeafNode.Users) > 0 {
 		if opts.LeafNode.TLSMap {

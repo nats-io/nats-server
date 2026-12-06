@@ -150,7 +150,7 @@ func runOperatorServer(t *testing.T) (*server.Server, *server.Options) {
 
 func publicKeyFromKeyPair(t *testing.T, pair nkeys.KeyPair) (pkey string) {
 	var err error
-	if pkey, err = pair.PublicKey(); err != nil {
+	if pkey, err = pair.ID(); err != nil {
 		t.Fatalf("Expected no error %v", err)
 	}
 	return
@@ -161,9 +161,10 @@ func createAccountForOperatorKey(t *testing.T, s *server.Server, seed []byte) nk
 	okp, _ := nkeys.FromSeed(seed)
 	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
 	pub, _ := akp.PublicKey()
+	id, _ := akp.ID()
 	nac := jwt.NewAccountClaims(pub)
 	jwt, _ := nac.Encode(okp)
-	if err := s.AccountResolver().Store(pub, jwt); err != nil {
+	if err := s.AccountResolver().Store(id, jwt); err != nil {
 		t.Fatalf("Account Resolver returned an error: %v", err)
 	}
 	return akp
@@ -172,9 +173,9 @@ func createAccountForOperatorKey(t *testing.T, s *server.Server, seed []byte) nk
 func createAccount(t *testing.T, s *server.Server) (acc *server.Account, akp nkeys.KeyPair) {
 	t.Helper()
 	akp = createAccountForOperatorKey(t, s, oSeed)
-	if pub, err := akp.PublicKey(); err != nil {
+	if id, err := akp.ID(); err != nil {
 		t.Fatalf("Expected this to pass, got %v", err)
-	} else if acc, err = s.LookupAccount(pub); err != nil {
+	} else if acc, err = s.LookupAccount(id); err != nil {
 		t.Fatalf("Error looking up account: %v", err)
 	}
 	return acc, akp
