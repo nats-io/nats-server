@@ -30080,3 +30080,78 @@ func TestJetStreamSealedWorkQueueAndInterestRetention(t *testing.T) {
 		})
 	}
 }
+
+func TestJetStreamSealedConcurrentAckCleanupAndSeal(t *testing.T) {
+	for _, rp := range []nats.RetentionPolicy{nats.WorkQueuePolicy, nats.InterestPolicy} {
+		t.Run(rp.String(), func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+
+			nc, js := jsClientConnect(t, s)
+			defer nc.Close()
+
+			cfg := &nats.StreamConfig{
+				Name:      "S_RACE",
+				Subjects:  []string{"r.>"},
+				Storage:   nats.MemoryStorage,
+				Retention: rp,
+			}
+			_, err := js.AddStream(cfg)
+			require_NoError(t, err)
+
+			_, err = js.AddConsumer("S_RACE", &nats.ConsumerConfig{
+				Durable:   "c0",
+				AckPolicy: nats.AckExplicitPolicy,
+			})
+			require_NoError(t, err)
+
+			const total = 25
+			for i := 0; i < total; i++ {
+				_, err = js.Publish("r.x", []byte("m"))
+				require_NoError(t, err)
+			}
+
+			sub, err := js.PullSubscribe("r.>", "c0", nats.Bind("S_RACE", "c0"))
+			require_NoError(t, err)
+			msgs, err := sub.Fetch(total)
+			require_NoError(t, err)
+			require_Len(t, len(msgs), total)
+
+			mset, err := s.GlobalAccount().lookupStream("S_RACE")
+			require_NoError(t, err)
+
+			var wg sync.WaitGroup
+			wg.Add(3)
+			go func() {
+				defer wg.Done()
+				for _, m := range msgs {
+					_ = m.AckSync()
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				for i := 0; i < 10; i++ {
+					mset.checkInterestState()
+				}
+			}()
+			var msgsAtSeal uint64
+			go func() {
+				defer wg.Done()
+				time.Sleep(time.Millisecond)
+				cfg.Sealed = true
+				si, uerr := js.UpdateStream(cfg)
+				require_NoError(t, uerr)
+				msgsAtSeal = si.State.Msgs
+			}()
+			wg.Wait()
+
+			_ = js.DeleteConsumer("S_RACE", "c0")
+			mset.checkInterestState()
+
+			si, err := js.StreamInfo("S_RACE")
+			require_NoError(t, err)
+			require_True(t, si.Config.Sealed)
+			require_Equal(t, si.State.Msgs, msgsAtSeal)
+		})
+	}
+}
