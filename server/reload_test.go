@@ -8307,3 +8307,113 @@ func testConfigReloadAddsAccountServiceImport(t *testing.T, sysLine string) {
 		t.Fatalf("Service import between two accounts added by the same reload is not working: %v", err)
 	}
 }
+
+func TestReloadPQAllowedAlgorithmsAndMaxConnectLine(t *testing.T) {
+	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPQPub, _ := opPQ.PublicKey()
+	opEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opEdPub, _ := opEd.PublicKey()
+
+	oc := jwt.NewOperatorClaims(opPQPub)
+	oc.Name = "OP-RELOAD"
+	oc.SigningKeys.Add(opEdPub)
+	opJWT, err := oc.Encode(opPQ)
+	require_NoError(t, err)
+
+	accPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	accPQPub, _ := accPQ.PublicKey()
+	accPQID, _ := accPQ.ID()
+	accEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	accEdPub, _ := accEd.PublicKey()
+
+	ac := jwt.NewAccountClaims(accPQPub)
+	ac.SigningKeys.Add(accEdPub)
+	ajwt, err := ac.Encode(opPQ)
+	require_NoError(t, err)
+
+	// Separate account signed by Ed25519 operator signing key (to verify cached account is rejected after reload).
+	accOpEd, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	accOpEdPub, _ := accOpEd.PublicKey()
+	ajwtOpEd, err := jwt.NewAccountClaims(accOpEdPub).Encode(opEd)
+	require_NoError(t, err)
+
+	uEd, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	uEdPub, _ := uEd.PublicKey()
+	uEdC := jwt.NewUserClaims(uEdPub)
+	uEdC.IssuerAccount = accPQID
+	uEdJWT, err := uEdC.Encode(accEd)
+	require_NoError(t, err)
+
+	uOpEd, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	uOpEdPub, _ := uOpEd.PublicKey()
+	uOpEdJWT, err := jwt.NewUserClaims(uOpEdPub).Encode(accOpEd)
+	require_NoError(t, err)
+
+	uPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	uPQPub, _ := uPQ.PublicKey()
+	uPQJWT, err := jwt.NewUserClaims(uPQPub).Encode(accPQ)
+	require_NoError(t, err)
+
+	renderConf := func(algs string, maxConnLine int) []byte {
+		return []byte(fmt.Sprintf(`
+			listen: 127.0.0.1:-1
+			max_connect_line: %d
+			allowed_algorithms: [%s]
+			operator: %s
+			resolver: MEM
+			resolver_preload: {
+				%s: %s
+				%s: %s
+			}
+		`, maxConnLine, algs, opJWT, accPQID, ajwt, accOpEdPub, ajwtOpEd))
+	}
+
+	conf := createConfFile(t, renderConf(`"ML-DSA-44", "ed25519-nkey"`, 32768))
+	defer removeFile(t, conf)
+	s, opts := RunServerWithConfig(conf)
+	defer s.Shutdown()
+	require_Equal(t, opts.MaxConnectLine, int32(32768))
+
+	// Before reload: keep a live Ed25519 connection open AND populate cached accOpEd.
+	cLiveEd, _, l1 := pqConnectRaw(t, s, uEdJWT, uEd)
+	require_True(t, cLiveEd != nil)
+	defer cLiveEd.Close()
+	require_True(t, strings.HasPrefix(l1, "+OK"))
+
+	cCached, _, lCached := pqConnectRaw(t, s, uOpEdJWT, uOpEd)
+	require_True(t, cCached != nil)
+	cCached.Close()
+	require_True(t, strings.HasPrefix(lCached, "+OK"))
+
+	// Hot reload to ML-DSA-44 only + 128KB max_connect_line.
+	require_NoError(t, os.WriteFile(conf, renderConf(`"ML-DSA-44"`, 131072), 0600))
+	require_NoError(t, s.Reload())
+	require_Equal(t, s.getOpts().MaxConnectLine, int32(131072))
+
+	// Live Ed25519 connection must be evicted by reload.
+	cLiveEd.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 128)
+	_, readErr := cLiveEd.Read(buf)
+	require_Error(t, readErr)
+
+	// Cached account signed by now-disallowed Ed25519 operator key is no longer trusted.
+	require_False(t, s.isTrustedIssuer(opEdPub))
+
+	// After reload: Ed25519 rejected, ML-DSA-44 allowed.
+	c2, _, l2 := pqConnectRaw(t, s, uEdJWT, uEd)
+	if c2 != nil {
+		c2.Close()
+	}
+	require_Contains(t, l2, "Authorization Violation")
+
+	c3, _, l3 := pqConnectRaw(t, s, uPQJWT, uPQ)
+	require_True(t, c3 != nil)
+	c3.Close()
+	if !strings.HasPrefix(l3, "+OK") {
+		t.Fatalf("expected +OK for ML-DSA-44 user after reload, got: %q", l3)
+	}
+}

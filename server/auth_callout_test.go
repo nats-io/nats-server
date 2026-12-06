@@ -25,6 +25,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -5273,4 +5274,197 @@ func (lingerDialer) Dial(network, address string) (net.Conn, error) {
 		tc.SetLinger(0)
 	}
 	return c, nil
+}
+
+func TestAuthCalloutPQDualXKeyAndPredecessorExpiry(t *testing.T) {
+	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+	opID, _ := opKP.ID()
+
+	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	sysPub, _ := sysKP.PublicKey()
+	sysID, _ := sysKP.ID()
+
+	oc := jwt.NewOperatorClaims(opPub)
+	oc.Name = "OP-CALLOUT"
+	oc.SystemAccount = sysID
+	_, err = oc.Encode(opKP)
+	require_NoError(t, err)
+
+	sysAC := jwt.NewAccountClaims(sysPub)
+	sysAC.Name = "SYS"
+	sysJWT, err := sysAC.Encode(opKP)
+	require_NoError(t, err)
+
+	// Target app account rolled from Ed25519 appOld -> ML-DSA-44 appNew with 2s trust window.
+	appOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	appOldPub, _ := appOld.PublicKey()
+	appNew, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	appNewPub, _ := appNew.PublicKey()
+	appNewID, _ := appNew.ID()
+	now := time.Now().UTC()
+	appSC := jwt.NewSuccessionClaims(appNewPub)
+	appSC.Audience = opID
+	appSC.NotBefore = now.Add(-time.Minute).Unix()
+	appSC.Expires = now.Add(2 * time.Second).Unix()
+	appSCTok, err := appSC.Encode(appOld)
+	require_NoError(t, err)
+	appRolledAC := jwt.NewAccountClaims(appNewPub)
+	appRolledAC.Name = "APP-ROLLED"
+	appRolledAC.SigningKeys.Add(appOldPub)
+	appRolledAC.Predecessors = []jwt.AccountPredecessor{{Account: appOldPub, Token: appSCTok, LinkedAt: now.Unix()}}
+	appRolledJWT, err := appRolledAC.Encode(opKP)
+	require_NoError(t, err)
+
+	makeCalloutAccount := func(name string, xkeyAlg nkeys.Alg, allowedAcc string) (accKP, svcKP, xkp nkeys.KeyPair, accID, accJWT, svcCredsFile string) {
+		t.Helper()
+		var err error
+		accKP, err = nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+		require_NoError(t, err)
+		accPub, _ := accKP.PublicKey()
+		accID, _ = accKP.ID()
+
+		svcKP, err = nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+		require_NoError(t, err)
+		svcPub, _ := svcKP.PublicKey()
+		svcID, _ := svcKP.ID()
+		svcSeed, _ := svcKP.Seed()
+
+		xkp, err = nkeys.CreatePairWithAlg(nkeys.PrefixByteCurve, xkeyAlg)
+		require_NoError(t, err)
+		xpub, _ := xkp.PublicKey()
+
+		ac := jwt.NewAccountClaims(accPub)
+		ac.Name = name
+		ac.EnableExternalAuthorization(svcID)
+		ac.Authorization.AllowedAccounts.Add(allowedAcc)
+		ac.Authorization.XKey = xpub
+		accJWT, err = ac.Encode(opKP)
+		require_NoError(t, err)
+
+		svcUC := jwt.NewUserClaims(svcPub)
+		svcJWT, err := svcUC.Encode(accKP)
+		require_NoError(t, err)
+		creds, err := jwt.FormatUserConfigWithKey(svcJWT, svcSeed, accPub)
+		require_NoError(t, err)
+		svcCredsFile = filepath.Join(t.TempDir(), name+"-svc.creds")
+		require_NoError(t, os.WriteFile(svcCredsFile, creds, 0600))
+		return
+	}
+
+	// Allow canonical appOldPub in AllowedAccounts; service issues users under rolled successor appNew AND predecessor appOld!
+	accXW, _, xkpXW, accXWId, accXWJwt, svcXWCreds := makeCalloutAccount("CALLOUT-XWING", nkeys.AlgXWingMLDSA44, appOldPub)
+	accX2, _, xkpX2, accX2Id, accX2Jwt, svcX2Creds := makeCalloutAccount("CALLOUT-X25519", nkeys.AlgX25519, appOldPub)
+
+	makeSentinel := func(accKP nkeys.KeyPair) string {
+		uKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+		require_NoError(t, err)
+		uPub, _ := uKP.PublicKey()
+		uc := jwt.NewUserClaims(uPub)
+		uc.BearerToken = true
+		tok, err := uc.Encode(accKP)
+		require_NoError(t, err)
+		return tok
+	}
+	sentXW := makeSentinel(accXW)
+	sentX2 := makeSentinel(accX2)
+
+	mr := &MemAccResolver{}
+	require_NoError(t, mr.Store(sysID, sysJWT))
+	require_NoError(t, mr.Store(accXWId, accXWJwt))
+	require_NoError(t, mr.Store(accX2Id, accX2Jwt))
+	require_NoError(t, mr.Store(appNewID, appRolledJWT))
+
+	opts := DefaultOptions()
+	opts.Port = -1
+	opts.TrustedOperators = []*jwt.OperatorClaims{oc}
+	opts.AccountResolver = mr
+	s := RunServer(opts)
+	defer s.Shutdown()
+
+	startService := func(credsFile string, calloutAccKP, targetSignerKP, svcXKP nkeys.KeyPair, expectAlg nkeys.Alg) *nats.Conn {
+		t.Helper()
+		nc, err := nats.Connect(s.ClientURL(), nats.UserCredentials(credsFile))
+		require_NoError(t, err)
+		_, err = nc.Subscribe(AuthCalloutSubject, func(m *nats.Msg) {
+			srvXKey := m.Header.Get(AuthRequestXKeyHeader)
+			if nkeys.Algorithm(srvXKey) != expectAlg {
+				t.Errorf("expected server xkey alg %v, got %v", expectAlg, nkeys.Algorithm(srvXKey))
+				return
+			}
+			plain, err := svcXKP.Open(m.Data, srvXKey)
+			if err != nil {
+				t.Errorf("open failed: %v", err)
+				return
+			}
+			req, err := jwt.DecodeAuthorizationRequestClaims(string(plain))
+			if err != nil {
+				t.Errorf("decode auth request failed: %v", err)
+				return
+			}
+			uc := jwt.NewUserClaims(req.UserNkey)
+			uc.Name = "authorized-user"
+			ujwt, err := uc.Encode(targetSignerKP)
+			if err != nil {
+				t.Errorf("encode user jwt failed: %v", err)
+				return
+			}
+			rc := jwt.NewAuthorizationResponseClaims(req.UserNkey)
+			rc.Audience = req.Server.ID
+			rc.Jwt = ujwt
+			rjwt, err := rc.Encode(calloutAccKP)
+			if err != nil {
+				t.Errorf("encode response jwt failed: %v", err)
+				return
+			}
+			sealed, err := svcXKP.Seal([]byte(rjwt), req.Server.XKey)
+			if err != nil {
+				t.Errorf("seal failed: %v", err)
+				return
+			}
+			m.Respond(sealed)
+		})
+		require_NoError(t, err)
+		require_NoError(t, nc.Flush())
+		return nc
+	}
+
+	// X-Wing service signs user with rolled successor appNew (validates alias match against AllowedAccounts=[appOldPub]).
+	svcNC1 := startService(svcXWCreds, accXW, appNew, xkpXW, nkeys.AlgXWingMLDSA44)
+	defer svcNC1.Close()
+	// X25519 service signs user with predecessor appOld (session MUST expire at appSC.Expires!).
+	svcNC2 := startService(svcX2Creds, accX2, appOld, xkpX2, nkeys.AlgX25519)
+	defer svcNC2.Close()
+
+	noopSig := func(nonce []byte) ([]byte, error) { return nil, nil }
+	cXW, err := nats.Connect(s.ClientURL(), nats.UserJWT(func() (string, error) { return sentXW, nil }, noopSig))
+	require_NoError(t, err)
+	defer cXW.Close()
+	require_NoError(t, cXW.Publish("xwing.ok", []byte("1")))
+	require_NoError(t, cXW.Flush())
+
+	cX2Closed := make(chan struct{}, 1)
+	cX2, err := nats.Connect(s.ClientURL(),
+		nats.UserJWT(func() (string, error) { return sentX2, nil }, noopSig),
+		nats.NoReconnect(),
+		nats.ClosedHandler(func(_ *nats.Conn) {
+			select {
+			case cX2Closed <- struct{}{}:
+			default:
+			}
+		}),
+	)
+	require_NoError(t, err)
+	defer cX2.Close()
+	require_NoError(t, cX2.Publish("x25519.ok", []byte("1")))
+	require_NoError(t, cX2.Flush())
+
+	// Predecessor-signed callout session must automatically terminate when appSC.Expires elapses.
+	select {
+	case <-cX2Closed:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("expected predecessor-signed auth callout session to expire at SuccessionClaims.Expires")
+	}
 }

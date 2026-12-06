@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -2356,4 +2357,524 @@ func TestJetStreamAccountResolverNoFetchIfNotMember(t *testing.T) {
 		js.processStreamAssignment(sa)
 	}
 	require_LessThan(t, time.Since(start), 100*time.Millisecond)
+}
+
+func TestJetStreamJWTPQAccountRolloverLiveAndExpiry(t *testing.T) {
+	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPQPub, _ := opPQ.PublicKey()
+	opPQID, _ := opPQ.ID()
+	opEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opEdPub, _ := opEd.PublicKey()
+
+	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	sysPub, _ := sysKP.PublicKey()
+	sysID, _ := sysKP.ID()
+
+	oc := jwt.NewOperatorClaims(opPQPub)
+	oc.Name = "OP-ROLLOVER"
+	oc.SigningKeys.Add(opEdPub)
+	oc.SystemAccount = sysID
+	opJWT, err := oc.Encode(opPQ)
+	require_NoError(t, err)
+
+	sysAC := jwt.NewAccountClaims(sysPub)
+	sysAC.Name = "SYS"
+	sysJWT, err := sysAC.Encode(opPQ)
+	require_NoError(t, err)
+
+	sysUsrKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	sysUsrPub, _ := sysUsrKP.PublicKey()
+	sysUsrSeed, _ := sysUsrKP.Seed()
+	sysUsrJWT, err := jwt.NewUserClaims(sysUsrPub).Encode(sysKP)
+	require_NoError(t, err)
+	sysCreds, err := jwt.FormatUserConfigWithKey(sysUsrJWT, sysUsrSeed, sysPub)
+	require_NoError(t, err)
+	sysCredsFile := filepath.Join(t.TempDir(), "sys.creds")
+	require_NoError(t, os.WriteFile(sysCredsFile, sysCreds, 0600))
+
+	accA, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	accAPub, _ := accA.PublicKey()
+	acA := jwt.NewAccountClaims(accAPub)
+	acA.Name = "APP"
+	acA.Limits.JetStreamLimits = jwt.JetStreamLimits{
+		MemoryStorage: 16 * 1024 * 1024,
+		DiskStorage:   32 * 1024 * 1024,
+		Streams:       10,
+		Consumer:      10,
+	}
+	ajwtA, err := acA.Encode(opEd)
+	require_NoError(t, err)
+
+	uOldKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	uOldPub, _ := uOldKP.PublicKey()
+	uOldSeed, _ := uOldKP.Seed()
+	uOldJWT, err := jwt.NewUserClaims(uOldPub).Encode(accA)
+	require_NoError(t, err)
+	uOldCreds, err := jwt.FormatUserConfig(uOldJWT, uOldSeed)
+	require_NoError(t, err)
+	uOldCredsFile := filepath.Join(t.TempDir(), "uold.creds")
+	require_NoError(t, os.WriteFile(uOldCredsFile, uOldCreds, 0600))
+
+	resolverDir := t.TempDir()
+	jsStoreDir := t.TempDir()
+
+	startServer := func(migrateRolled bool) *Server {
+		t.Helper()
+		conf := createConfFile(t, []byte(fmt.Sprintf(`
+			listen: 127.0.0.1:-1
+			operator: %s
+			system_account: %s
+			resolver: {
+				type: full
+				dir: %q
+				allow_delete: true
+			}
+			resolver_preload: {
+				%s: %s
+			}
+			jetstream: {
+				store_dir: %q
+				migrate_rolled_accounts: %t
+			}
+		`, opJWT, sysID, resolverDir, sysID, sysJWT, jsStoreDir, migrateRolled)))
+		t.Cleanup(func() { removeFile(t, conf) })
+		return RunServer(LoadConfig(conf))
+	}
+
+	s := startServer(false)
+	defer func() {
+		if s != nil {
+			s.Shutdown()
+		}
+	}()
+
+	sysNC, err := nats.Connect(s.ClientURL(), nats.UserCredentials(sysCredsFile))
+	require_NoError(t, err)
+	resp, err := sysNC.Request(fmt.Sprintf(accUpdateEventSubjNew, accAPub), []byte(ajwtA), 2*time.Second)
+	require_NoError(t, err)
+	require_Contains(t, string(resp.Data), "jwt updated")
+
+	ncOldClosed := make(chan struct{}, 1)
+	ncOld, err := nats.Connect(s.ClientURL(),
+		nats.UserCredentials(uOldCredsFile),
+		nats.NoReconnect(),
+		nats.ClosedHandler(func(_ *nats.Conn) {
+			select {
+			case ncOldClosed <- struct{}{}:
+			default:
+			}
+		}),
+	)
+	require_NoError(t, err)
+	jsOld, err := ncOld.JetStream()
+	require_NoError(t, err)
+	_, err = jsOld.AddStream(&nats.StreamConfig{
+		Name:     "ORDERS",
+		Subjects: []string{"orders.>"},
+		Storage:  nats.FileStorage,
+	})
+	require_NoError(t, err)
+	_, err = jsOld.Publish("orders.1", []byte("before-rollover"))
+	require_NoError(t, err)
+
+	_, err = os.Stat(filepath.Join(jsStoreDir, JetStreamStoreDir, accAPub, streamsDir, "ORDERS"))
+	require_NoError(t, err)
+
+	accN, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	accNPub, _ := accN.PublicKey()
+	accNID, _ := accN.ID()
+
+	now := time.Now().UTC()
+	trustExp := now.Add(3 * time.Second).Unix()
+	sc := jwt.NewSuccessionClaims(accNPub)
+	sc.Audience = opPQID
+	sc.NotBefore = now.Add(-time.Minute).Unix()
+	sc.Expires = trustExp
+	scTok, err := sc.Encode(accA)
+	require_NoError(t, err)
+
+	acN := jwt.NewAccountClaims(accNPub)
+	acN.Name = "APP"
+	acN.Limits.JetStreamLimits = acA.Limits.JetStreamLimits
+	acN.SigningKeys.Add(accAPub)
+	acN.Predecessors = []jwt.AccountPredecessor{
+		{Account: accAPub, Token: scTok, LinkedAt: now.Unix()},
+	}
+	ajwtN, err := acN.Encode(opPQ)
+	require_NoError(t, err)
+
+	resp, err = sysNC.Request(fmt.Sprintf(accUpdateEventSubjNew, accNID), []byte(ajwtN), 2*time.Second)
+	require_NoError(t, err)
+	require_Contains(t, string(resp.Data), "jwt updated")
+
+	// Monitoring endpoints must resolve the rolled account by successor ID N as well as A.
+	az, err := s.Accountz(&AccountzOptions{Account: accNID})
+	require_NoError(t, err)
+	require_NotNil(t, az.Account)
+	require_Equal(t, az.Account.AccountName, accAPub)
+
+	as, err := s.AccountStatz(&AccountStatzOptions{Accounts: []string{accNID}, IncludeUnused: true})
+	require_NoError(t, err)
+	require_Equal(t, len(as.Accounts), 1)
+
+	jsAcc, err := s.JszAccount(&JSzOptions{Account: accNID})
+	require_NoError(t, err)
+	require_NotNil(t, jsAcc)
+
+	hz := s.healthz(&HealthzOptions{Account: accNID})
+	require_Equal(t, hz.Status, "ok")
+
+	uNewKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	uNewPub, _ := uNewKP.PublicKey()
+	uNewSeed, _ := uNewKP.Seed()
+	uNewJWT, err := jwt.NewUserClaims(uNewPub).Encode(accN)
+	require_NoError(t, err)
+	uNewCreds, err := jwt.FormatUserConfigWithKey(uNewJWT, uNewSeed, accNPub)
+	require_NoError(t, err)
+	uNewCredsFile := filepath.Join(t.TempDir(), "unew.creds")
+	require_NoError(t, os.WriteFile(uNewCredsFile, uNewCreds, 0600))
+
+	ncNew, err := nats.Connect(s.ClientURL(), nats.UserCredentials(uNewCredsFile))
+	require_NoError(t, err)
+
+	subNew, err := ncNew.SubscribeSync("chat.test")
+	require_NoError(t, err)
+	require_NoError(t, ncNew.Flush())
+	require_NoError(t, ncOld.Publish("chat.test", []byte("hi-from-ed25519")))
+	chatMsg, err := subNew.NextMsg(2 * time.Second)
+	require_NoError(t, err)
+	require_Equal(t, string(chatMsg.Data), "hi-from-ed25519")
+
+	jsNew, err := ncNew.JetStream()
+	require_NoError(t, err)
+	m1, err := jsNew.GetMsg("ORDERS", 1)
+	require_NoError(t, err)
+	require_Equal(t, string(m1.Data), "before-rollover")
+	_, err = jsNew.Publish("orders.2", []byte("after-rollover"))
+	require_NoError(t, err)
+
+	// One-shot binding: rebinding A -> N2 must be rejected.
+	accN2, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	accN2Pub, _ := accN2.PublicKey()
+	accN2ID, _ := accN2.ID()
+	sc2 := jwt.NewSuccessionClaims(accN2Pub)
+	sc2.Audience = opPQID
+	sc2.NotBefore = now.Add(-time.Minute).Unix()
+	sc2.Expires = now.Add(time.Hour).Unix()
+	sc2Tok, err := sc2.Encode(accA)
+	require_NoError(t, err)
+	acN2 := jwt.NewAccountClaims(accN2Pub)
+	acN2.Predecessors = []jwt.AccountPredecessor{
+		{Account: accAPub, Token: sc2Tok, LinkedAt: now.Unix()},
+	}
+	ajwtN2, err := acN2.Encode(opPQ)
+	require_NoError(t, err)
+	resp, err = sysNC.Request(fmt.Sprintf(accUpdateEventSubjNew, accN2ID), []byte(ajwtN2), 2*time.Second)
+	require_NoError(t, err)
+	require_Contains(t, string(resp.Data), "already bound")
+
+	// Live pre-rollover connection ncOld MUST be automatically evicted when SuccessionClaims.Expires passes!
+	select {
+	case <-ncOldClosed:
+	case <-time.After(6 * time.Second):
+		t.Fatalf("expected live pre-rollover connection ncOld to be automatically evicted at SuccessionClaims.Expires")
+	}
+
+	// New connections using U_old are also rejected.
+	connOldAfter, _, lineOldAfter := pqConnectRaw(t, s, uOldJWT, uOldKP)
+	if connOldAfter != nil {
+		connOldAfter.Close()
+	}
+	require_Contains(t, lineOldAfter, "Authorization Violation")
+
+	ncNew.Close()
+	sysNC.Close()
+
+	// Restart 1: default (migrate_rolled_accounts: false) keeps jetstream/<A> and persisted binding.
+	s.Shutdown()
+	s = startServer(false)
+
+	ncNew2, err := nats.Connect(s.ClientURL(), nats.UserCredentials(uNewCredsFile))
+	require_NoError(t, err)
+	jsNew2, err := ncNew2.JetStream()
+	require_NoError(t, err)
+	m2, err := jsNew2.GetMsg("ORDERS", 2)
+	require_NoError(t, err)
+	require_Equal(t, string(m2.Data), "after-rollover")
+	_, err = os.Stat(filepath.Join(jsStoreDir, JetStreamStoreDir, accAPub, streamsDir, "ORDERS"))
+	require_NoError(t, err)
+	ncNew2.Close()
+
+	sysNC2, err := nats.Connect(s.ClientURL(), nats.UserCredentials(sysCredsFile))
+	require_NoError(t, err)
+	resp, err = sysNC2.Request(fmt.Sprintf(accUpdateEventSubjNew, accN2ID), []byte(ajwtN2), 2*time.Second)
+	require_NoError(t, err)
+	require_Contains(t, string(resp.Data), "already bound")
+	sysNC2.Close()
+
+	// Restart 2: opt-in startup migration moves jetstream/<A> -> jetstream/<N>.
+	s.Shutdown()
+	s = startServer(true)
+
+	ncNew3, err := nats.Connect(s.ClientURL(), nats.UserCredentials(uNewCredsFile))
+	require_NoError(t, err)
+	jsNew3, err := ncNew3.JetStream()
+	require_NoError(t, err)
+	m1AfterMig, err := jsNew3.GetMsg("ORDERS", 1)
+	require_NoError(t, err)
+	require_Equal(t, string(m1AfterMig.Data), "before-rollover")
+	m2AfterMig, err := jsNew3.GetMsg("ORDERS", 2)
+	require_NoError(t, err)
+	require_Equal(t, string(m2AfterMig.Data), "after-rollover")
+	_, err = os.Stat(filepath.Join(jsStoreDir, JetStreamStoreDir, accNID, streamsDir, "ORDERS"))
+	require_NoError(t, err)
+	_, err = os.Stat(filepath.Join(jsStoreDir, JetStreamStoreDir, accAPub))
+	require_True(t, os.IsNotExist(err))
+
+	// /healthz?account=<A> must also succeed after migration to jetstream/<N>!
+	hzA := s.healthz(&HealthzOptions{Account: accAPub})
+	require_Equal(t, hzA.Status, "ok")
+	ncNew3.Close()
+}
+
+func TestJetStreamJWTPQAccountRolloverManualMoveAndMultiHop(t *testing.T) {
+	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPQPub, _ := opPQ.PublicKey()
+	opPQID, _ := opPQ.ID()
+	opEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opEdPub, _ := opEd.PublicKey()
+
+	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	sysPub, _ := sysKP.PublicKey()
+	sysID, _ := sysKP.ID()
+
+	oc := jwt.NewOperatorClaims(opPQPub)
+	oc.Name = "OP-MULTIHOP"
+	oc.SigningKeys.Add(opEdPub)
+	oc.SystemAccount = sysID
+	opJWT, err := oc.Encode(opPQ)
+	require_NoError(t, err)
+
+	sysJWT, err := jwt.NewAccountClaims(sysPub).Encode(opPQ)
+	require_NoError(t, err)
+	sysUKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	sysUPub, _ := sysUKP.PublicKey()
+	sysUSeed, _ := sysUKP.Seed()
+	sysUJWT, err := jwt.NewUserClaims(sysUPub).Encode(sysKP)
+	require_NoError(t, err)
+	sysCreds, err := jwt.FormatUserConfigWithKey(sysUJWT, sysUSeed, sysPub)
+	require_NoError(t, err)
+	sysCredsFile := filepath.Join(t.TempDir(), "sys.creds")
+	require_NoError(t, os.WriteFile(sysCredsFile, sysCreds, 0600))
+
+	accA, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	accAPub, _ := accA.PublicKey()
+	accN1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accN1Pub, _ := accN1.PublicKey()
+	accN1ID, _ := accN1.ID()
+	accN2, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA65)
+	accN2Pub, _ := accN2.PublicKey()
+	accN2ID, _ := accN2.ID()
+
+	jsLimits := jwt.JetStreamLimits{
+		MemoryStorage: 16 * 1024 * 1024,
+		DiskStorage:   32 * 1024 * 1024,
+		Streams:       10,
+		Consumer:      10,
+	}
+	acA := jwt.NewAccountClaims(accAPub)
+	acA.Limits.JetStreamLimits = jsLimits
+	ajwtA, err := acA.Encode(opEd)
+	require_NoError(t, err)
+
+	now := time.Now().UTC()
+	sc1 := jwt.NewSuccessionClaims(accN1Pub)
+	sc1.Audience = opPQID
+	sc1.NotBefore = now.Add(-time.Minute).Unix()
+	sc1.Expires = now.Add(time.Hour).Unix()
+	sc1Tok, err := sc1.Encode(accA)
+	require_NoError(t, err)
+
+	acN1 := jwt.NewAccountClaims(accN1Pub)
+	acN1.Limits.JetStreamLimits = jsLimits
+	acN1.SigningKeys.Add(accAPub)
+	acN1.Predecessors = []jwt.AccountPredecessor{
+		{Account: accAPub, Token: sc1Tok, LinkedAt: now.Unix()},
+	}
+	ajwtN1, err := acN1.Encode(opPQ)
+	require_NoError(t, err)
+
+	sc2 := jwt.NewSuccessionClaims(accN2Pub)
+	sc2.Audience = opPQID
+	sc2.NotBefore = now.Add(-time.Minute).Unix()
+	sc2.Expires = now.Add(time.Hour).Unix()
+	sc2Tok, err := sc2.Encode(accN1)
+	require_NoError(t, err)
+
+	acN2 := jwt.NewAccountClaims(accN2Pub)
+	acN2.Limits.JetStreamLimits = jsLimits
+	acN2.SigningKeys.Add(accN1Pub)
+	acN2.Predecessors = []jwt.AccountPredecessor{
+		{Account: accAPub, Token: sc1Tok, LinkedAt: now.Unix()},
+		{Account: accN1ID, Token: sc2Tok, LinkedAt: now.Unix()},
+	}
+	ajwtN2, err := acN2.Encode(opPQ)
+	require_NoError(t, err)
+
+	resolverDir := t.TempDir()
+	jsStoreDir := t.TempDir()
+
+	startSrv := func() *Server {
+		t.Helper()
+		conf := createConfFile(t, []byte(fmt.Sprintf(`
+			listen: 127.0.0.1:-1
+			operator: %s
+			system_account: %s
+			resolver: {
+				type: full
+				dir: %q
+				allow_delete: true
+			}
+			resolver_preload: {
+				%s: %s
+			}
+			jetstream: {
+				store_dir: %q
+			}
+		`, opJWT, sysID, resolverDir, sysID, sysJWT, jsStoreDir)))
+		t.Cleanup(func() { removeFile(t, conf) })
+		return RunServer(LoadConfig(conf))
+	}
+
+	s := startSrv()
+	defer func() {
+		if s != nil {
+			s.Shutdown()
+		}
+	}()
+
+	sysNC, err := nats.Connect(s.ClientURL(), nats.UserCredentials(sysCredsFile))
+	require_NoError(t, err)
+	resp, err := sysNC.Request(fmt.Sprintf(accUpdateEventSubjNew, accAPub), []byte(ajwtA), 2*time.Second)
+	require_NoError(t, err)
+	require_Contains(t, string(resp.Data), "jwt updated")
+
+	uAKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	uAPub, _ := uAKP.PublicKey()
+	uASeed, _ := uAKP.Seed()
+	uAJWT, err := jwt.NewUserClaims(uAPub).Encode(accA)
+	require_NoError(t, err)
+	uACreds, err := jwt.FormatUserConfig(uAJWT, uASeed)
+	require_NoError(t, err)
+	uAFile := filepath.Join(t.TempDir(), "ua.creds")
+	require_NoError(t, os.WriteFile(uAFile, uACreds, 0600))
+
+	ncA, err := nats.Connect(s.ClientURL(), nats.UserCredentials(uAFile))
+	require_NoError(t, err)
+	jsA, err := ncA.JetStream()
+	require_NoError(t, err)
+	_, err = jsA.AddStream(&nats.StreamConfig{Name: "AUDIT", Subjects: []string{"audit.>"}, Storage: nats.FileStorage})
+	require_NoError(t, err)
+	_, err = jsA.Publish("audit.1", []byte("hop0"))
+	require_NoError(t, err)
+	ncA.Close()
+
+	resp, err = sysNC.Request(fmt.Sprintf(accUpdateEventSubjNew, accN1ID), []byte(ajwtN1), 2*time.Second)
+	require_NoError(t, err)
+	require_Contains(t, string(resp.Data), "jwt updated")
+	sysNC.Close()
+
+	// Manual move while stopped: jetstream/<A> -> jetstream/<N1>.
+	s.Shutdown()
+	require_NoError(t, os.Rename(
+		filepath.Join(jsStoreDir, JetStreamStoreDir, accAPub),
+		filepath.Join(jsStoreDir, JetStreamStoreDir, accN1ID),
+	))
+
+	s = startSrv()
+
+	uN1KP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	uN1Pub, _ := uN1KP.PublicKey()
+	uN1Seed, _ := uN1KP.Seed()
+	uN1JWT, err := jwt.NewUserClaims(uN1Pub).Encode(accN1)
+	require_NoError(t, err)
+	uN1Creds, err := jwt.FormatUserConfigWithKey(uN1JWT, uN1Seed, accN1Pub)
+	require_NoError(t, err)
+	uN1File := filepath.Join(t.TempDir(), "un1.creds")
+	require_NoError(t, os.WriteFile(uN1File, uN1Creds, 0600))
+
+	ncN1, err := nats.Connect(s.ClientURL(), nats.UserCredentials(uN1File))
+	require_NoError(t, err)
+	jsN1, err := ncN1.JetStream()
+	require_NoError(t, err)
+	m1, err := jsN1.GetMsg("AUDIT", 1)
+	require_NoError(t, err)
+	require_Equal(t, string(m1.Data), "hop0")
+	ncN1.Close()
+
+	// Hop 2: A -> N1 -> N2.
+	sysNC2, err := nats.Connect(s.ClientURL(), nats.UserCredentials(sysCredsFile))
+	require_NoError(t, err)
+	defer sysNC2.Close()
+	resp, err = sysNC2.Request(fmt.Sprintf(accUpdateEventSubjNew, accN2ID), []byte(ajwtN2), 2*time.Second)
+	require_NoError(t, err)
+	require_Contains(t, string(resp.Data), "jwt updated")
+
+	uN2KP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA65)
+	uN2Pub, _ := uN2KP.PublicKey()
+	uN2Seed, _ := uN2KP.Seed()
+	uN2JWT, err := jwt.NewUserClaims(uN2Pub).Encode(accN2)
+	require_NoError(t, err)
+	uN2Creds, err := jwt.FormatUserConfigWithKey(uN2JWT, uN2Seed, accN2Pub)
+	require_NoError(t, err)
+	uN2File := filepath.Join(t.TempDir(), "un2.creds")
+	require_NoError(t, os.WriteFile(uN2File, uN2Creds, 0600))
+
+	ncN2, err := nats.Connect(s.ClientURL(), nats.UserCredentials(uN2File))
+	require_NoError(t, err)
+	defer ncN2.Close()
+	jsN2, err := ncN2.JetStream()
+	require_NoError(t, err)
+	m1Hop2, err := jsN2.GetMsg("AUDIT", 1)
+	require_NoError(t, err)
+	require_Equal(t, string(m1Hop2.Data), "hop0")
+
+	// PQ Operator delete request for an account and rejecting system account delete.
+	delAccKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	delAccPub, _ := delAccKP.PublicKey()
+	delAccID, _ := delAccKP.ID()
+	delAccJWT, err := jwt.NewAccountClaims(delAccPub).Encode(opPQ)
+	require_NoError(t, err)
+	resp, err = sysNC2.Request(fmt.Sprintf(accUpdateEventSubjNew, delAccID), []byte(delAccJWT), 2*time.Second)
+	require_NoError(t, err)
+	require_Contains(t, string(resp.Data), "jwt updated")
+
+	delReq := jwt.NewGenericClaims(opPQID)
+	delReq.Data["accounts"] = []string{delAccID}
+	delReqJWT, err := delReq.Encode(opPQ)
+	require_NoError(t, err)
+	resp, err = sysNC2.Request(accDeleteReqSubj, []byte(delReqJWT), 2*time.Second)
+	require_NoError(t, err)
+	require_Contains(t, string(resp.Data), "deleted 1 accounts")
+
+	delSysReq := jwt.NewGenericClaims(opPQID)
+	delSysReq.Data["accounts"] = []string{sysID}
+	delSysJWT, err := delSysReq.Encode(opPQ)
+	require_NoError(t, err)
+	resp, err = sysNC2.Request(accDeleteReqSubj, []byte(delSysJWT), 2*time.Second)
+	require_NoError(t, err)
+	require_Contains(t, string(resp.Data), "not allowed to delete system account")
 }
