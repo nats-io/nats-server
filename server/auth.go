@@ -715,8 +715,14 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options) (au
 		// to the auth callout service.
 		if juc != nil && !acc.hasExternalAuth() {
 			if !authorized {
-				s.sendAccountAuthErrorEvent(c, c.acc, reason)
+				s.sendAccountAuthErrorEvent(c, acc, reason)
 			}
+			return
+		}
+		// In operator mode, a JWT is a sentinel for the account's auth callout.
+		// It must pass local validation before any credentials are delegated.
+		if juc != nil && !authorized {
+			s.sendAccountAuthErrorEvent(c, acc, reason)
 			return
 		}
 		// Check config-mode. The global account is a condition since users that
