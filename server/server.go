@@ -15,6 +15,7 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/fips140"
 	"crypto/tls"
@@ -34,6 +35,7 @@ import (
 	"regexp"
 	"runtime"
 	"runtime/pprof"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -205,6 +207,7 @@ type Server struct {
 	tmpAccounts         sync.Map          // Temporarily stores accounts that are being built
 	activeAccounts      int32
 	accResolver         AccountResolver
+	lastOpExpErr        atomic.Int64 // Unix seconds of last expired/not-yet-valid operator error log
 	clients             map[uint64]*client
 	routes              map[string][]*client
 	remoteRoutePoolSize map[string]int                // Map for remote's configure route pool size
@@ -762,8 +765,8 @@ func NewServer(opts *Options) (*Server, error) {
 		return nil, err
 	}
 
-	// Create our server's nkey identity matching allowed_algorithms.
-	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteServer, serverKeyAlgForAllowed(opts.AllowedAlgorithms))
+	// Create our server's nkey identity matching options and allowed_algorithms.
+	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteServer, serverKeyAlgForOptions(opts))
 	pub, _ := kp.ID()
 
 	// Maintain a classical Ed25519 server keypair strictly for backwards-compatible
@@ -1631,28 +1634,179 @@ func (s *Server) configureResolver() error {
 			if ar.IsReadOnly() {
 				return fmt.Errorf("resolver preloads only available for writeable resolver types MEM/DIR/CACHE_DIR")
 			}
-			for k, v := range opts.resolverPreloads {
-				ut, err := jwt.ParseUnverified(v)
-				if err != nil || ut.Type() != jwt.AccountClaim {
-					return fmt.Errorf("preload account error for %q: %v", k, err)
-				}
-				ac, _ := ut.UnverifiedClaims().(*jwt.AccountClaims)
-				if _, err := ut.Verify(s.resolveOperatorKey, s.verifyOptions()...); err != nil {
-					if errors.Is(err, jwt.ErrAlgorithmNotAllowed) {
-						s.Warnf("Preloaded account [%s] rejected by allowed_algorithms: %v", k, err)
+			entries, err := s.orderedResolverPreloads(opts.resolverPreloads)
+			if err != nil {
+				return err
+			}
+			for _, e := range entries {
+				if err := ar.Store(e.key, e.jwt); err != nil {
+					if errors.Is(err, errAccountAlreadyRolledOver) {
+						s.Warnf("Skipping superseded preloaded account [%s]: %v", e.origKey, err)
 						continue
 					}
-					if !errors.Is(err, jwt.ErrUnknownIssuer) || (ac != nil && len(ac.Predecessors) > 0) {
-						return fmt.Errorf("preload account error for %q: %v", k, err)
-					}
-				}
-				if err := ar.Store(canonicalKeyID(k), v); err != nil {
-					return fmt.Errorf("preload account error for %q: %v", k, err)
+					return fmt.Errorf("preload account error for %q: %v", e.origKey, err)
 				}
 			}
 		}
 	}
 	return nil
+}
+
+type resolverPreloadEntry struct {
+	origKey string
+	key     string
+	jwt     string
+	predLen int
+	ac      *jwt.AccountClaims
+}
+
+func orderAndValidateResolverPreloads(
+	preloads map[string]string,
+	resolveKey jwt.KeyResolver,
+	verifyOpts []jwt.VerifyOption,
+	warnf func(format string, v ...any),
+) ([]resolverPreloadEntry, error) {
+	if len(preloads) == 0 {
+		return nil, nil
+	}
+	raw := make([]resolverPreloadEntry, 0, len(preloads))
+	superseded := make(map[string]struct{})
+	bindings := make(map[string]string)
+	for k, v := range preloads {
+		ut, err := jwt.ParseUnverified(v)
+		if err != nil || ut.Type() != jwt.AccountClaim {
+			return nil, fmt.Errorf("preload account error for %q: %v", k, err)
+		}
+		ac, _ := ut.UnverifiedClaims().(*jwt.AccountClaims)
+		if _, err := ut.Verify(resolveKey, verifyOpts...); err != nil {
+			if errors.Is(err, jwt.ErrAlgorithmNotAllowed) {
+				if warnf != nil {
+					warnf("Preloaded account [%s] rejected by allowed_algorithms: %v", k, err)
+				}
+				continue
+			}
+			if !errors.Is(err, jwt.ErrUnknownIssuer) || (ac != nil && len(ac.Predecessors) > 0) {
+				return nil, fmt.Errorf("preload account error for %q: %v", k, err)
+			}
+		}
+		predLen := 0
+		if ac != nil && len(ac.Predecessors) > 0 {
+			if _, err := ac.VerifySuccessionChain(); err != nil {
+				return nil, fmt.Errorf("preload account error for %q: invalid account succession chain: %v", k, err)
+			}
+			predLen = len(ac.Predecessors)
+			for i, p := range ac.Predecessors {
+				nextID := ac.Subject
+				if i+1 < len(ac.Predecessors) {
+					nextID = ac.Predecessors[i+1].Account
+				}
+				if existing, exists := bindings[p.Account]; exists && existing != nextID {
+					return nil, fmt.Errorf("preload account error for %q: predecessor account %q already bound to %q, cannot rebind to %q", k, p.Account, existing, nextID)
+				}
+				bindings[p.Account] = nextID
+				superseded[p.Account] = struct{}{}
+			}
+		}
+		raw = append(raw, resolverPreloadEntry{
+			origKey: k,
+			key:     canonicalKeyID(k),
+			jwt:     v,
+			predLen: predLen,
+			ac:      ac,
+		})
+	}
+	entries := make([]resolverPreloadEntry, 0, len(raw))
+	for _, e := range raw {
+		subj := e.key
+		if e.ac != nil && e.ac.Subject != _EMPTY_ {
+			subj = e.ac.Subject
+		}
+		if _, isSuperseded := superseded[subj]; isSuperseded {
+			if warnf != nil {
+				warnf("Skipping superseded preloaded account [%s]: already rolled over in resolver_preload", e.origKey)
+			}
+			continue
+		}
+		entries = append(entries, e)
+	}
+	slices.SortFunc(entries, func(a, b resolverPreloadEntry) int {
+		if c := cmp.Compare(a.predLen, b.predLen); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.key, b.key)
+	})
+	return entries, nil
+}
+
+func (s *Server) orderedResolverPreloads(preloads map[string]string) ([]resolverPreloadEntry, error) {
+	return orderAndValidateResolverPreloads(preloads, s.resolveOperatorKey, s.verifyOptions(), s.Warnf)
+}
+
+func validateResolverPreloadsForOpts(opts *Options) error {
+	if opts == nil || len(opts.resolverPreloads) == 0 {
+		return nil
+	}
+	if opts.AccountResolver != nil && opts.AccountResolver.IsReadOnly() {
+		return fmt.Errorf("resolver preloads only available for writeable resolver types MEM/DIR/CACHE_DIR")
+	}
+	allowedKeyAlgs := allowedKeyAlgsFromList(opts.AllowedAlgorithms)
+	var verifyOpts []jwt.VerifyOption
+	if len(opts.AllowedAlgorithms) > 0 {
+		verifyOpts = []jwt.VerifyOption{jwt.WithAllowedAlgorithms(opts.AllowedAlgorithms...)}
+	}
+	resolveKey := func(issuerID string) (string, bool) {
+		for _, tk := range opts.TrustedKeys {
+			if canonicalKeyID(tk) == issuerID {
+				if _, ok := allowedKeyAlgs[nkeys.Algorithm(tk)]; ok {
+					return tk, true
+				}
+			}
+		}
+		return _EMPTY_, false
+	}
+	_, err := orderAndValidateResolverPreloads(opts.resolverPreloads, resolveKey, verifyOpts, nil)
+	return err
+}
+
+// isPinnedSuccessorLocal reports whether issuer refers to a rolled-over successor
+// account already present in local resolver state whose predecessor is in pinnedAccounts.
+// It never performs network fetches and never loads or registers unpinned accounts.
+func (s *Server) isPinnedSuccessorLocal(issuer string, pinnedAccounts map[string]struct{}) bool {
+	if issuer == _EMPTY_ || len(pinnedAccounts) == 0 {
+		return false
+	}
+	ar := s.AccountResolver()
+	if ar == nil {
+		return false
+	}
+	var claimJWT string
+	var err error
+	switch r := ar.(type) {
+	case *MemAccResolver:
+		claimJWT, err = r.Fetch(issuer)
+	case *DirAccResolver:
+		claimJWT, err = r.DirJWTStore.LoadAcc(issuer)
+	case *CacheDirAccResolver:
+		claimJWT, err = r.DirJWTStore.LoadAcc(issuer)
+	default:
+		return false
+	}
+	if err != nil || claimJWT == _EMPTY_ {
+		return false
+	}
+	ac, _, err := s.verifyAccountClaims(claimJWT)
+	if err != nil || ac == nil || !ac.HasAccountID(issuer) {
+		return false
+	}
+	if _, ok := pinnedAccounts[ac.Subject]; ok {
+		return true
+	}
+	for _, p := range ac.Predecessors {
+		if _, ok := pinnedAccounts[p.Account]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // This will check preloads for validation issues.
@@ -1752,6 +1906,9 @@ func (s *Server) ActivePeers() (peers []string) {
 
 type trustedOperatorKey struct {
 	pubKey    string
+	opSubject string
+	opSubjAlg nkeys.Alg
+	opJWTAlg  string
 	notBefore int64
 	expires   int64
 }
@@ -1837,25 +1994,61 @@ func (s *Server) authCalloutSigner(classical bool) (nkeys.KeyPair, string, error
 	return s.kp, s.info.ID, nil
 }
 
+const operatorExpiryErrInterval = int64(time.Minute / time.Second)
+
 func (s *Server) resolveOperatorKeyLocked(issuerID string) (string, bool) {
 	if issuerID == _EMPTY_ {
 		return _EMPTY_, false
 	}
 	now := time.Now().UTC().Unix()
+	var inactiveEntry *trustedOperatorKey
 	for _, tk := range s.trustedKeys {
 		if canonicalKeyID(tk) != issuerID {
 			continue
 		}
 		if entries, ok := s.trustedKeyMap[issuerID]; ok && len(entries) > 0 {
-			for _, e := range entries {
-				if e.pubKey == tk && e.isActive(now) && s.isKeyAlgorithmAllowed(nkeys.Algorithm(e.pubKey)) {
-					return e.pubKey, true
+			for i := range entries {
+				e := &entries[i]
+				if e.pubKey != tk {
+					continue
 				}
+				if !e.isActive(now) {
+					inactiveEntry = e
+					continue
+				}
+				if !s.isKeyAlgorithmAllowed(nkeys.Algorithm(e.pubKey)) {
+					continue
+				}
+				if e.opSubjAlg != nkeys.AlgUnknown && !s.isKeyAlgorithmAllowed(e.opSubjAlg) {
+					continue
+				}
+				if e.opJWTAlg != _EMPTY_ && !s.isJWTAlgorithmAllowed(e.opJWTAlg) {
+					continue
+				}
+				return e.pubKey, true
 			}
 			continue
 		}
 		if s.isKeyAlgorithmAllowed(nkeys.Algorithm(tk)) {
 			return tk, true
+		}
+	}
+	if inactiveEntry != nil {
+		for {
+			last := s.lastOpExpErr.Load()
+			if last > 0 && now-last < operatorExpiryErrInterval {
+				break
+			}
+			if s.lastOpExpErr.CompareAndSwap(last, now) {
+				if inactiveEntry.expires > 0 && now >= inactiveEntry.expires {
+					s.Errorf("Trusted operator %q JWT expired at %s; reload a renewed operator JWT to recover",
+						inactiveEntry.opSubject, time.Unix(inactiveEntry.expires, 0).UTC().Format(time.RFC3339))
+				} else if inactiveEntry.notBefore > 0 && inactiveEntry.notBefore > now {
+					s.Errorf("Trusted operator %q JWT is not valid before %s",
+						inactiveEntry.opSubject, time.Unix(inactiveEntry.notBefore, 0).UTC().Format(time.RFC3339))
+				}
+				break
+			}
 		}
 	}
 	return _EMPTY_, false
@@ -1867,7 +2060,7 @@ func (s *Server) resolveOperatorKey(issuerID string) (string, bool) {
 	return s.resolveOperatorKeyLocked(issuerID)
 }
 
-func (s *Server) addTrustedKeyEntryLocked(pubKey string, notBefore, expires int64) {
+func (s *Server) addTrustedKeyEntryLocked(pubKey, opSubject string, opSubjAlg nkeys.Alg, opJWTAlg string, notBefore, expires int64) {
 	if pubKey == _EMPTY_ {
 		return
 	}
@@ -1877,6 +2070,9 @@ func (s *Server) addTrustedKeyEntryLocked(pubKey string, notBefore, expires int6
 	}
 	s.trustedKeyMap[id] = append(s.trustedKeyMap[id], trustedOperatorKey{
 		pubKey:    pubKey,
+		opSubject: opSubject,
+		opSubjAlg: opSubjAlg,
+		opJWTAlg:  opJWTAlg,
 		notBefore: notBefore,
 		expires:   expires,
 	})
@@ -1918,16 +2114,27 @@ func (s *Server) processTrustedKeys() bool {
 		}
 		s.trustedKeys = append([]string(nil), opts.TrustedKeys...)
 		if len(opts.TrustedOperators) > 0 {
-			for _, claim := range opts.TrustedOperators {
+			for i, claim := range opts.TrustedOperators {
+				opSubjAlg := nkeys.Algorithm(claim.Subject)
+				var opJWTAlg string
+				if i < len(opts.operatorJWT) && opts.operatorJWT[i] != _EMPTY_ {
+					if ut, err := jwt.ParseUnverified(opts.operatorJWT[i]); err == nil {
+						opJWTAlg = ut.Algorithm()
+					}
+				}
+				if claim.Expires > 0 {
+					s.Warnf("Trusted operator %q (%s) has an expiration at %s; renew and reload before expiry to avoid authentication outage",
+						claim.Name, claim.Subject, time.Unix(claim.Expires, 0).UTC().Format(time.RFC3339))
+				}
 				if !claim.StrictSigningKeyUsage {
 					pub := claim.SubjectPublicKey()
 					if pub == _EMPTY_ {
 						pub = claim.Subject
 					}
-					s.addTrustedKeyEntryLocked(pub, claim.NotBefore, claim.Expires)
+					s.addTrustedKeyEntryLocked(pub, claim.Subject, opSubjAlg, opJWTAlg, claim.NotBefore, claim.Expires)
 				}
 				for _, key := range claim.SigningKeys {
-					s.addTrustedKeyEntryLocked(key, claim.NotBefore, claim.Expires)
+					s.addTrustedKeyEntryLocked(key, claim.Subject, opSubjAlg, opJWTAlg, claim.NotBefore, claim.Expires)
 					if claim.StrictSigningKeyUsage {
 						s.strictSigningKeyUsage[canonicalKeyID(key)] = struct{}{}
 					}
@@ -1935,7 +2142,7 @@ func (s *Server) processTrustedKeys() bool {
 			}
 		} else {
 			for _, key := range s.trustedKeys {
-				s.addTrustedKeyEntryLocked(key, 0, 0)
+				s.addTrustedKeyEntryLocked(key, _EMPTY_, nkeys.AlgUnknown, _EMPTY_, 0, 0)
 			}
 		}
 	}
@@ -1972,7 +2179,7 @@ func (s *Server) initStampedTrustedKeys() bool {
 	}
 	s.trustedKeys = tks
 	for _, key := range s.trustedKeys {
-		s.addTrustedKeyEntryLocked(key, 0, 0)
+		s.addTrustedKeyEntryLocked(key, _EMPTY_, nkeys.AlgUnknown, _EMPTY_, 0, 0)
 	}
 	return true
 }

@@ -110,6 +110,8 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 			jwtSub = acc.currentSubject()
 			rolledCompat = false
 			compatTrustExp = 0
+		} else if useClassical && rolledCompat {
+			s.warnAuthCalloutCompat(acc, jwtSub, compatTrustExp, pubAccXKey, "account rolled over")
 		}
 	}
 	reqKP, reqServerID, err := s.authCalloutSigner(useClassical)
@@ -209,9 +211,9 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 		var respPredExp int64
 		// Always verify response issuer authorization (even when encrypted).
 		if isOperatorMode {
-			if predExp, isPred := acc.predecessorTrustExpiry(cr.Issuer, cr.IssuerAccount); isPred && predExp > 0 {
-				if time.Now().UTC().Unix() >= predExp {
-					return nil, 0, _EMPTY_, errors.New("auth callout signing key predecessor trust has expired")
+			if predExp, isPred := acc.predecessorAuthExpiry(cr.Issuer, cr.IssuerAccount); isPred {
+				if predExp > 0 && time.Now().UTC().Unix() >= predExp {
+					return nil, 0, _EMPTY_, errors.New("auth callout signing key predecessor auth window has expired")
 				}
 				respPredExp = predExp
 				s.warnAuthCalloutCompat(acc, cr.Issuer, predExp, pubAccXKey, "callout service signed response with predecessor key")
@@ -362,8 +364,8 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 			return nil, fmt.Errorf("no valid account %q for auth callout response on account %q: %v", placement, account, err)
 		}
 		if isOperatorMode {
-			if predExp, isPred := targetAcc.predecessorTrustExpiry(arc.Issuer, arc.IssuerAccount); isPred && predExp > 0 && time.Now().UTC().Unix() >= predExp {
-				return nil, fmt.Errorf("user JWT predecessor account key trust has expired")
+			if predExp, isPred := targetAcc.predecessorAuthExpiry(arc.Issuer, arc.IssuerAccount); isPred && predExp > 0 && time.Now().UTC().Unix() >= predExp {
+				return nil, fmt.Errorf("user JWT predecessor account key auth window has expired")
 			}
 			// this will validate the signing key that emitted the user, and if it is a signing
 			// key it assigns the permissions from the target account
@@ -481,7 +483,7 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 			claimsForExp.Expires = respPredExp
 		}
 		if isOperatorMode {
-			if userPredExp, isPred := targetAcc.predecessorTrustExpiry(arc.Issuer, arc.IssuerAccount); isPred && userPredExp > 0 {
+			if userPredExp, isPred := targetAcc.predecessorAuthExpiry(arc.Issuer, arc.IssuerAccount); isPred && userPredExp > 0 {
 				if claimsForExp.Expires == 0 || userPredExp < claimsForExp.Expires {
 					claimsForExp.Expires = userPredExp
 				}

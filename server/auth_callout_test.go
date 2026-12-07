@@ -5314,7 +5314,7 @@ func TestAuthCalloutPQDualXKeyAndPredecessorExpiry(t *testing.T) {
 	appRolledAC := jwt.NewAccountClaims(appNewPub)
 	appRolledAC.Name = "APP-ROLLED"
 	appRolledAC.SigningKeys.Add(appOldPub)
-	appRolledAC.Predecessors = []jwt.AccountPredecessor{{Account: appOldPub, Token: appSCTok, LinkedAt: now.Unix()}}
+	appRolledAC.Predecessors = []jwt.AccountPredecessor{{Account: appOldPub, Token: appSCTok, LinkedAt: now.Unix(), AuthExpires: appSC.Expires}}
 	appRolledJWT, err := appRolledAC.Encode(opKP)
 	require_NoError(t, err)
 
@@ -5644,7 +5644,7 @@ func TestAuthCalloutPQClassicalCompatAndRolloverCutover(t *testing.T) {
 	acRolled.EnableExternalAuthorization(svcOldPub)
 	acRolled.Authorization.XKey = xpubOld
 	acRolled.Predecessors = []jwt.AccountPredecessor{
-		{Account: accOldPub, Token: scTok, LinkedAt: now.Unix()},
+		{Account: accOldPub, Token: scTok, LinkedAt: now.Unix(), AuthExpires: trustExp},
 	}
 	accRolledJWT, err := acRolled.Encode(opPQ)
 	require_NoError(t, err)
@@ -5707,7 +5707,7 @@ func TestAuthCalloutPQClassicalCompatAndRolloverCutover(t *testing.T) {
 	acRolled2.EnableExternalAuthorization(svcOldPub, svcNewID)
 	acRolled2.Authorization.XKey = xpubOld
 	acRolled2.Predecessors = []jwt.AccountPredecessor{
-		{Account: accOldPub, Token: scTok, LinkedAt: now.Unix()},
+		{Account: accOldPub, Token: scTok, LinkedAt: now.Unix(), AuthExpires: trustExp},
 	}
 	accRolledJWT2, err := acRolled2.Encode(opPQ)
 	require_NoError(t, err)

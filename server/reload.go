@@ -705,11 +705,12 @@ func (a *allowedAlgorithmsOption) Apply(server *Server) {
 
 	for _, c := range conns {
 		c.mu.Lock()
-		var jwtAlg, pubKey string
+		var jwtAlg, pubKey, proxyKey string
 		if c.user != nil {
 			jwtAlg = c.user.jwtAlg
 		}
 		pubKey = c.pubKey
+		proxyKey = c.proxyKey
 		acc := c.acc
 		c.mu.Unlock()
 
@@ -717,15 +718,30 @@ func (a *allowedAlgorithmsOption) Apply(server *Server) {
 		if jwtAlg != _EMPTY_ && !server.isJWTAlgorithmAllowed(jwtAlg) {
 			disallowed = true
 		}
-		if !disallowed && pubKey != _EMPTY_ && nkeys.IsValidID(pubKey) && !server.isKeyAlgorithmAllowed(nkeys.Algorithm(pubKey)) {
-			disallowed = true
+		if !disallowed && pubKey != _EMPTY_ {
+			if alg := nkeys.Algorithm(pubKey); alg != nkeys.AlgUnknown && !server.isKeyAlgorithmAllowed(alg) {
+				disallowed = true
+			}
+		}
+		if !disallowed && proxyKey != _EMPTY_ {
+			if alg := nkeys.Algorithm(proxyKey); alg != nkeys.AlgUnknown && !server.isKeyAlgorithmAllowed(alg) {
+				disallowed = true
+			}
 		}
 		if !disallowed && acc != nil {
 			acc.mu.RLock()
 			aIssuer := acc.Issuer
+			claimJWT := acc.claimJWT
 			acc.mu.RUnlock()
 			if aIssuer != _EMPTY_ && !server.isTrustedIssuer(aIssuer) {
 				disallowed = true
+			}
+			if !disallowed && claimJWT != _EMPTY_ {
+				if ut, err := jwt.ParseUnverified(claimJWT); err == nil {
+					if alg := ut.Algorithm(); alg != _EMPTY_ && !server.isJWTAlgorithmAllowed(alg) {
+						disallowed = true
+					}
+				}
 			}
 		}
 		if disallowed {
@@ -734,6 +750,41 @@ func (a *allowedAlgorithmsOption) Apply(server *Server) {
 		}
 	}
 	server.Noticef("Reloaded: allowed_algorithms = %v", a.newValue)
+}
+
+type trustedOperatorsOption struct {
+	noopOption
+}
+
+func (t *trustedOperatorsOption) Apply(server *Server) {
+	server.mu.Lock()
+	server.processTrustedKeys()
+	server.lastOpExpErr.Store(0)
+	conns := make([]*client, 0, len(server.clients)+len(server.leafs))
+	for _, c := range server.clients {
+		conns = append(conns, c)
+	}
+	for _, c := range server.leafs {
+		conns = append(conns, c)
+	}
+	server.mu.Unlock()
+
+	for _, c := range conns {
+		c.mu.Lock()
+		acc := c.acc
+		c.mu.Unlock()
+		if acc == nil {
+			continue
+		}
+		acc.mu.RLock()
+		aIssuer := acc.Issuer
+		acc.mu.RUnlock()
+		if aIssuer != _EMPTY_ && !server.isTrustedIssuer(aIssuer) {
+			c.Debugf("Closing connection whose account issuer is no longer trusted after operator reload")
+			c.closeConnection(AuthenticationViolation)
+		}
+	}
+	server.Noticef("Reloaded: trusted operators")
 }
 
 // maxPayloadOption implements the option interface for the `max_payload`
@@ -1767,6 +1818,9 @@ func checkReloadOptions(s *Server, curOpts, newOpts *Options) ([]option, error) 
 	if err := validateOptions(newOpts); err != nil {
 		return nil, err
 	}
+	if err := validateResolverPreloadsForOpts(newOpts); err != nil {
+		return nil, err
+	}
 	return diffOptions(s, curOpts, newOpts)
 }
 
@@ -1966,6 +2020,20 @@ func diffOptions(s *Server, oldOpts, newOpts *Options) ([]option, error) {
 			diffOpts = append(diffOpts, &maxControlLineOption{newValue: newValue.(int32)})
 		case "maxconnectline":
 			diffOpts = append(diffOpts, &maxConnectLineOption{newValue: newValue.(int32)})
+		case "trustedoperators":
+			oldOps := oldValue.([]*jwt.OperatorClaims)
+			newOps := newValue.([]*jwt.OperatorClaims)
+			canReload := len(oldOps) > 0 && len(oldOps) == len(newOps)
+			for i := 0; canReload && i < len(oldOps); i++ {
+				if oldOps[i].Subject != newOps[i].Subject || oldOps[i].SystemAccount != newOps[i].SystemAccount {
+					canReload = false
+				}
+			}
+			if !canReload {
+				return nil, fmt.Errorf("%w for %s: old=%v, new=%v",
+					ErrConfigReloadNotSupported, field.Name, oldValue, newValue)
+			}
+			diffOpts = append(diffOpts, &trustedOperatorsOption{})
 		case "allowedalgorithms":
 			diffOpts = append(diffOpts, &allowedAlgorithmsOption{newValue: newValue.([]string)})
 		case "maxpayload":
@@ -2479,8 +2547,11 @@ func (s *Server) reloadAuthorization(closeCallouts bool) {
 		// Double check any JetStream configs.
 		checkJetStream = s.getJetStream() != nil
 	} else if opts.AccountResolver != nil {
-		s.configureResolver()
-		if _, ok := s.accResolver.(*MemAccResolver); ok {
+		prevResolver := s.accResolver
+		if err := s.configureResolver(); err != nil {
+			s.accResolver = prevResolver
+			s.Errorf("Reloaded: failed to configure account resolver: %v", err)
+		} else if _, ok := s.accResolver.(*MemAccResolver); ok {
 			// Check preloads so we can issue warnings etc if needed.
 			s.checkResolvePreloads()
 			// With a memory resolver we want to do something similar to configured accounts.

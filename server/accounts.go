@@ -123,8 +123,8 @@ type Account struct {
 }
 
 type accountPredecessorState struct {
-	account      string
-	trustExpires int64
+	account     string
+	authExpires int64
 }
 
 type accountIdentities struct {
@@ -189,10 +189,11 @@ func (a *Account) isPredecessorID(id string) bool {
 	return false
 }
 
-// predecessorTrustExpiry returns (exp, true) if issuer or issuerAccount relies
-// on a rolled-over predecessor identity. Once wall-clock now >= exp, the old
-// key trust chain has cryptographically expired.
-func (a *Account) predecessorTrustExpiry(issuer, issuerAccount string) (int64, bool) {
+// predecessorAuthExpiry returns (exp, true) if issuer or issuerAccount relies
+// on a rolled-over predecessor identity. When exp > 0 and wall-clock now >= exp,
+// legacy authentication and classical auth-callout compatibility for that
+// predecessor have expired (while account lineage/HasAccountID remains permanent).
+func (a *Account) predecessorAuthExpiry(issuer, issuerAccount string) (int64, bool) {
 	if a == nil {
 		return 0, false
 	}
@@ -204,8 +205,8 @@ func (a *Account) predecessorTrustExpiry(issuer, issuerAccount string) (int64, b
 	var matched bool
 	for _, p := range ids.predecessors {
 		if issuer == p.account || (issuerAccount != _EMPTY_ && issuerAccount == p.account) {
-			if !matched || (p.trustExpires > 0 && (earliest == 0 || p.trustExpires < earliest)) {
-				earliest = p.trustExpires
+			if !matched || (p.authExpires > 0 && (earliest == 0 || p.authExpires < earliest)) {
+				earliest = p.authExpires
 			}
 			matched = true
 		}
@@ -3269,7 +3270,7 @@ func (a *Account) checkActivation(importAcc *Account, claim *jwt.Import, ea *exp
 		return false
 	}
 	effectiveExp := act.Expires
-	if predExp, isPred := a.predecessorTrustExpiry(act.Issuer, act.IssuerAccount); isPred && predExp > 0 {
+	if predExp, isPred := a.predecessorAuthExpiry(act.Issuer, act.IssuerAccount); isPred && predExp > 0 {
 		if effectiveExp == 0 || predExp < effectiveExp {
 			effectiveExp = predExp
 		}
@@ -3315,7 +3316,7 @@ func (a *Account) checkActivation(importAcc *Account, claim *jwt.Import, ea *exp
 // the account or is an entry in the signing keys, and any predecessor key trust
 // window has not expired.
 func (a *Account) isIssuerClaimTrusted(claims *jwt.ActivationClaims) bool {
-	if predExp, isPred := a.predecessorTrustExpiry(claims.Issuer, claims.IssuerAccount); isPred && predExp > 0 && time.Now().UTC().Unix() >= predExp {
+	if predExp, isPred := a.predecessorAuthExpiry(claims.Issuer, claims.IssuerAccount); isPred && predExp > 0 && time.Now().UTC().Unix() >= predExp {
 		return false
 	}
 	// if no issuer account, issuer must be an active authorized account/predecessor key.
@@ -3722,13 +3723,13 @@ func (a *Account) classicalAuthCalloutCompat(now int64) (classical bool, reqSubj
 		return false, subj, false, 0
 	}
 	// Rolled PQ account: stay in classical compatibility mode while an Ed25519
-	// predecessor's succession trust window is still active.
+	// predecessor's auth_expires window is still active (0 = no automatic time cutoff).
 	if ids := a.identities.Load(); ids != nil && len(ids.predecessors) > 0 {
 		for i := len(ids.predecessors) - 1; i >= 0; i-- {
 			p := ids.predecessors[i]
 			if nkeys.Algorithm(p.account) == nkeys.AlgEd25519 {
-				if p.trustExpires == 0 || now < p.trustExpires {
-					return true, p.account, true, p.trustExpires
+				if p.authExpires == 0 || now < p.authExpires {
+					return true, p.account, true, p.authExpires
 				}
 			}
 		}
@@ -3739,10 +3740,10 @@ func (a *Account) classicalAuthCalloutCompat(now int64) (classical bool, reqSubj
 const authCalloutCompatWarnInterval = int64(time.Hour / time.Second)
 
 // warnAuthCalloutCompat logs a rate-limited warning (at most once per hour per
-// account) advising operators to upgrade their auth-callout service before the
-// predecessor succession token expires.
-func (s *Server) warnAuthCalloutCompat(acc *Account, predID string, trustExpires int64, xkey, reason string) {
-	if s == nil || acc == nil || trustExpires <= 0 {
+// account) advising operators to upgrade their auth-callout service. When
+// authExpires > 0, the warning includes the exact UTC cutover deadline.
+func (s *Server) warnAuthCalloutCompat(acc *Account, predID string, authExpires int64, xkey, reason string) {
+	if s == nil || acc == nil {
 		return
 	}
 	now := time.Now().UTC().Unix()
@@ -3755,13 +3756,18 @@ func (s *Server) warnAuthCalloutCompat(acc *Account, predID string, trustExpires
 			break
 		}
 	}
-	deadline := time.Unix(trustExpires, 0).UTC().Format(time.RFC3339)
 	xkeyNote := _EMPTY_
 	if xkey != _EMPTY_ && nkeys.Algorithm(xkey) == nkeys.AlgX25519 {
 		xkeyNote = " (still using classical X25519 xkey)"
 	}
-	s.Warnf("Auth callout for rolled account %q (predecessor %q) is using classical compatibility mode%s (%s); upgrade auth callout service before %s when predecessor succession expires",
-		acc.currentSubject(), predID, xkeyNote, reason, deadline)
+	if authExpires > 0 {
+		deadline := time.Unix(authExpires, 0).UTC().Format(time.RFC3339)
+		s.Warnf("Auth callout for rolled account %q (predecessor %q) is using classical compatibility mode%s (%s); upgrade auth callout service before %s when predecessor auth_expires",
+			acc.currentSubject(), predID, xkeyNote, reason, deadline)
+	} else {
+		s.Warnf("Auth callout for rolled account %q (predecessor %q) is using classical compatibility mode%s (%s); upgrade auth callout service to post-quantum credentials/xkey",
+			acc.currentSubject(), predID, xkeyNote, reason)
+	}
 }
 
 // isAccountPinned returns true if any identity of a (canonical ID, current subject,
@@ -3905,22 +3911,22 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 
 	alteredScope := map[string]struct{}{}
 
-	// update account identities snapshot (subject, full public key, and predecessor trust windows)
+	// update account identities snapshot (subject, full public key, and predecessor auth_expires)
 	var preds []accountPredecessorState
 	if len(ac.Predecessors) > 0 {
 		if scs, err := ac.VerifySuccessionChain(); err == nil && len(scs) == len(ac.Predecessors) {
 			preds = make([]accountPredecessorState, len(ac.Predecessors))
 			for i, p := range ac.Predecessors {
 				preds[i] = accountPredecessorState{
-					account:      p.Account,
-					trustExpires: scs[i].Expires,
+					account:     p.Account,
+					authExpires: p.AuthExpires,
 				}
 			}
 		} else {
-			// Fail closed on predecessor trust if the succession chain could not be verified.
+			// Fail closed on predecessor auth if the succession chain could not be verified.
 			preds = make([]accountPredecessorState, len(ac.Predecessors))
 			for i, p := range ac.Predecessors {
-				preds[i] = accountPredecessorState{account: p.Account, trustExpires: 1}
+				preds[i] = accountPredecessorState{account: p.Account, authExpires: 1}
 			}
 		}
 	}
@@ -4431,9 +4437,9 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 				}
 			}
 			if jwtIssuer != _EMPTY_ {
-				if predExp, isPred := a.predecessorTrustExpiry(jwtIssuer, jwtIssuerAcc); isPred && predExp > 0 {
+				if predExp, isPred := a.predecessorAuthExpiry(jwtIssuer, jwtIssuerAcc); isPred && predExp > 0 {
 					if time.Now().UTC().Unix() >= predExp {
-						c.Debugf("Predecessor account key trust has expired")
+						c.Debugf("Predecessor account key auth window has expired")
 						c.closeConnection(AuthenticationViolation)
 						continue
 					}
@@ -4751,7 +4757,7 @@ func (m *MemAccResolver) Store(name, claimJWT string) error {
 	defer m.mu.Unlock()
 	if ac != nil {
 		if existing, rolled := m.bindings[ac.Subject]; rolled && existing != _EMPTY_ && existing != ac.Subject {
-			return fmt.Errorf("account %q already rolled over to %q, cannot revert", ac.Subject, existing)
+			return fmt.Errorf("account %q already rolled over to %q, cannot revert: %w", ac.Subject, existing, errAccountAlreadyRolledOver)
 		}
 		if len(ac.Predecessors) > 0 {
 			for i, p := range ac.Predecessors {
@@ -4772,6 +4778,9 @@ func (m *MemAccResolver) Store(name, claimJWT string) error {
 					nextID = ac.Predecessors[i+1].Account
 				}
 				m.bindings[p.Account] = nextID
+				if p.Account != ac.Subject {
+					m.sm.Delete(p.Account)
+				}
 			}
 		}
 		if ac.Subject != _EMPTY_ && ac.HasAccountID(name) {

@@ -1243,3 +1243,75 @@ func TestDirStoreRolloverBindingPersistenceFailureRollsBack(t *testing.T) {
 		})
 	}
 }
+
+func TestDirStoreRolloverSyncConvergence(t *testing.T) {
+	t.Parallel()
+	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opID, _ := opKP.ID()
+
+	accA, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	accAPub, _ := accA.PublicKey()
+	jwtA, err := jwt.NewAccountClaims(accAPub).Encode(opKP)
+	require_NoError(t, err)
+
+	accN, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accNPub, _ := accN.PublicKey()
+	accNID, _ := accN.ID()
+	now := time.Now().UTC()
+	sc := jwt.NewSuccessionClaims(accNPub)
+	sc.Audience = opID
+	sc.NotBefore = now.Add(-time.Minute).Unix()
+	sc.Expires = now.Add(time.Hour).Unix()
+	scTok, err := sc.Encode(accA)
+	require_NoError(t, err)
+
+	acN := jwt.NewAccountClaims(accNPub)
+	acN.Name = "ROLLED"
+	acN.Predecessors = []jwt.AccountPredecessor{
+		{Account: accAPub, Token: scTok, LinkedAt: now.Unix()},
+	}
+	jwtN, err := acN.Encode(opKP)
+	require_NoError(t, err)
+
+	// Peer 1 learns A first, then rolls over to N.
+	dir1 := t.TempDir()
+	peer1, err := NewExpiringDirJWTStore(dir1, false, true, NoDelete, infDur, 0, true, 0, nil)
+	require_NoError(t, err)
+	defer peer1.Close()
+	require_NoError(t, peer1.SaveAcc(accAPub, jwtA))
+	require_NoError(t, peer1.SaveAcc(accNID, jwtN))
+
+	// Superseded A.jwt must be removed from disk, while LoadAcc(A) still returns N.jwt.
+	_, statErr := os.Stat(filepath.Join(dir1, accAPub+fileExtension))
+	require_True(t, os.IsNotExist(statErr))
+	got1, err := peer1.LoadAcc(accAPub)
+	require_NoError(t, err)
+	require_Equal(t, got1, jwtN)
+
+	// Peer 2 learns N directly (never saw A).
+	dir2 := t.TempDir()
+	peer2, err := NewExpiringDirJWTStore(dir2, false, true, NoDelete, infDur, 0, true, 0, nil)
+	require_NoError(t, err)
+	defer peer2.Close()
+	require_NoError(t, peer2.SaveAcc(accNID, jwtN))
+
+	// Hashes MUST match immediately across Peer 1 and Peer 2!
+	require_Equal(t, peer1.Hash(), peer2.Hash())
+
+	// Merging a stale pack containing both A and N into Peer 2 must succeed (no-op for superseded A)
+	// and keep hashes converged.
+	stalePack := fmt.Sprintf("%s|%s\n%s|%s", accAPub, jwtA, accNID, jwtN)
+	require_NoError(t, peer2.Merge(stalePack))
+	require_Equal(t, peer1.Hash(), peer2.Hash())
+
+	// Direct SaveAcc(A, jwtA) still rejects reverting A -> N.
+	require_Error(t, peer2.SaveAcc(accAPub, jwtA))
+
+	// If a stale A.jwt is dropped on disk before Reload, Reload prunes it and keeps Hash converged.
+	require_NoError(t, os.WriteFile(filepath.Join(dir2, accAPub+fileExtension), []byte(jwtA), 0600))
+	require_NoError(t, peer2.Reload())
+	_, statErr = os.Stat(filepath.Join(dir2, accAPub+fileExtension))
+	require_True(t, os.IsNotExist(statErr))
+	require_Equal(t, peer1.Hash(), peer2.Hash())
+}

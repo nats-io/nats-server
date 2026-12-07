@@ -80,17 +80,61 @@ func allowedKeyAlgsFromList(algs []string) map[nkeys.Alg]struct{} {
 	return m
 }
 
-func serverKeyAlgForAllowed(algs []string) nkeys.Alg {
+func serverKeyAlgForOptions(opts *Options) nkeys.Alg {
+	var algs []string
+	if opts != nil {
+		algs = opts.AllowedAlgorithms
+	}
 	allowed := allowedKeyAlgsFromList(algs)
-	for _, pref := range []nkeys.Alg{
-		nkeys.AlgMLDSA44,
-		nkeys.AlgMLDSA65,
-		nkeys.AlgMLDSA87,
-		nkeys.AlgEd25519,
-	} {
-		if _, ok := allowed[pref]; ok {
-			return pref
+	_, edAllowed := allowed[nkeys.AlgEd25519]
+
+	// Determine whether the server is configured for a post-quantum operator
+	// or disallows classical Ed25519. Pure classical deployments (including
+	// classical operators with PQ signing keys added mid-migration) stay on
+	// Ed25519 so INFO.server_id and classical auth-callout server.id remain
+	// identical and 56-char compatible.
+	preferPQ := !edAllowed
+	preferredPQAlg := nkeys.AlgUnknown
+	if !preferPQ && opts != nil {
+		if len(opts.TrustedOperators) > 0 {
+			for _, op := range opts.TrustedOperators {
+				if alg := nkeys.Algorithm(op.Subject); alg.IsPostQuantum() {
+					preferPQ = true
+					if preferredPQAlg == nkeys.AlgUnknown {
+						preferredPQAlg = alg
+					}
+				}
+			}
+		} else {
+			for _, tk := range opts.TrustedKeys {
+				if alg := nkeys.Algorithm(tk); alg.IsPostQuantum() {
+					preferPQ = true
+					if preferredPQAlg == nkeys.AlgUnknown {
+						preferredPQAlg = alg
+					}
+				}
+			}
 		}
+	}
+
+	if preferPQ {
+		if preferredPQAlg.IsPostQuantum() {
+			if _, ok := allowed[preferredPQAlg]; ok {
+				return preferredPQAlg
+			}
+		}
+		for _, pref := range []nkeys.Alg{
+			nkeys.AlgMLDSA44,
+			nkeys.AlgMLDSA65,
+			nkeys.AlgMLDSA87,
+		} {
+			if _, ok := allowed[pref]; ok {
+				return pref
+			}
+		}
+	}
+	if edAllowed {
+		return nkeys.AlgEd25519
 	}
 	return nkeys.AlgMLDSA44
 }

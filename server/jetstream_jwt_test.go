@@ -2506,7 +2506,7 @@ func TestJetStreamJWTPQAccountRolloverLiveAndExpiry(t *testing.T) {
 	acN.Limits.JetStreamLimits = acA.Limits.JetStreamLimits
 	acN.SigningKeys.Add(accAPub)
 	acN.Predecessors = []jwt.AccountPredecessor{
-		{Account: accAPub, Token: scTok, LinkedAt: now.Unix()},
+		{Account: accAPub, Token: scTok, LinkedAt: now.Unix(), AuthExpires: trustExp},
 	}
 	ajwtN, err := acN.Encode(opPQ)
 	require_NoError(t, err)

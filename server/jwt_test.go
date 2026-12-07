@@ -9117,11 +9117,23 @@ func TestJWTPQServerIdentityAndControlLine(t *testing.T) {
 	s := RunServer(baseOpts)
 	defer s.Shutdown()
 
-	require_Equal(t, s.kp.Algorithm(), nkeys.AlgMLDSA44)
+	// Adaptive default: without a PQ operator or PQ-only allowed_algorithms,
+	// server_id stays Ed25519 (56 chars) for classical deployment compatibility.
+	require_Equal(t, s.kp.Algorithm(), nkeys.AlgEd25519)
 	require_True(t, nkeys.IsValidServerID(s.ID()))
-	require_True(t, len(s.ID()) <= 64)
+	require_Equal(t, len(s.ID()), 56)
 	require_True(t, s.xkp != nil && s.xkp.Algorithm() == nkeys.AlgX25519)
 	require_True(t, s.pqxkp != nil && s.pqxkp.Algorithm() == nkeys.AlgXWingMLDSA44)
+
+	// Excluding Ed25519 in allowed_algorithms selects ML-DSA-44 server_id.
+	optsPQOnly := DefaultOptions()
+	optsPQOnly.Port = -1
+	optsPQOnly.AllowedAlgorithms = []string{jwt.AlgorithmMLDSA44}
+	sPQOnly := RunServer(optsPQOnly)
+	defer sPQOnly.Shutdown()
+	require_Equal(t, sPQOnly.kp.Algorithm(), nkeys.AlgMLDSA44)
+	require_True(t, nkeys.IsValidServerID(sPQOnly.ID()))
+	require_True(t, len(sPQOnly.ID()) <= 64)
 
 	optsEd := DefaultOptions()
 	optsEd.Port = -1
@@ -9176,6 +9188,7 @@ func TestJWTPQServerIdentityAndControlLine(t *testing.T) {
 	opts.AccountResolver = mr
 	sPQ := RunServer(opts)
 	defer sPQ.Shutdown()
+	require_Equal(t, sPQ.kp.Algorithm(), nkeys.AlgMLDSA87)
 
 	conn, br, line := pqConnectRaw(t, sPQ, ujwt, usrKP)
 	require_True(t, conn != nil)
@@ -9697,7 +9710,7 @@ func TestJWTPQCrossAccountActivation(t *testing.T) {
 	expAC.Name = "EXP"
 	expAC.SigningKeys.Add(expSKPub)
 	expAC.SigningKeys.Add(expOldPub)
-	expAC.Predecessors = []jwt.AccountPredecessor{{Account: expOldPub, Token: expSCTok, LinkedAt: now.Unix()}}
+	expAC.Predecessors = []jwt.AccountPredecessor{{Account: expOldPub, Token: expSCTok, LinkedAt: now.Unix(), AuthExpires: expSC.Expires}}
 	expAC.Exports.Add(&jwt.Export{
 		Name:     "secret-stream",
 		Subject:  "secret.>",
@@ -9795,7 +9808,7 @@ func TestJWTPQCrossAccountActivation(t *testing.T) {
 	require_NoError(t, err)
 	require_Equal(t, string(msg2.Data), "before-pred-exp")
 
-	// Wait for predecessor trust window to elapse: pred-import must automatically stop delivering!
+	// Wait for predecessor auth_expires window to elapse: pred-import must automatically stop delivering!
 	checkFor(t, 5*time.Second, 150*time.Millisecond, func() error {
 		require_NoError(t, ncExp.Publish("pred.msg", []byte("after-pred-exp")))
 		require_NoError(t, ncExp.Flush())
@@ -9803,5 +9816,443 @@ func TestJWTPQCrossAccountActivation(t *testing.T) {
 			return fmt.Errorf("pred import still active: got %q", string(m.Data))
 		}
 		return nil
+	})
+}
+
+// TestJWTPQReviewRegressions verifies all PR #8998 review fixes:
+// - Jarema #1: Classical operator (even with PQ SK) keeps Ed25519 server_id; PQ operator uses ML-DSA.
+// - Jarema #2: Expired operator logs ERR and can be renewed via config reload without restart.
+// - Jarema #3: resolver_pinned_accounts never fetches remotely or loads unpinned accounts.
+// - Jarema #4: MEM resolver with both A and N in resolver_preload starts and reloads deterministically.
+// - Jarema #6: SuccessionClaims.Expires is enrollment-only; AccountPredecessor.AuthExpires controls runtime cutoff.
+func TestJWTPQReviewRegressions(t *testing.T) {
+	t.Run("ClassicalOperatorKeepsEd25519ServerID", func(t *testing.T) {
+		opEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+		require_NoError(t, err)
+		opEdPub, _ := opEd.PublicKey()
+		opEdSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+		require_NoError(t, err)
+		opEdSKPub, _ := opEdSK.PublicKey()
+
+		oc := jwt.NewOperatorClaims(opEdPub)
+		oc.Name = "OP-CLASSICAL"
+		oc.SigningKeys.Add(opEdSKPub)
+		_, err = oc.Encode(opEd)
+		require_NoError(t, err)
+
+		opts := DefaultOptions()
+		opts.Port = -1
+		opts.TrustedOperators = []*jwt.OperatorClaims{oc}
+		opts.AccountResolver = &MemAccResolver{}
+		s := RunServer(opts)
+		defer s.Shutdown()
+
+		require_Equal(t, s.kp.Algorithm(), nkeys.AlgEd25519)
+		require_Equal(t, s.legacyPub, s.ID())
+	})
+
+	t.Run("ExpiredOperatorLogsErrAndRenewsOnReload", func(t *testing.T) {
+		opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+		require_NoError(t, err)
+		opPub, _ := opKP.PublicKey()
+
+		accKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+		require_NoError(t, err)
+		accPub, _ := accKP.PublicKey()
+		accID, _ := accKP.ID()
+		ac := jwt.NewAccountClaims(accPub)
+		ac.Name = "APP"
+		ajwt, err := ac.Encode(opKP)
+		require_NoError(t, err)
+
+		uKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+		require_NoError(t, err)
+		uPub, _ := uKP.PublicKey()
+		ujwt, err := jwt.NewUserClaims(uPub).Encode(accKP)
+		require_NoError(t, err)
+
+		ocShort := jwt.NewOperatorClaims(opPub)
+		ocShort.Name = "OP-EXP"
+		ocShort.Expires = time.Now().UTC().Add(1 * time.Second).Unix()
+		ojwtShort, err := ocShort.Encode(opKP)
+		require_NoError(t, err)
+
+		renderConf := func(ojwt string) []byte {
+			return fmt.Appendf(nil, `
+				port: -1
+				operator: %s
+				resolver: MEMORY
+				resolver_preload: {
+					%s: %s
+				}
+			`, ojwt, accID, ajwt)
+		}
+		conf := createConfFile(t, renderConf(ojwtShort))
+		defer removeFile(t, conf)
+
+		s, _ := RunServerWithConfig(conf)
+		defer s.Shutdown()
+
+		capture := &captureErrorLogger{errCh: make(chan string, 16)}
+		s.SetLogger(capture, false, false)
+
+		// Wait until operator expires; login must fail AND log a clear ERR.
+		checkFor(t, 4*time.Second, 150*time.Millisecond, func() error {
+			conn, _, line := pqConnectRaw(t, s, ujwt, uKP)
+			if conn != nil {
+				conn.Close()
+			}
+			if !strings.Contains(line, "Authorization Violation") {
+				return fmt.Errorf("expected rejection after operator expiry, got %q", line)
+			}
+			return nil
+		})
+		select {
+		case msg := <-capture.errCh:
+			require_Contains(t, msg, "JWT expired")
+		case <-time.After(time.Second):
+			t.Fatalf("expected ERR log mentioning expired operator JWT")
+		}
+
+		// Renew operator JWT and reload without restart -> auth immediately recovers!
+		ocRenewed := jwt.NewOperatorClaims(opPub)
+		ocRenewed.Name = "OP-EXP"
+		ocRenewed.Expires = time.Now().UTC().Add(time.Hour).Unix()
+		ojwtRenewed, err := ocRenewed.Encode(opKP)
+		require_NoError(t, err)
+		require_NoError(t, os.WriteFile(conf, renderConf(ojwtRenewed), 0600))
+		require_NoError(t, s.Reload())
+
+		conn, _, line := pqConnectRaw(t, s, ujwt, uKP)
+		require_True(t, conn != nil)
+		conn.Close()
+		require_True(t, strings.HasPrefix(line, "+OK"))
+	})
+
+	t.Run("PinnedAccountsNeverLoadUnpinnedOrFetchRemotely", func(t *testing.T) {
+		opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+		require_NoError(t, err)
+		opPub, _ := opKP.PublicKey()
+		opID, _ := opKP.ID()
+		sysKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+		sysPub, _ := sysKP.PublicKey()
+		sysID, _ := sysKP.ID()
+		oc := jwt.NewOperatorClaims(opPub)
+		oc.Name = "OP-PINNED"
+		oc.SystemAccount = sysID
+		ojwt, err := oc.Encode(opKP)
+		require_NoError(t, err)
+		sysJWT, err := jwt.NewAccountClaims(sysPub).Encode(opKP)
+		require_NoError(t, err)
+
+		// Pinned account A rolled to N (stored locally).
+		accA, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+		accAPub, _ := accA.PublicKey()
+		accN, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+		accNPub, _ := accN.PublicKey()
+		accNID, _ := accN.ID()
+		now := time.Now().UTC()
+		sc := jwt.NewSuccessionClaims(accNPub)
+		sc.Audience = opID
+		sc.NotBefore = now.Add(-time.Minute).Unix()
+		sc.Expires = now.Add(time.Hour).Unix()
+		scTok, err := sc.Encode(accA)
+		require_NoError(t, err)
+		acN := jwt.NewAccountClaims(accNPub)
+		acN.Name = "PINNED"
+		acN.Predecessors = []jwt.AccountPredecessor{{Account: accAPub, Token: scTok, LinkedAt: now.Unix()}}
+		jwtN, err := acN.Encode(opKP)
+		require_NoError(t, err)
+
+		// Unpinned account B (also present in local store, with JetStream enabled).
+		accB, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+		accBPub, _ := accB.PublicKey()
+		accBID, _ := accB.ID()
+		acB := jwt.NewAccountClaims(accBPub)
+		acB.Name = "UNPINNED"
+		acB.Limits.JetStreamLimits = jwt.JetStreamLimits{MemoryStorage: 1024 * 1024}
+		jwtB, err := acB.Encode(opKP)
+		require_NoError(t, err)
+
+		conf := createConfFile(t, fmt.Appendf(nil, `
+			port: -1
+			server_name: S-PINNED
+			jetstream: { store_dir: %q }
+			operator: %s
+			system_account: %s
+			resolver: MEMORY
+			resolver_preload: {
+				%s: %s
+				%s: %s
+				%s: %s
+			}
+			resolver_pinned_accounts: [%s]
+		`, t.TempDir(), ojwt, sysID, sysID, sysJWT, accNID, jwtN, accBID, jwtB, accAPub))
+		defer removeFile(t, conf)
+		s, _ := RunServerWithConfig(conf)
+		defer s.Shutdown()
+
+		// 1. Anonymous client with self-signed JWT claiming unpinned account B must be rejected
+		// WITHOUT loading B into s.accounts!
+		uB, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+		uBPub, _ := uB.PublicKey()
+		uBJWT, err := jwt.NewUserClaims(uBPub).Encode(accB)
+		require_NoError(t, err)
+		connB, _, lineB := pqConnectRaw(t, s, uBJWT, uB)
+		if connB != nil {
+			connB.Close()
+		}
+		require_Contains(t, lineB, "Authorization Violation")
+		_, loadedB := s.loadAccount(accBID)
+		require_False(t, loadedB)
+
+		// 2. Bogus unknown account ID fails fast (no 1.9s fetch stall).
+		bogusAcc, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+		uBogus, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+		uBogusPub, _ := uBogus.PublicKey()
+		uBogusJWT, err := jwt.NewUserClaims(uBogusPub).Encode(bogusAcc)
+		require_NoError(t, err)
+		start := time.Now()
+		connBogus, _, lineBogus := pqConnectRaw(t, s, uBogusJWT, uBogus)
+		if connBogus != nil {
+			connBogus.Close()
+		}
+		require_Contains(t, lineBogus, "Authorization Violation")
+		require_True(t, time.Since(start) < 500*time.Millisecond)
+
+		// 3. Rolled successor N of pinned account A IS accepted from local state!
+		uN, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+		uNPub, _ := uN.PublicKey()
+		uNJWT, err := jwt.NewUserClaims(uNPub).Encode(accN)
+		require_NoError(t, err)
+		connN, _, lineN := pqConnectRaw(t, s, uNJWT, uN)
+		require_True(t, connN != nil)
+		connN.Close()
+		require_True(t, strings.HasPrefix(lineN, "+OK"))
+	})
+
+	t.Run("MemResolverPreloadWithAAndNAndRepeatedReloads", func(t *testing.T) {
+		opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+		require_NoError(t, err)
+		opPub, _ := opKP.PublicKey()
+		opID, _ := opKP.ID()
+		oc := jwt.NewOperatorClaims(opPub)
+		oc.Name = "OP-MEM-RELOAD"
+		ojwt, err := oc.Encode(opKP)
+		require_NoError(t, err)
+
+		accA, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+		accAPub, _ := accA.PublicKey()
+		jwtA, err := jwt.NewAccountClaims(accAPub).Encode(opKP)
+		require_NoError(t, err)
+
+		accN, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+		accNPub, _ := accN.PublicKey()
+		accNID, _ := accN.ID()
+		now := time.Now().UTC()
+		sc := jwt.NewSuccessionClaims(accNPub)
+		sc.Audience = opID
+		sc.NotBefore = now.Add(-time.Minute).Unix()
+		sc.Expires = now.Add(time.Hour).Unix()
+		scTok, err := sc.Encode(accA)
+		require_NoError(t, err)
+		acN := jwt.NewAccountClaims(accNPub)
+		acN.Name = "ROLLED"
+		acN.Predecessors = []jwt.AccountPredecessor{{Account: accAPub, Token: scTok, LinkedAt: now.Unix()}}
+		jwtN, err := acN.Encode(opKP)
+		require_NoError(t, err)
+
+		var preloadBuf strings.Builder
+		fmt.Fprintf(&preloadBuf, "\t%s: %s\n", accAPub, jwtA)
+		fmt.Fprintf(&preloadBuf, "\t%s: %s\n", accNID, jwtN)
+		extraIDs := make([]string, 0, 12)
+		for i := 0; i < 12; i++ {
+			ekp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+			epub, _ := ekp.PublicKey()
+			eid, _ := ekp.ID()
+			eac := jwt.NewAccountClaims(epub)
+			eac.Name = fmt.Sprintf("ACC-%d", i)
+			ejwt, err := eac.Encode(opKP)
+			require_NoError(t, err)
+			fmt.Fprintf(&preloadBuf, "\t%s: %s\n", eid, ejwt)
+			extraIDs = append(extraIDs, eid)
+		}
+
+		confContent := fmt.Appendf(nil, `
+			port: -1
+			operator: %s
+			resolver: MEMORY
+			resolver_preload: {
+%s
+			}
+		`, ojwt, preloadBuf.String())
+		conf := createConfFile(t, confContent)
+		defer removeFile(t, conf)
+
+		s, _ := RunServerWithConfig(conf)
+		defer s.Shutdown()
+
+		// Load all accounts into memory first.
+		_, err = s.LookupAccount(accNID)
+		require_NoError(t, err)
+		for _, eid := range extraIDs {
+			_, err = s.LookupAccount(eid)
+			require_NoError(t, err)
+		}
+
+		// 25 consecutive reloads with both A and N in resolver_preload must never fail or drop live accounts.
+		for i := 0; i < 25; i++ {
+			require_NoError(t, s.Reload())
+			for _, eid := range extraIDs {
+				_, ok := s.loadAccount(eid)
+				require_True(t, ok)
+			}
+			_, ok := s.loadAccount(accNID)
+			require_True(t, ok)
+		}
+
+		// Invalid preload must fail Reload() cleanly without deleting any live accounts.
+		badConf := fmt.Appendf(nil, `
+			port: -1
+			operator: %s
+			resolver: MEMORY
+			resolver_preload: {
+				%s: "not-a-jwt"
+			}
+		`, ojwt, accNID)
+		require_NoError(t, os.WriteFile(conf, badConf, 0600))
+		require_Error(t, s.Reload())
+		for _, eid := range extraIDs {
+			_, ok := s.loadAccount(eid)
+			require_True(t, ok)
+		}
+	})
+
+	t.Run("ConsentExpVsAuthExpiresSeparation", func(t *testing.T) {
+		opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+		require_NoError(t, err)
+		opPub, _ := opKP.PublicKey()
+		opID, _ := opKP.ID()
+		oc := jwt.NewOperatorClaims(opPub)
+		oc.Name = "OP-AUTH-EXP"
+		_, err = oc.Encode(opKP)
+		require_NoError(t, err)
+
+		accA, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+		accAPub, _ := accA.PublicKey()
+		skCarried, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+		skCarriedPub, _ := skCarried.PublicKey()
+		accN, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+		accNPub, _ := accN.PublicKey()
+		accNID, _ := accN.ID()
+
+		// Enrollment consent expired 24h ago, but LinkedAt was inside its [nbf, exp] window!
+		past := time.Now().UTC().Add(-48 * time.Hour)
+		sc := jwt.NewSuccessionClaims(accNPub)
+		sc.Audience = opID
+		sc.NotBefore = past.Add(-time.Hour).Unix()
+		sc.Expires = past.Add(24 * time.Hour).Unix()
+		scTok, err := sc.Encode(accA)
+		require_NoError(t, err)
+
+		// Case 1: AuthExpires == 0 -> short-lived consent expiry MUST NOT cut off A-era users!
+		acNoCutoff := jwt.NewAccountClaims(accNPub)
+		acNoCutoff.Name = "APP"
+		acNoCutoff.SigningKeys.Add(accAPub, skCarriedPub)
+		acNoCutoff.Predecessors = []jwt.AccountPredecessor{
+			{Account: accAPub, Token: scTok, LinkedAt: past.Unix()},
+		}
+		jwtNoCutoff, err := acNoCutoff.Encode(opKP)
+		require_NoError(t, err)
+
+		mr := &MemAccResolver{}
+		require_NoError(t, mr.Store(accNID, jwtNoCutoff))
+
+		opts := DefaultOptions()
+		opts.Port = -1
+		opts.TrustedOperators = []*jwt.OperatorClaims{oc}
+		opts.AccountResolver = mr
+		s := RunServer(opts)
+		defer s.Shutdown()
+
+		// User signed directly by A.
+		uA, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+		uAPub, _ := uA.PublicKey()
+		uAJWT, err := jwt.NewUserClaims(uAPub).Encode(accA)
+		require_NoError(t, err)
+
+		// User signed by carried-forward SK with issuer_account = A.
+		uSKA, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+		uSKAPub, _ := uSKA.PublicKey()
+		ucSKA := jwt.NewUserClaims(uSKAPub)
+		ucSKA.IssuerAccount = accAPub
+		uSKAJWT, err := ucSKA.Encode(skCarried)
+		require_NoError(t, err)
+
+		// User signed by carried-forward SK with issuer_account = N.
+		uSKN, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+		uSKNPub, _ := uSKN.PublicKey()
+		ucSKN := jwt.NewUserClaims(uSKNPub)
+		ucSKN.IssuerAccount = accNID
+		uSKNJWT, err := ucSKN.Encode(skCarried)
+		require_NoError(t, err)
+
+		// With AuthExpires == 0, ALL THREE must authenticate even though sc.Expires is 24h in the past!
+		for name, pair := range map[string]struct {
+			tok string
+			kp  nkeys.KeyPair
+		}{
+			"uA":   {uAJWT, uA},
+			"uSKA": {uSKAJWT, uSKA},
+			"uSKN": {uSKNJWT, uSKN},
+		} {
+			conn, _, line := pqConnectRaw(t, s, pair.tok, pair.kp)
+			require_True(t, conn != nil)
+			conn.Close()
+			if !strings.HasPrefix(line, "+OK") {
+				t.Fatalf("expected %s to connect with AuthExpires=0 despite expired consent, got %q", name, line)
+			}
+		}
+
+		// Case 2: Operator sets AuthExpires in the past (still > LinkedAt):
+		// uA and uSKA (issuer_account=A) MUST be rejected even while A & SK remain in SigningKeys,
+		// while uSKN (issuer_account=N) STILL succeeds and HasAccountID(A) remains permanent!
+		acWithCutoff := jwt.NewAccountClaims(accNPub)
+		acWithCutoff.Name = "APP"
+		acWithCutoff.SigningKeys.Add(accAPub, skCarriedPub)
+		acWithCutoff.Predecessors = []jwt.AccountPredecessor{
+			{Account: accAPub, Token: scTok, LinkedAt: past.Unix(), AuthExpires: past.Add(12 * time.Hour).Unix()},
+		}
+		jwtWithCutoff, err := acWithCutoff.Encode(opKP)
+		require_NoError(t, err)
+		acc, err := s.LookupAccount(accNID)
+		require_NoError(t, err)
+		require_NoError(t, s.updateAccountWithClaimJWT(acc, jwtWithCutoff))
+
+		// Lineage must stay intact!
+		require_True(t, acc.hasAccountID(accAPub))
+		require_True(t, acc.hasAccountID(accNID))
+
+		for name, pair := range map[string]struct {
+			tok string
+			kp  nkeys.KeyPair
+		}{
+			"uA":   {uAJWT, uA},
+			"uSKA": {uSKAJWT, uSKA},
+		} {
+			conn, _, line := pqConnectRaw(t, s, pair.tok, pair.kp)
+			if conn != nil {
+				conn.Close()
+			}
+			if !strings.Contains(line, "Authorization Violation") {
+				t.Fatalf("expected %s to be rejected after AuthExpires, got %q", name, line)
+			}
+		}
+
+		// Carried-forward SK signing for N still works!
+		connSKN, _, lineSKN := pqConnectRaw(t, s, uSKNJWT, uSKN)
+		require_True(t, connSKN != nil)
+		connSKN.Close()
+		require_True(t, strings.HasPrefix(lineSKN, "+OK"))
 	})
 }

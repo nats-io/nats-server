@@ -1033,11 +1033,9 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options) (au
 				}
 			}
 			if !pinned {
-				// Account may be a rolled-over successor ID not yet loaded into memory.
-				if fetched, ferr := s.LookupAccount(issuer); ferr == nil && fetched != nil && isAccountPinned(fetched, pinnedAcounts) {
-					acc = fetched
-					pinned = true
-				}
+				// Account may be a rolled-over successor ID present in local resolver state
+				// whose predecessor is pinned. Never fetch remotely or load unpinned accounts.
+				pinned = s.isPinnedSuccessorLocal(issuer, pinnedAcounts)
 			}
 			if !pinned {
 				c.Debugf("Account %s not listed as operator pinned account", issuer)
@@ -1053,10 +1051,19 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options) (au
 		}
 		acc.mu.RLock()
 		aissuer := acc.Issuer
+		accClaimJWT := acc.claimJWT
 		acc.mu.RUnlock()
 		if !s.isTrustedIssuer(aissuer) {
 			c.Debugf("Account JWT not signed by trusted operator")
 			return false
+		}
+		if accClaimJWT != _EMPTY_ {
+			if accUT, err := jwt.ParseUnverified(accClaimJWT); err == nil {
+				if alg := accUT.Algorithm(); alg != _EMPTY_ && !s.isJWTAlgorithmAllowed(alg) {
+					c.Debugf("Account JWT uses disallowed algorithm %q", alg)
+					return false
+				}
+			}
 		}
 		verified, err := ut.Verify(acc.resolveKey, s.verifyOptions()...)
 		if err != nil {
@@ -1073,9 +1080,9 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options) (au
 			c.Debugf("User JWT no longer valid: %+v", vr)
 			return false
 		}
-		predExp, isPred := acc.predecessorTrustExpiry(juc.Issuer, juc.IssuerAccount)
+		predExp, isPred := acc.predecessorAuthExpiry(juc.Issuer, juc.IssuerAccount)
 		if isPred && predExp > 0 && time.Now().UTC().Unix() >= predExp {
-			c.Debugf("Predecessor account key trust has expired")
+			c.Debugf("Predecessor account key auth window has expired")
 			return false
 		}
 		// Reject tokens signed directly by a non-principal, non-predecessor signing key

@@ -9,7 +9,7 @@ require (
 	github.com/google/go-tpm v0.9.8
 	github.com/klauspost/compress v1.20.4
 	github.com/minio/highwayhash v1.0.4
-	github.com/nats-io/jwt/v2 v2.8.4-0.20261206001623-c7beb6c6715f
+	github.com/nats-io/jwt/v2 v2.8.4-0.20261207132229-c7aa4ec7e3e5
 	github.com/nats-io/nats.go v1.55.0
 	github.com/nats-io/nkeys v0.4.19-0.20261205143250-03ad4d12de88
 	github.com/nats-io/nuid v1.0.1

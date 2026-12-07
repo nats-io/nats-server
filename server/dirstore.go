@@ -43,7 +43,10 @@ const (
 )
 
 // Returned if a delete is ignored, since the JWT was re-issued after it.
-var errJWTReissued = errors.New("jwt was re-issued after the delete")
+var (
+	errJWTReissued              = errors.New("jwt was re-issued after the delete")
+	errAccountAlreadyRolledOver = errors.New("account already rolled over")
+)
 
 // validatePathExists checks that the provided path exists and is a dir if requested
 func validatePathExists(path string, dir bool) (string, error) {
@@ -194,10 +197,17 @@ func NewExpiringDirJWTStore(dirPath string, shard bool, create bool, delete dele
 	theStore.Lock()
 	err = filepath.Walk(dirPath, func(path string, info os.FileInfo, err error) error {
 		if strings.HasSuffix(path, fileExtension) {
+			_, file := filepath.Split(path)
+			pkey := strings.TrimSuffix(file, fileExtension)
+			if next, rolled := theStore.rolloverBindings[pkey]; rolled && next != _EMPTY_ && next != pkey {
+				if !theStore.readonly {
+					_ = os.Remove(path)
+				}
+				return nil
+			}
 			if theJwt, err := os.ReadFile(path); err == nil {
 				hash := sha256.Sum256(theJwt)
-				_, file := filepath.Split(path)
-				theStore.expiration.track(strings.TrimSuffix(file, fileExtension), &hash, string(theJwt))
+				theStore.expiration.track(pkey, &hash, string(theJwt))
 			}
 		}
 		return nil
@@ -412,10 +422,19 @@ func (store *DirJWTStore) Reload() error {
 	store.Unlock()
 	return filepath.Walk(store.directory, func(path string, info os.FileInfo, err error) error {
 		if strings.HasSuffix(path, fileExtension) {
+			_, file := filepath.Split(path)
+			pkey := strings.TrimSuffix(file, fileExtension)
+			store.Lock()
+			next, rolled := store.rolloverBindings[pkey]
+			store.Unlock()
+			if rolled && next != _EMPTY_ && next != pkey {
+				if !store.readonly {
+					_ = os.Remove(path)
+				}
+				return nil
+			}
 			if theJwt, err := os.ReadFile(path); err == nil {
 				hash := sha256.Sum256(theJwt)
-				_, file := filepath.Split(path)
-				pkey := strings.TrimSuffix(file, fileExtension)
 				notify := isCache // for cache, issue cb even when file not present (may have been evicted)
 				if i, ok := idx[pkey]; ok {
 					notify = !bytes.Equal(i.Value.(*jwtItem).hash[:], hash[:])
@@ -575,7 +594,7 @@ func (store *DirJWTStore) checkRolloverLocked(theJWT string, verified *jwt.Accou
 		}
 	}
 	if existing, rolled := store.rolloverBindings[ac.Subject]; rolled && existing != _EMPTY_ && existing != ac.Subject {
-		return nil, fmt.Errorf("account %q already rolled over to %q, cannot revert", ac.Subject, existing)
+		return nil, fmt.Errorf("account %q already rolled over to %q, cannot revert: %w", ac.Subject, existing, errAccountAlreadyRolledOver)
 	}
 	if len(ac.Predecessors) == 0 {
 		return nil, nil
@@ -906,6 +925,19 @@ func (store *DirJWTStore) writeAndRecordRolloverLocked(path, publicKey, theJWT s
 		}
 		return false, nil, err
 	}
+	// Remove and untrack superseded predecessor JWT files now that N.jwt and
+	// rollover_bindings.json are durably committed. LoadAcc(pred) continues
+	// resolving pred -> N via rolloverBindings, while Hash() and Pack() stay
+	// identical across peers regardless of whether they learned A or N first.
+	for _, p := range preds {
+		if p == _EMPTY_ || p == publicKey {
+			continue
+		}
+		if pp := store.pathForKey(p); pp != _EMPTY_ {
+			_ = os.Remove(pp)
+		}
+		store.expiration.unTrack(p)
+	}
 	return changed, preds, nil
 }
 
@@ -1020,6 +1052,11 @@ func (store *DirJWTStore) saveIfNewer(publicKey string, theJWT string) error {
 	links, err := store.checkRolloverLocked(theJWT, verifiedAC)
 	if err != nil {
 		store.Unlock()
+		if errors.Is(err, errAccountAlreadyRolledOver) {
+			// Peer packed a superseded predecessor JWT during sync; ignore as a no-op
+			// so Merge converges once the peer learns the successor JWT.
+			return nil
+		}
 		return err
 	}
 	cb := store.changed
