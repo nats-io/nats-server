@@ -3975,6 +3975,47 @@ func TestJetStreamConsumerAckV1NameWithPercent(t *testing.T) {
 	})
 }
 
+func TestJetStreamConsumerAckFormatFollowsFeatureFlag(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}})
+	require_NoError(t, err)
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "C", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+	for range 2 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+
+	sub, err := js.PullSubscribe("foo", "C", nats.Bind("TEST", "C"))
+	require_NoError(t, err)
+	fetchAck := func(prefix string) {
+		t.Helper()
+		msgs, err := sub.Fetch(1)
+		require_NoError(t, err)
+		require_True(t, strings.HasPrefix(msgs[0].Reply, prefix))
+		require_NoError(t, msgs[0].AckSync())
+	}
+
+	// Enabled by default.
+	fetchAck("$JS.ACK._.")
+
+	// Disabling switches the existing consumer to v1.
+	opts := s.getOpts().Clone()
+	opts.FeatureFlags = map[string]bool{FeatureFlagJsAckFormatV2: false}
+	s.setOpts(opts)
+	fetchAck("$JS.ACK.TEST.C.")
+
+	ci, err := js.ConsumerInfo("TEST", "C")
+	require_NoError(t, err)
+	require_Equal(t, ci.NumAckPending, 0)
+	require_Equal(t, ci.AckFloor.Stream, 2)
+}
+
 func TestJetStreamConsumerAckV2NameWithPercent(t *testing.T) {
 	opts := DefaultTestOptions
 	opts.Port = -1
