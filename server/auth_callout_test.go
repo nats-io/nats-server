@@ -1318,6 +1318,72 @@ func createBasicAccount(t *testing.T, name string, accKp nkeys.KeyPair, addDeny 
 	return genCredsFile(t, ujwt, seed)
 }
 
+func TestAuthCalloutOperatorModeInvalidSentinelDoesNotCallout(t *testing.T) {
+	_, spub := createKey(t)
+	sysClaim := jwt.NewAccountClaims(spub)
+	sysJWT, err := sysClaim.Encode(oKp)
+	require_NoError(t, err)
+
+	akp, apub := createKey(t)
+	authUser, authCreds := createAuthServiceUser(t, akp)
+	defer removeFile(t, authCreds)
+	authClaim := jwt.NewAccountClaims(apub)
+	authClaim.EnableExternalAuthorization(authUser)
+	authJWT, err := authClaim.Encode(oKp)
+	require_NoError(t, err)
+
+	sentinel, err := nkeys.CreateUser()
+	require_NoError(t, err)
+	sentinelPub, err := sentinel.PublicKey()
+	require_NoError(t, err)
+	sentinelClaim := jwt.NewUserClaims(sentinelPub)
+	sentinelClaim.Pub.Deny.Add(">")
+	sentinelClaim.Sub.Deny.Add(">")
+	sentinelJWT, err := sentinelClaim.Encode(akp)
+	require_NoError(t, err)
+
+	conf := fmt.Sprintf(`
+		listen: 127.0.0.1:-1
+		operator: %s
+		system_account: %s
+		resolver: MEM
+		resolver_preload: {
+			%s: %s
+			%s: %s
+		}
+	`, ojwt, spub, apub, authJWT, spub, sysJWT)
+
+	var callouts atomic.Uint32
+	at := NewAuthTest(t, conf, func(_ *nats.Msg) {
+		callouts.Add(1)
+	}, nats.UserCredentials(authCreds))
+	defer at.Cleanup()
+
+	globalRequests := make(chan struct{}, 1)
+	sub, err := at.srv.gacc.subscribeInternal(AuthCalloutSubject, func(_ *subscription, _ *client, _ *Account, _, _ string, _ []byte) {
+		globalRequests <- struct{}{}
+	})
+	require_NoError(t, err)
+	defer at.srv.gacc.unsubscribeInternal(sub)
+
+	other, _ := createKey(t)
+	_, err = at.NewClient(
+		nats.UserJWT(
+			func() (string, error) { return sentinelJWT, nil },
+			func(nonce []byte) ([]byte, error) { return other.Sign(nonce) },
+		),
+		nats.UserInfo("victim", "password"),
+		nats.Token("token"),
+	)
+	require_Error(t, err)
+	require_Equal(t, callouts.Load(), uint32(0))
+	select {
+	case <-globalRequests:
+		t.Fatal("Invalid sentinel triggered an auth callout in the global account")
+	case <-time.After(250 * time.Millisecond):
+	}
+}
+
 func createScopedUser(t *testing.T, accKp nkeys.KeyPair, sk nkeys.KeyPair) (creds string) {
 	t.Helper()
 	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, sk.Algorithm())
