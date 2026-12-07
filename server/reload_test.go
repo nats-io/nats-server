@@ -8141,14 +8141,14 @@ func TestConfigReloadFeatureFlags(t *testing.T) {
 	tmpl := `
 		listen: 127.0.0.1:-1
 		jetstream { store_dir: %q }
-		feature_flags { js_ack_fc_v2: %v, js_api_reply_v2: %v }
+		feature_flags { js_ack_fc_v2: %v }
 		accounts {
 			A { jetstream: enabled, users [{user: a, password: pwd}] }
 			$SYS { users [{user: sys, password: pwd}] }
 		}
 	`
 	storeDir := t.TempDir()
-	conf := createConfFile(t, fmt.Appendf(nil, tmpl, storeDir, true, true))
+	conf := createConfFile(t, fmt.Appendf(nil, tmpl, storeDir, true))
 	s, _ := RunServerWithConfig(conf)
 	defer s.Shutdown()
 
@@ -8175,19 +8175,17 @@ func TestConfigReloadFeatureFlags(t *testing.T) {
 	}
 
 	fetchAck("$JS.ACK._.")
-	require_True(t, strings.HasPrefix(s.infoReplySubject("A", "TEST", "C"), "$JSC.R._."))
 
 	snc := natsConnect(t, s.ClientURL(), nats.UserInfo("sys", "pwd"))
 	defer snc.Close()
 	statsz := natsSubSync(t, snc, fmt.Sprintf(serverStatsSubj, s.ID()))
 	natsFlush(t, snc)
 
-	changeCurrentConfigContentWithNewContent(t, conf, fmt.Appendf(nil, tmpl, storeDir, false, false))
+	changeCurrentConfigContentWithNewContent(t, conf, fmt.Appendf(nil, tmpl, storeDir, false))
 	require_NoError(t, s.Reload())
 
 	// The existing consumer switches to the v1 ack format.
 	fetchAck("$JS.ACK.TEST.C.")
-	require_Equal(t, len(strings.Split(s.infoReplySubject("A", "TEST", "C"), ".")), 3)
 
 	ci, err := js.ConsumerInfo("TEST", "C")
 	require_NoError(t, err)
@@ -8195,9 +8193,8 @@ func TestConfigReloadFeatureFlags(t *testing.T) {
 
 	// Statsz reflects the reloaded flags, skipping any sent before the reload.
 	expected := map[string]bool{
-		FeatureFlagJsAckFormatV2:      false,
-		FeatureFlagJsAPIReplyFormatV2: false,
-		FeatureFlagJsSnapshotSources:  true,
+		FeatureFlagJsAckFormatV2:     false,
+		FeatureFlagJsRaftDeleteRange: false,
 	}
 	checkFor(t, 2*time.Second, 0, func() error {
 		msg := natsNexMsg(t, statsz, time.Second)
