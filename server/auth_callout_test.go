@@ -5468,3 +5468,362 @@ func TestAuthCalloutPQDualXKeyAndPredecessorExpiry(t *testing.T) {
 		t.Fatalf("expected predecessor-signed auth callout session to expire at SuccessionClaims.Expires")
 	}
 }
+
+func TestAuthCalloutPQClassicalCompatAndRolloverCutover(t *testing.T) {
+	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPQPub, _ := opPQ.PublicKey()
+	opPQID, _ := opPQ.ID()
+	opEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opEdPub, _ := opEd.PublicKey()
+
+	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	sysPub, _ := sysKP.PublicKey()
+	sysID, _ := sysKP.ID()
+
+	oc := jwt.NewOperatorClaims(opPQPub)
+	oc.Name = "OP-CALLOUT-COMPAT"
+	oc.SigningKeys.Add(opEdPub)
+	oc.SystemAccount = sysID
+	_, err = oc.Encode(opPQ)
+	require_NoError(t, err)
+
+	sysJWT, err := jwt.NewAccountClaims(sysPub).Encode(opPQ)
+	require_NoError(t, err)
+
+	// Classical Ed25519 callout account + classical auth service user + classical X25519 xkey.
+	accOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	accOldPub, _ := accOld.PublicKey()
+	svcOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	svcOldPub, _ := svcOld.PublicKey()
+	svcOldSeed, _ := svcOld.Seed()
+	xkpOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteCurve, nkeys.AlgX25519)
+	xpubOld, _ := xkpOld.PublicKey()
+
+	acOld := jwt.NewAccountClaims(accOldPub)
+	acOld.Name = "CALLOUT-COMPAT"
+	acOld.EnableExternalAuthorization(svcOldPub)
+	acOld.Authorization.XKey = xpubOld
+	accOldJWT, err := acOld.Encode(opEd)
+	require_NoError(t, err)
+
+	svcOldJWT, err := jwt.NewUserClaims(svcOldPub).Encode(accOld)
+	require_NoError(t, err)
+	svcOldCredsBytes, err := jwt.FormatUserConfig(svcOldJWT, svcOldSeed)
+	require_NoError(t, err)
+	svcOldCreds := filepath.Join(t.TempDir(), "svc-old.creds")
+	require_NoError(t, os.WriteFile(svcOldCreds, svcOldCredsBytes, 0600))
+
+	sentOldKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	sentOldPub, _ := sentOldKP.PublicKey()
+	sentOldUC := jwt.NewUserClaims(sentOldPub)
+	sentOldUC.BearerToken = true
+	sentOldJWT, err := sentOldUC.Encode(accOld)
+	require_NoError(t, err)
+
+	mr := &MemAccResolver{}
+	require_NoError(t, mr.Store(sysID, sysJWT))
+	require_NoError(t, mr.Store(accOldPub, accOldJWT))
+
+	opts := DefaultOptions()
+	opts.Port = -1
+	opts.TrustedOperators = []*jwt.OperatorClaims{oc}
+	opts.AccountResolver = mr
+	s := RunServer(opts)
+	defer s.Shutdown()
+
+	// Default server identity must still be PQ (ML-DSA-44).
+	require_Equal(t, nkeys.Algorithm(s.ID()), nkeys.AlgMLDSA44)
+
+	warnLog := &captureWarnLogger{warn: make(chan string, 32)}
+	s.SetLogger(warnLog, false, false)
+
+	type observedReq struct {
+		alg      string
+		issuer   string
+		serverID string
+		subject  string
+		expires  int64
+	}
+	reqCh := make(chan observedReq, 16)
+	var useWrongAudience atomic.Bool
+	var respSigner atomic.Pointer[nkeys.KeyPair]
+	var kpOld nkeys.KeyPair = accOld
+	respSigner.Store(&kpOld)
+
+	svcNC, err := nats.Connect(s.ClientURL(), nats.UserCredentials(svcOldCreds))
+	require_NoError(t, err)
+	defer svcNC.Close()
+	_, err = svcNC.Subscribe(AuthCalloutSubject, func(m *nats.Msg) {
+		srvXKey := m.Header.Get(AuthRequestXKeyHeader)
+		plain, err := xkpOld.Open(m.Data, srvXKey)
+		if err != nil {
+			t.Errorf("open failed: %v", err)
+			return
+		}
+		ut, err := jwt.ParseUnverified(string(plain))
+		if err != nil {
+			t.Errorf("parse unverified failed: %v", err)
+			return
+		}
+		req, err := jwt.DecodeAuthorizationRequestClaims(string(plain))
+		if err != nil {
+			t.Errorf("decode auth request failed: %v", err)
+			return
+		}
+		reqCh <- observedReq{
+			alg:      ut.Algorithm(),
+			issuer:   req.Issuer,
+			serverID: req.Server.ID,
+			subject:  req.Subject,
+			expires:  req.Expires,
+		}
+		signer := *respSigner.Load()
+		uc := jwt.NewUserClaims(req.UserNkey)
+		uc.Name = "compat-user"
+		ujwt, err := uc.Encode(signer)
+		if err != nil {
+			t.Errorf("encode user jwt failed: %v", err)
+			return
+		}
+		rc := jwt.NewAuthorizationResponseClaims(req.UserNkey)
+		if useWrongAudience.Load() {
+			// Attempt cross-key replay using primary PQ server ID instead of req.Server.ID.
+			rc.Audience = s.ID()
+		} else {
+			rc.Audience = req.Server.ID
+		}
+		rc.Jwt = ujwt
+		rjwt, err := rc.Encode(signer)
+		if err != nil {
+			t.Errorf("encode response jwt failed: %v", err)
+			return
+		}
+		sealed, err := xkpOld.Seal([]byte(rjwt), req.Server.XKey)
+		if err != nil {
+			t.Errorf("seal failed: %v", err)
+			return
+		}
+		m.Respond(sealed)
+	})
+	require_NoError(t, err)
+	require_NoError(t, svcNC.Flush())
+
+	noopSig := func(nonce []byte) ([]byte, error) { return nil, nil }
+
+	// 1. Server-only upgrade on classical non-rolled account: classical Ed25519 request, no compat WRN.
+	c1, err := nats.Connect(s.ClientURL(), nats.UserJWT(func() (string, error) { return sentOldJWT, nil }, noopSig))
+	require_NoError(t, err)
+	c1.Close()
+	obs1 := <-reqCh
+	require_Equal(t, obs1.alg, jwt.AlgorithmNkey)
+	require_Equal(t, obs1.issuer, obs1.serverID)
+	require_Equal(t, nkeys.Algorithm(obs1.serverID), nkeys.AlgEd25519)
+	require_NotEqual(t, obs1.serverID, s.ID())
+	require_Equal(t, obs1.subject, accOldPub)
+	require_Equal(t, len(warnLog.warn), 0)
+
+	// 2. Roll account A -> PQ N (2s succession window), keeping classical AuthUsers + X25519 XKey.
+	accNew, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accNewPub, _ := accNew.PublicKey()
+	accNewID, _ := accNew.ID()
+	now := time.Now().UTC()
+	trustExp := now.Add(2 * time.Second).Unix()
+	sc := jwt.NewSuccessionClaims(accNewPub)
+	sc.Audience = opPQID
+	sc.NotBefore = now.Add(-time.Minute).Unix()
+	sc.Expires = trustExp
+	scTok, err := sc.Encode(accOld)
+	require_NoError(t, err)
+
+	acRolled := jwt.NewAccountClaims(accNewPub)
+	acRolled.Name = "CALLOUT-COMPAT"
+	acRolled.SigningKeys.Add(accOldPub)
+	acRolled.EnableExternalAuthorization(svcOldPub)
+	acRolled.Authorization.XKey = xpubOld
+	acRolled.Predecessors = []jwt.AccountPredecessor{
+		{Account: accOldPub, Token: scTok, LinkedAt: now.Unix()},
+	}
+	accRolledJWT, err := acRolled.Encode(opPQ)
+	require_NoError(t, err)
+	require_NoError(t, mr.Store(accNewID, accRolledJWT))
+	acc, err := s.LookupAccount(accOldPub)
+	require_NoError(t, err)
+	require_NoError(t, s.updateAccountWithClaimJWT(acc, accRolledJWT))
+
+	// Rolling the callout account must log one WRN with predecessor, successor, X25519, and RFC3339 deadline.
+	select {
+	case w := <-warnLog.warn:
+		require_Contains(t, w, "classical compatibility mode")
+		require_Contains(t, w, "X25519")
+		require_Contains(t, w, accOldPub)
+		require_Contains(t, w, accNewID)
+		require_Contains(t, w, time.Unix(trustExp, 0).UTC().Format(time.RFC3339))
+	case <-time.After(time.Second):
+		t.Fatalf("expected classical compatibility warning on rolled auth-callout account update")
+	}
+
+	// Cross-key audience replay (using s.ID() instead of classical req.Server.ID) must be rejected.
+	useWrongAudience.Store(true)
+	_, err = nats.Connect(s.ClientURL(), nats.UserJWT(func() (string, error) { return sentOldJWT, nil }, noopSig))
+	require_Error(t, err)
+	<-reqCh
+	// Drain audience rejection warning.
+	select {
+	case <-warnLog.warn:
+	case <-time.After(time.Second):
+	}
+	useWrongAudience.Store(false)
+
+	// Un-upgraded classical callout service continues working during the succession window.
+	c2, err := nats.Connect(s.ClientURL(), nats.UserJWT(func() (string, error) { return sentOldJWT, nil }, noopSig))
+	require_NoError(t, err)
+	c2.Close()
+	obs2 := <-reqCh
+	require_Equal(t, obs2.alg, jwt.AlgorithmNkey)
+	require_Equal(t, obs2.issuer, obs2.serverID)
+	require_Equal(t, obs2.subject, accOldPub)
+	require_True(t, obs2.expires <= trustExp)
+	// Rate-limiting: second call within the hour must not spam another compat WRN.
+	require_Equal(t, len(warnLog.warn), 0)
+
+	// 3. Once succession expires, outgoing requests automatically cut over to ML-DSA-44 / Subject=accNewID.
+	sentNewKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	sentNewPub, _ := sentNewKP.PublicKey()
+	sentNewUC := jwt.NewUserClaims(sentNewPub)
+	sentNewUC.BearerToken = true
+	sentNewJWT, err := sentNewUC.Encode(accNew)
+	require_NoError(t, err)
+
+	svcNewKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	svcNewPub, _ := svcNewKP.PublicKey()
+	svcNewID, _ := svcNewKP.ID()
+	svcNewSeed, _ := svcNewKP.Seed()
+	acRolled2 := jwt.NewAccountClaims(accNewPub)
+	acRolled2.Name = "CALLOUT-COMPAT"
+	acRolled2.SigningKeys.Add(accOldPub)
+	acRolled2.EnableExternalAuthorization(svcOldPub, svcNewID)
+	acRolled2.Authorization.XKey = xpubOld
+	acRolled2.Predecessors = []jwt.AccountPredecessor{
+		{Account: accOldPub, Token: scTok, LinkedAt: now.Unix()},
+	}
+	accRolledJWT2, err := acRolled2.Encode(opPQ)
+	require_NoError(t, err)
+	require_NoError(t, mr.Store(accNewID, accRolledJWT2))
+	require_NoError(t, s.updateAccountWithClaimJWT(acc, accRolledJWT2))
+
+	svcNewJWT, err := jwt.NewUserClaims(svcNewPub).Encode(accNew)
+	require_NoError(t, err)
+	svcNewCredsBytes, err := jwt.FormatUserConfigWithKey(svcNewJWT, svcNewSeed, accNewPub)
+	require_NoError(t, err)
+	svcNewCreds := filepath.Join(t.TempDir(), "svc-new.creds")
+	require_NoError(t, os.WriteFile(svcNewCreds, svcNewCredsBytes, 0600))
+
+	// Wait for predecessor succession to expire.
+	time.Sleep(time.Until(time.Unix(trustExp, 0).Add(200 * time.Millisecond)))
+
+	// Reconnect callout service with PQ auth user; now replies signed by accNew succeed and request is ML-DSA-44.
+	svcNC.Close()
+	var kpNew nkeys.KeyPair = accNew
+	respSigner.Store(&kpNew)
+	svcNC2, err := nats.Connect(s.ClientURL(), nats.UserCredentials(svcNewCreds))
+	require_NoError(t, err)
+	defer svcNC2.Close()
+	_, err = svcNC2.Subscribe(AuthCalloutSubject, func(m *nats.Msg) {
+		srvXKey := m.Header.Get(AuthRequestXKeyHeader)
+		plain, err := xkpOld.Open(m.Data, srvXKey)
+		if err != nil {
+			t.Errorf("open failed: %v", err)
+			return
+		}
+		ut, _ := jwt.ParseUnverified(string(plain))
+		req, err := jwt.DecodeAuthorizationRequestClaims(string(plain))
+		if err != nil {
+			t.Errorf("decode auth request failed: %v", err)
+			return
+		}
+		reqCh <- observedReq{
+			alg:      ut.Algorithm(),
+			issuer:   req.Issuer,
+			serverID: req.Server.ID,
+			subject:  req.Subject,
+			expires:  req.Expires,
+		}
+		uc := jwt.NewUserClaims(req.UserNkey)
+		uc.Name = "pq-user"
+		ujwt, err := uc.Encode(accNew)
+		if err != nil {
+			t.Errorf("encode user failed: %v", err)
+			return
+		}
+		rc := jwt.NewAuthorizationResponseClaims(req.UserNkey)
+		rc.Audience = req.Server.ID
+		rc.Jwt = ujwt
+		rjwt, err := rc.Encode(accNew)
+		if err != nil {
+			t.Errorf("encode response failed: %v", err)
+			return
+		}
+		sealed, err := xkpOld.Seal([]byte(rjwt), req.Server.XKey)
+		if err != nil {
+			t.Errorf("seal failed: %v", err)
+			return
+		}
+		m.Respond(sealed)
+	})
+	require_NoError(t, err)
+	require_NoError(t, svcNC2.Flush())
+
+	c3, err := nats.Connect(s.ClientURL(), nats.UserJWT(func() (string, error) { return sentNewJWT, nil }, noopSig))
+	require_NoError(t, err)
+	c3.Close()
+	obs3 := <-reqCh
+	require_Equal(t, obs3.alg, jwt.AlgorithmMLDSA44)
+	require_Equal(t, obs3.issuer, s.ID())
+	require_Equal(t, obs3.serverID, s.ID())
+	require_Equal(t, obs3.subject, accNewID)
+
+	// 4. Early PQ opt-in via X-Wing XKey on a rolled account with an active classical predecessor.
+	accEarlyOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	accEarlyOldPub, _ := accEarlyOld.PublicKey()
+	accEarlyNew, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accEarlyNewPub, _ := accEarlyNew.PublicKey()
+	accEarlyNewID, _ := accEarlyNew.ID()
+	scEarly := jwt.NewSuccessionClaims(accEarlyNewPub)
+	scEarly.Audience = opPQID
+	scEarly.NotBefore = time.Now().UTC().Add(-time.Minute).Unix()
+	scEarly.Expires = time.Now().UTC().Add(time.Hour).Unix()
+	scEarlyTok, err := scEarly.Encode(accEarlyOld)
+	require_NoError(t, err)
+	xkpXW, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteCurve, nkeys.AlgXWingMLDSA44)
+	xpubXW, _ := xkpXW.PublicKey()
+	acEarly := jwt.NewAccountClaims(accEarlyNewPub)
+	acEarly.EnableExternalAuthorization(svcOldPub)
+	acEarly.Authorization.XKey = xpubXW
+	acEarly.Predecessors = []jwt.AccountPredecessor{
+		{Account: accEarlyOldPub, Token: scEarlyTok, LinkedAt: time.Now().UTC().Unix()},
+	}
+	acEarlyJWT, err := acEarly.Encode(opPQ)
+	require_NoError(t, err)
+	require_NoError(t, mr.Store(accEarlyNewID, acEarlyJWT))
+	accEarly, err := s.LookupAccount(accEarlyNewID)
+	require_NoError(t, err)
+	classicalEarly, subjEarly, rolledEarly, _ := accEarly.classicalAuthCalloutCompat(time.Now().UTC().Unix())
+	require_False(t, classicalEarly)
+	require_False(t, rolledEarly)
+	require_Equal(t, subjEarly, accEarlyNewID)
+
+	// 5. allowed_algorithms = ["ML-DSA-44"] fails closed for classical-only account
+	//    and cuts over rolled accounts to PQ immediately.
+	s.mu.Lock()
+	s.setAllowedAlgorithmsLocked([]string{jwt.AlgorithmMLDSA44})
+	s.mu.Unlock()
+	_, _, err = s.authCalloutSigner(true)
+	require_Error(t, err)
+	kpPQ, idPQ, err := s.authCalloutSigner(false)
+	require_NoError(t, err)
+	require_NotNil(t, kpPQ)
+	require_Equal(t, idPQ, s.ID())
+}

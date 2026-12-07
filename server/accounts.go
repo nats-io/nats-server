@@ -93,23 +93,24 @@ type Account struct {
 	jsLimits     map[string]JetStreamAccountLimits
 	nrgAccount   string
 	limits
-	expired        atomic.Bool
-	incomplete     bool
-	signingKeys    map[string]jwt.Scope
-	signingKeyPubs map[string]string
-	identities     atomic.Pointer[accountIdentities]
-	extAuth        *jwt.ExternalAuthorization
-	srv            *Server // server this account is registered with (possibly nil)
-	lds            string  // loop detection subject for leaf nodes
-	siReply        []byte  // service reply prefix, will form wildcard subscription.
-	siReplyOnce    sync.Once
-	eventIds       *nuid.NUID
-	eventIdsMu     sync.Mutex
-	defaultPerms   *Permissions
-	tags           jwt.TagList
-	nameTag        string
-	lastLimErr     int64
-	routePoolIdx   int
+	expired               atomic.Bool
+	incomplete            bool
+	signingKeys           map[string]jwt.Scope
+	signingKeyPubs        map[string]string
+	identities            atomic.Pointer[accountIdentities]
+	extAuth               *jwt.ExternalAuthorization
+	lastCalloutCompatWarn atomic.Int64 // Unix seconds of last rolled auth-callout compatibility warning
+	srv                   *Server      // server this account is registered with (possibly nil)
+	lds                   string       // loop detection subject for leaf nodes
+	siReply               []byte       // service reply prefix, will form wildcard subscription.
+	siReplyOnce           sync.Once
+	eventIds              *nuid.NUID
+	eventIdsMu            sync.Mutex
+	defaultPerms          *Permissions
+	tags                  jwt.TagList
+	nameTag               string
+	lastLimErr            int64
+	routePoolIdx          int
 	// If the trace destination is specified and a message with a traceParentHdr
 	// is received, and has the least significant bit of the last token set to 1,
 	// then if traceDestSampling is > 0 and < 100, a random value will be selected
@@ -3678,6 +3679,91 @@ func (a *Account) externalAuthXKey() string {
 	return _EMPTY_
 }
 
+// classicalAuthCalloutCompat determines whether an operator-mode auth-callout
+// account should receive classical Ed25519-signed AuthorizationRequestClaims so
+// existing pre-PQ callout services keep working across server upgrades and
+// during the account rollover succession window.
+//
+// Returns:
+//   - classical: true if outgoing callout requests should use Ed25519
+//   - reqSubj:   canonical account ID to place in AuthorizationRequestClaims.Subject
+//   - rolled:    true if this is a rolled-over PQ account in its classical predecessor window
+//   - trustExp:  Unix expiry timestamp of the active classical predecessor (0 if none)
+func (a *Account) classicalAuthCalloutCompat(now int64) (classical bool, reqSubj string, rolled bool, trustExp int64) {
+	if a == nil {
+		return false, _EMPTY_, false, 0
+	}
+	a.mu.RLock()
+	var xkey string
+	var hasClassicalAuthUser bool
+	var hasAnyAuthUser bool
+	if a.extAuth != nil {
+		xkey = a.extAuth.XKey
+		for _, u := range a.extAuth.AuthUsers {
+			hasAnyAuthUser = true
+			if nkeys.Algorithm(u) == nkeys.AlgEd25519 {
+				hasClassicalAuthUser = true
+			}
+		}
+	}
+	a.mu.RUnlock()
+
+	subj := a.currentSubject()
+	// An X-Wing XKey explicitly indicates a PQ-capable callout service.
+	if xkey != _EMPTY_ && nkeys.Algorithm(xkey) == nkeys.AlgXWingMLDSA44 {
+		return false, subj, false, 0
+	}
+	// Classical (non-rolled) account: use classical request signing with no expiry deadline.
+	if nkeys.Algorithm(subj) == nkeys.AlgEd25519 {
+		return true, subj, false, 0
+	}
+	// PQ account where all configured AuthUsers are already PQ: no classical callout user can connect.
+	if hasAnyAuthUser && !hasClassicalAuthUser {
+		return false, subj, false, 0
+	}
+	// Rolled PQ account: stay in classical compatibility mode while an Ed25519
+	// predecessor's succession trust window is still active.
+	if ids := a.identities.Load(); ids != nil && len(ids.predecessors) > 0 {
+		for i := len(ids.predecessors) - 1; i >= 0; i-- {
+			p := ids.predecessors[i]
+			if nkeys.Algorithm(p.account) == nkeys.AlgEd25519 {
+				if p.trustExpires == 0 || now < p.trustExpires {
+					return true, p.account, true, p.trustExpires
+				}
+			}
+		}
+	}
+	return false, subj, false, 0
+}
+
+const authCalloutCompatWarnInterval = int64(time.Hour / time.Second)
+
+// warnAuthCalloutCompat logs a rate-limited warning (at most once per hour per
+// account) advising operators to upgrade their auth-callout service before the
+// predecessor succession token expires.
+func (s *Server) warnAuthCalloutCompat(acc *Account, predID string, trustExpires int64, xkey, reason string) {
+	if s == nil || acc == nil || trustExpires <= 0 {
+		return
+	}
+	now := time.Now().UTC().Unix()
+	for {
+		last := acc.lastCalloutCompatWarn.Load()
+		if last > 0 && now-last < authCalloutCompatWarnInterval {
+			return
+		}
+		if acc.lastCalloutCompatWarn.CompareAndSwap(last, now) {
+			break
+		}
+	}
+	deadline := time.Unix(trustExpires, 0).UTC().Format(time.RFC3339)
+	xkeyNote := _EMPTY_
+	if xkey != _EMPTY_ && nkeys.Algorithm(xkey) == nkeys.AlgX25519 {
+		xkeyNote = " (still using classical X25519 xkey)"
+	}
+	s.Warnf("Auth callout for rolled account %q (predecessor %q) is using classical compatibility mode%s (%s); upgrade auth callout service before %s when predecessor succession expires",
+		acc.currentSubject(), predID, xkeyNote, reason, deadline)
+}
+
 // isAccountPinned returns true if any identity of a (canonical ID, current subject,
 // or predecessor) is listed in pinnedAccounts.
 func isAccountPinned(a *Account, pinnedAccounts map[string]struct{}) bool {
@@ -4005,6 +4091,21 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 	}
 	// Resolving the imports below can update this same account again.
 	a.cmu.Unlock()
+
+	if ac.HasExternalAuthorization() {
+		classical, predID, rolled, trustExp := a.classicalAuthCalloutCompat(time.Now().UTC().Unix())
+		if classical && rolled {
+			if s.isKeyAlgorithmAllowed(nkeys.AlgEd25519) {
+				s.warnAuthCalloutCompat(a, predID, trustExp, ac.Authorization.XKey, "account rolled over")
+			} else {
+				s.Warnf("Auth callout for rolled account %q (predecessor %q) will use post-quantum requests immediately because %s is disallowed by allowed_algorithms",
+					a.currentSubject(), predID, jwt.AlgorithmNkey)
+			}
+		} else if classical && !rolled && !s.isKeyAlgorithmAllowed(nkeys.AlgEd25519) {
+			s.Warnf("Auth callout for classical account %q requires %s which is disallowed by allowed_algorithms",
+				a.currentSubject(), jwt.AlgorithmNkey)
+		}
+	}
 
 	var incompleteImports []*jwt.Import
 	for _, i := range ac.Imports {

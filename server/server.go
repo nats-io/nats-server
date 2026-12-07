@@ -178,6 +178,8 @@ type Server struct {
 	mu                  sync.RWMutex
 	reloadMu            sync.RWMutex // Write-locked when a config reload is taking place ONLY
 	kp                  nkeys.KeyPair
+	legacyKP            nkeys.KeyPair // Classical Ed25519 keypair for auth-callout compatibility
+	legacyPub           string        // Canonical ID (N...) of legacyKP
 	xkp                 nkeys.KeyPair
 	xpub                string
 	pqxkp               nkeys.KeyPair
@@ -764,6 +766,15 @@ func NewServer(opts *Options) (*Server, error) {
 	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteServer, serverKeyAlgForAllowed(opts.AllowedAlgorithms))
 	pub, _ := kp.ID()
 
+	// Maintain a classical Ed25519 server keypair strictly for backwards-compatible
+	// auth-callout request signing (existing classical accounts and rolled accounts
+	// with an active classical predecessor).
+	legacyKP, legacyPub := kp, pub
+	if kp.Algorithm() != nkeys.AlgEd25519 {
+		legacyKP, _ = nkeys.CreatePairWithAlg(nkeys.PrefixByteServer, nkeys.AlgEd25519)
+		legacyPub, _ = legacyKP.ID()
+	}
+
 	// Create xkeys (classical X25519 and post-quantum X-Wing) for encrypting
 	// messages from this server so both xkv1 and xkv2 callouts work simultaneously.
 	var xkp, pqxkp nkeys.KeyPair
@@ -811,6 +822,8 @@ func NewServer(opts *Options) (*Server, error) {
 
 	s := &Server{
 		kp:                 kp,
+		legacyKP:           legacyKP,
+		legacyPub:          legacyPub,
 		xkp:                xkp,
 		xpub:               xpub,
 		pqxkp:              pqxkp,
@@ -1807,6 +1820,21 @@ func (s *Server) serverXKeyFor(remotePubXKey string) (nkeys.KeyPair, string) {
 		return s.pqxkp, s.pqxpub
 	}
 	return s.xkp, s.xpub
+}
+
+// authCalloutSigner returns the signing keypair and server ID for an outgoing
+// auth-callout request, enforcing the server's active allowed_algorithms policy.
+func (s *Server) authCalloutSigner(classical bool) (nkeys.KeyPair, string, error) {
+	if classical {
+		if !s.isKeyAlgorithmAllowed(nkeys.AlgEd25519) {
+			return nil, _EMPTY_, fmt.Errorf("classical auth callout requires %s, which is disallowed by allowed_algorithms", jwt.AlgorithmNkey)
+		}
+		return s.legacyKP, s.legacyPub, nil
+	}
+	if !s.isKeyAlgorithmAllowed(s.kp.Algorithm()) {
+		return nil, _EMPTY_, fmt.Errorf("server signing key algorithm %s is disallowed by allowed_algorithms", s.kp.Algorithm())
+	}
+	return s.kp, s.info.ID, nil
 }
 
 func (s *Server) resolveOperatorKeyLocked(issuerID string) (string, bool) {

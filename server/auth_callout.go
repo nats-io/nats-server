@@ -89,6 +89,36 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 		}
 	}
 
+	// Determine request signing mode (classical Ed25519 compatibility vs PQ) and
+	// target request subject before subscribing so response verification binds
+	// strictly to the exact server ID sent in this request.
+	nowUnix := time.Now().UTC().Unix()
+	var useClassical bool
+	var jwtSub string
+	var rolledCompat bool
+	var compatTrustExp int64
+	if !isOperatorMode && opts.AuthCallout != nil {
+		jwtSub = canonicalKeyID(opts.AuthCallout.Issuer)
+		useClassical = nkeys.Algorithm(pubAccXKey) != nkeys.AlgXWingMLDSA44 &&
+			nkeys.Algorithm(opts.AuthCallout.Issuer) == nkeys.AlgEd25519
+	} else {
+		useClassical, jwtSub, rolledCompat, compatTrustExp = acc.classicalAuthCalloutCompat(nowUnix)
+		// If the account rolled over to PQ and allowed_algorithms disallows Ed25519,
+		// cut over immediately to PQ mode rather than failing a rolled PQ account.
+		if useClassical && rolledCompat && !s.isKeyAlgorithmAllowed(nkeys.AlgEd25519) {
+			useClassical = false
+			jwtSub = acc.currentSubject()
+			rolledCompat = false
+			compatTrustExp = 0
+		}
+	}
+	reqKP, reqServerID, err := s.authCalloutSigner(useClassical)
+	if err != nil {
+		errStr = fmt.Sprintf("Auth callout not available for account %q: %v", acc.Name, err)
+		s.Warnf(errStr)
+		return false, errStr
+	}
+
 	// Create a one-time classical Ed25519 keypair for the user. We will expect its
 	// canonical ID in the signed response to prevent replay attacks while staying
 	// compact and compatible with both classical and post-quantum callout services.
@@ -167,9 +197,13 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 			return nil, 0, _EMPTY_, errors.New("auth callout violation: auth callout response is not for expected user")
 		}
 
-		// check the audience to be the server ID
-		if cr.Audience != s.info.ID {
+		// check the audience to match the exact server ID sent in this request
+		if cr.Audience != reqServerID {
 			return nil, 0, _EMPTY_, errors.New("auth callout violation: auth callout response is not for server")
+		}
+		// Reject outstanding classical-compatibility replies if predecessor trust expired in flight.
+		if rolledCompat && compatTrustExp > 0 && time.Now().UTC().Unix() >= compatTrustExp {
+			return nil, 0, _EMPTY_, errors.New("auth callout signing key predecessor trust has expired")
 		}
 
 		var respPredExp int64
@@ -180,6 +214,7 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 					return nil, 0, _EMPTY_, errors.New("auth callout signing key predecessor trust has expired")
 				}
 				respPredExp = predExp
+				s.warnAuthCalloutCompat(acc, cr.Issuer, predExp, pubAccXKey, "callout service signed response with predecessor key")
 			}
 			// The asserted issuer account, if any, must be the callout account (or a predecessor).
 			if cr.IssuerAccount != _EMPTY_ && !acc.hasAccountID(cr.IssuerAccount) {
@@ -466,12 +501,7 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 	}
 	defer acc.unsubscribeInternal(sub)
 
-	// Build our request claims - jwt subject should be canonical account ID
-	jwtSub := acc.currentSubject()
-	if opts.AuthCallout != nil {
-		jwtSub = canonicalKeyID(opts.AuthCallout.Issuer)
-	}
-
+	// Build our request claims - jwtSub was resolved for classical compat vs PQ mode above.
 	// The public key of the server, if set is available on Varz.Key
 	// This means that when a service connects, it can now peer
 	// authenticate if it wants to - but that also means that it needs to be
@@ -485,7 +515,7 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 	claim.Server = jwt.ServerID{
 		Name:    s.info.Name,
 		Host:    s.info.Host,
-		ID:      s.info.ID,
+		ID:      reqServerID,
 		Version: s.info.Version,
 		Cluster: s.info.Cluster,
 	}
@@ -502,7 +532,11 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 	}
 
 	authTimeout := secondsToDuration(s.getOpts().AuthTimeout)
-	claim.Expires = time.Now().Add(time.Duration(authTimeout)).UTC().Unix()
+	reqExp := time.Now().Add(time.Duration(authTimeout)).UTC().Unix()
+	if rolledCompat && compatTrustExp > 0 && reqExp > compatTrustExp {
+		reqExp = compatTrustExp
+	}
+	claim.Expires = reqExp
 
 	// Grab client info for the request.
 	c.mu.Lock()
@@ -546,7 +580,7 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 	}
 	c.mu.Unlock()
 
-	b, err := claim.Encode(s.kp)
+	b, err := claim.Encode(reqKP)
 	if err != nil {
 		errStr = fmt.Sprintf("Error encoding auth request claim on account %q: %v", acc.Name, err)
 		s.Warnf(errStr)
