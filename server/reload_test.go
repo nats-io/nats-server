@@ -8289,6 +8289,7 @@ func TestConfigReloadFeatureFlags(t *testing.T) {
 		listen: 127.0.0.1:-1
 		jetstream { store_dir: %q }
 		feature_flags { js_ack_fc_v2: %v, js_api_reply_v2: %v }
+		system_account: "$SYS"
 		accounts {
 			A { jetstream: enabled, users [{user: a, password: pwd}] }
 			$SYS { users [{user: sys, password: pwd}] }
@@ -8344,7 +8345,8 @@ func TestConfigReloadFeatureFlags(t *testing.T) {
 	expected := map[string]bool{
 		FeatureFlagJsAckFormatV2:      false,
 		FeatureFlagJsAPIReplyFormatV2: false,
-		FeatureFlagJsSnapshotSources:  true,
+		FeatureFlagJsRaftDeleteRange:  true,
+		FeatureFlagJsSnapshotSources:  false,
 	}
 	checkFor(t, 2*time.Second, 0, func() error {
 		msg := natsNexMsg(t, statsz, time.Second)

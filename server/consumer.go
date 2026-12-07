@@ -506,7 +506,6 @@ type consumer struct {
 	store             ConsumerStore
 	active            bool
 	replay            bool
-	useV2Ack          bool
 	dtmr              *time.Timer
 	uptmr             *time.Timer // Unpause timer
 	gwdtmr            *time.Timer
@@ -1460,8 +1459,6 @@ func (mset *stream) addConsumerWithAssignmentAndMode(config *ConsumerConfig, ona
 	}
 	dn := strings.ReplaceAll(domain, "%", "%%")
 	accHash := getHash(accName)
-
-	o.useV2Ack = s.getOpts().getFeatureFlag(FeatureFlagJsAckFormatV2)
 
 	// v1 format: $JS.(ACK|FC).<stream>.<consumer>.etc.
 	o.fcPreOld = jsFlowControlPre
@@ -5845,7 +5842,7 @@ func (o *consumer) sendIdleHeartbeat(subj string) {
 }
 
 func (o *consumer) ackReply(sseq, dseq, dc uint64, ts int64, pending uint64) string {
-	if o.useV2Ack {
+	if o.srv.jsAckV2.Load() {
 		return fmt.Sprintf(o.ackReplyT, dc, sseq, dseq, ts, pending)
 	}
 	return fmt.Sprintf(o.ackReplyOldT, dc, sseq, dseq, ts, pending)
@@ -6126,7 +6123,7 @@ func (o *consumer) processFlowControl(_ *subscription, c *client, _ *Account, su
 // Lock should be held.
 func (o *consumer) fcReply() string {
 	var sb strings.Builder
-	if o.useV2Ack {
+	if o.srv.jsAckV2.Load() {
 		sb.WriteString(o.fcPre)
 	} else {
 		sb.WriteString(o.fcPreOld)
