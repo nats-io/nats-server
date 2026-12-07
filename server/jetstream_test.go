@@ -43,6 +43,7 @@ import (
 
 	"github.com/klauspost/compress/s2"
 	"github.com/nats-io/jwt/v2"
+	dispatch "github.com/nats-io/nats-server/v2/examples/agent-task-dispatch"
 	"github.com/nats-io/nats-server/v2/server/archive"
 	"github.com/nats-io/nats-server/v2/server/ats"
 	"github.com/nats-io/nats-server/v2/server/sysmem"
@@ -29916,4 +29917,71 @@ func TestJetStreamDirectGetGenHeader(t *testing.T) {
 		// The stored header must not be modified.
 		require_Equal(t, string(hdr), string(orig))
 	}
+}
+
+func TestJetStreamAgentTaskDispatchRejectInvalid(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		tenant, id string
+		payload    []byte
+	}{
+		{"a.*", "x", []byte("test")},
+		{"a", "", []byte("test")},
+		{"a", "x", nil},
+		{"a", "x", make([]byte, dispatch.MaxPayload+1)},
+	} {
+		_, err := dispatch.Publish(ctx, nil, tc.tenant, tc.id, tc.payload)
+		require_Error(t, err)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err := dispatch.Publish(cancelled, nil, "a", "x", []byte("test"))
+	require_Error(t, err, context.Canceled)
+	require_Error(t, dispatch.ConsumeOne(ctx, nil, nil))
+}
+
+func TestJetStreamAgentTaskDispatch(t *testing.T) {
+	opts := DefaultTestOptions
+	opts.Port = -1
+	opts.JetStream = true
+	opts.StoreDir = t.TempDir()
+	s := RunServer(&opts)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name: "TASKS", Subjects: []string{"agent.tasks.*"},
+		Storage: nats.MemoryStorage, Retention: nats.WorkQueuePolicy,
+		Duplicates: time.Minute,
+	})
+	require_NoError(t, err)
+	_, err = js.AddConsumer("TASKS", &nats.ConsumerConfig{
+		Durable: "worker", AckPolicy: nats.AckExplicitPolicy,
+		AckWait: time.Second, MaxDeliver: 3,
+	})
+	require_NoError(t, err)
+	sub, err := js.PullSubscribe("agent.tasks.*", "worker", nats.Bind("TASKS", "worker"))
+	require_NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	first, err := dispatch.Publish(ctx, js, "tenant", "task", []byte("payload"))
+	require_NoError(t, err)
+	require_False(t, first.Duplicate)
+	second, err := dispatch.Publish(ctx, js, "tenant", "task", []byte("payload"))
+	require_NoError(t, err)
+	require_True(t, second.Duplicate)
+	require_Equal(t, second.Sequence, first.Sequence)
+	failure := errors.New("handler failed")
+	err = dispatch.ConsumeOne(ctx, sub, func(context.Context, *nats.Msg) error {
+		return failure
+	})
+	require_Error(t, err, failure)
+	err = dispatch.ConsumeOne(ctx, sub, func(_ context.Context, m *nats.Msg) error {
+		require_Equal(t, string(m.Data), "payload")
+		md, err := m.Metadata()
+		require_NoError(t, err)
+		require_True(t, md.NumDelivered >= 2)
+		return nil
+	})
+	require_NoError(t, err)
 }
