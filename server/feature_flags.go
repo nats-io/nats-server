@@ -25,6 +25,7 @@ const (
 	FeatureFlagJsSnapshotSources  = "js_snapshot_sources"
 )
 
+// Flags support config reload, read them when used or refresh any cached value in setOpts.
 var featureFlags = map[string]bool{
 	// Use v2 format for `$JS.ACK.>` and `$JS.FC.>`.
 	// - Introduced: 2.14.0, both v1 and v2 supported, only using v1.
@@ -96,6 +97,17 @@ func (o *Options) getMergedFeatureFlags() map[string]bool {
 		merged[k] = v
 	}
 	return merged
+}
+
+// getUnsupportedFeatureFlags returns the sorted configured flags that aren't supported.
+func (o *Options) getUnsupportedFeatureFlags() []string {
+	var unsupported []string
+	for _, k := range slices.Sorted(maps.Keys(o.FeatureFlags)) {
+		if _, ok := featureFlags[k]; !ok {
+			unsupported = append(unsupported, k)
+		}
+	}
+	return unsupported
 }
 
 // printFeatureFlags logs the currently used feature flags on server startup.
