@@ -21,8 +21,10 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -3361,7 +3363,7 @@ func updateJwt(t *testing.T, url string, creds string, jwt string, respCnt int) 
 		}
 		return false
 	}
-	c := natsConnect(t, url, nats.UserCredentials(creds),
+	c := natsConnect(t, url, pqUserCredentials(t, creds),
 		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
 			if err != nil {
 				t.Fatal("error not expected in this test", err)
@@ -5204,6 +5206,7 @@ func TestJWTAccountOps(t *testing.T) {
 			createAccountAndUser(&syspub, &sysjwt, &sysCreds)
 			var apub, ajwt1, aCreds1 string
 			createAccountAndUser(&apub, &ajwt1, &aCreds1)
+			sysid := canonicalKeyID(syspub)
 			dirSrv := t.TempDir()
 			conf := createConfFile(t, []byte(fmt.Sprintf(`
 		listen: 127.0.0.1:-1
@@ -5213,7 +5216,10 @@ func TestJWTAccountOps(t *testing.T) {
 			%s
 			dir: '%s'
 		}
-    `, opJwt, syspub, cfg, dirSrv)))
+		resolver_preload: {
+			%s: %s
+		}
+    `, opJwt, sysid, cfg, dirSrv, sysid, sysjwt)))
 			disconnectErrChan := make(chan struct{}, 1)
 			defer close(disconnectErrChan)
 			srv, _ := RunServerWithConfig(conf)
@@ -5221,14 +5227,15 @@ func TestJWTAccountOps(t *testing.T) {
 			updateJwt(t, srv.ClientURL(), sysCreds, sysjwt, 1) // update system account jwt
 			// push jwt (for full resolver)
 			updateJwt(t, srv.ClientURL(), sysCreds, ajwt1, 1) // set jwt
-			nc := natsConnect(t, srv.ClientURL(), nats.UserCredentials(sysCreds))
+			nc := natsConnect(t, srv.ClientURL(), pqUserCredentials(t, sysCreds))
 			defer nc.Close()
 			// simulate nas resolver in case of a lookup request (cache)
-			nc.Subscribe(fmt.Sprintf(accLookupReqSubj, apub), func(msg *nats.Msg) {
+			aid := canonicalKeyID(apub)
+			nc.Subscribe(fmt.Sprintf(accLookupReqSubj, aid), func(msg *nats.Msg) {
 				msg.Respond([]byte(ajwt1))
 			})
 			// connect so there is a reason to cache the request and so disconnect can be observed
-			ncA := natsConnect(t, srv.ClientURL(), nats.UserCredentials(aCreds1), nats.NoReconnect(),
+			ncA := natsConnect(t, srv.ClientURL(), pqUserCredentials(t, aCreds1), nats.NoReconnect(),
 				nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
 					if err != nil && strings.Contains(err.Error(), "account authentication expired") {
 						disconnectErrChan <- struct{}{}
@@ -5237,8 +5244,8 @@ func TestJWTAccountOps(t *testing.T) {
 			defer ncA.Close()
 			resp, err := nc.Request(accListReqSubj, nil, time.Second)
 			require_NoError(t, err)
-			require_True(t, strings.Contains(string(resp.Data), apub))
-			require_True(t, strings.Contains(string(resp.Data), syspub))
+			require_True(t, strings.Contains(string(resp.Data), aid))
+			require_True(t, strings.Contains(string(resp.Data), sysid))
 			// delete nothing
 			resp, err = nc.Request(accDeleteReqSubj, generateRequest([]string{}, op), time.Second)
 			require_NoError(t, err)
@@ -5246,12 +5253,12 @@ func TestJWTAccountOps(t *testing.T) {
 			// issue delete, twice to also delete a non existing account
 			// also switch which key used to sign the request
 			for i := 0; i < 2; i++ {
-				resp, err = nc.Request(accDeleteReqSubj, generateRequest([]string{apub}, sk), time.Second)
+				resp, err = nc.Request(accDeleteReqSubj, generateRequest([]string{aid}, sk), time.Second)
 				require_NoError(t, err)
 				require_True(t, strings.Contains(string(resp.Data), `"message":"deleted 1 accounts"`))
 				resp, err = nc.Request(accListReqSubj, nil, time.Second)
-				require_False(t, strings.Contains(string(resp.Data), apub))
-				require_True(t, strings.Contains(string(resp.Data), syspub))
+				require_False(t, strings.Contains(string(resp.Data), aid))
+				require_True(t, strings.Contains(string(resp.Data), sysid))
 				require_NoError(t, err)
 				if i > 0 {
 					continue
@@ -6353,7 +6360,7 @@ func TestJWTStrictSigningKeys(t *testing.T) {
 			{uGoodBadCreds, true},
 			{uGoodGoodCreds, false},
 		} {
-			nc, err := nats.Connect(url, nats.UserCredentials(test.creds))
+			nc, err := nats.Connect(url, pqUserCredentials(t, test.creds))
 			nc.Close()
 			if test.fail {
 				require_Error(t, err)
@@ -6406,15 +6413,21 @@ func TestJWTStrictSigningKeys(t *testing.T) {
 }
 
 func TestJWTMultipleOperatorResolverTrust(t *testing.T) {
-	sysKP, err := nkeys.CreateAccount()
+	// Empty-resolver bootstrap with only op.SystemAccount (no resolver_preload)
+	// requires a self-contained Ed25519 system account ID because PQ account IDs
+	// are hashes that require a preloaded account JWT or full public key in config.
+	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	sysPub, err := sysKP.PublicKey()
 	require_NoError(t, err)
-	sysCreds := newUserEx(t, sysKP, false, sysPub)
+	sysID, err := sysKP.ID()
+	require_NoError(t, err)
 
 	op1, err := nkeys.CreateOperator()
 	require_NoError(t, err)
 	op1Pub, err := op1.PublicKey()
+	require_NoError(t, err)
+	op1ID, err := op1.ID()
 	require_NoError(t, err)
 	op1Claim := jwt.NewOperatorClaims(op1Pub)
 	op1JWT, err := op1Claim.Encode(op1)
@@ -6428,22 +6441,35 @@ func TestJWTMultipleOperatorResolverTrust(t *testing.T) {
 	require_NoError(t, err)
 	op2SigningKeyPub, err := op2SigningKey.PublicKey()
 	require_NoError(t, err)
+	op2SigningKeyID, err := op2SigningKey.ID()
+	require_NoError(t, err)
 	op2Claim := jwt.NewOperatorClaims(op2Pub)
 	op2Claim.SystemAccount = sysPub
 	op2Claim.StrictSigningKeyUsage = true
 	op2Claim.SigningKeys.Add(op2SigningKeyPub)
 	op2JWT, err := op2Claim.Encode(op2)
 	require_NoError(t, err)
-	require_Equal(t, getSystemAccountIssuer([]*jwt.OperatorClaims{op1Claim, op2Claim}, sysPub), op2SigningKeyPub)
+	require_Equal(t, getSystemAccountIssuer([]*jwt.OperatorClaims{op1Claim, op2Claim}, sysID), op2SigningKeyID)
 
 	// A strict operator without signing keys cannot issue an account JWT. Verify
 	// that issuer selection falls through to a usable operator instead.
 	strictWithoutSigningKeys := jwt.NewOperatorClaims(op2Pub)
 	strictWithoutSigningKeys.StrictSigningKeyUsage = true
-	require_Equal(t, getSystemAccountIssuer([]*jwt.OperatorClaims{strictWithoutSigningKeys, op1Claim}, sysPub), op1Pub)
+	require_Equal(t, getSystemAccountIssuer([]*jwt.OperatorClaims{strictWithoutSigningKeys, op1Claim}, sysID), op1ID)
+
+	sysSK, err := nkeys.CreateAccount()
+	require_NoError(t, err)
+	sysSKPub, err := sysSK.PublicKey()
+	require_NoError(t, err)
+	sysClaim := jwt.NewAccountClaims(sysPub)
+	sysClaim.Name = "SYS"
+	sysClaim.SigningKeys.Add(sysSKPub)
+	sysJWT, err := sysClaim.Encode(op2SigningKey)
+	require_NoError(t, err)
+	sysCreds := newUserEx(t, sysSK, false, sysID)
 
 	// The second operator names the system account. Verify that it is inferred and
-	// can bootstrap an empty full resolver without an explicit system_account.
+	// can bootstrap a full resolver with SYS preloaded without an explicit system_account.
 	dir := t.TempDir()
 	conf := createConfFile(t, fmt.Appendf(nil, `
 		listen: 127.0.0.1:-1
@@ -6453,16 +6479,21 @@ func TestJWTMultipleOperatorResolverTrust(t *testing.T) {
 			dir: '%s'
 			allow_delete: true
 		}
-	`, op1JWT, op2JWT, dir))
+		resolver_preload: {
+			%s: %s
+		}
+	`, op1JWT, op2JWT, dir, sysID, sysJWT))
 	s, opts := RunServerWithConfig(conf)
 	defer s.Shutdown()
-	require_Equal(t, opts.SystemAccount, sysPub)
-	require_Equal(t, s.SystemAccount().Issuer, op2SigningKeyPub)
+	require_Equal(t, opts.SystemAccount, sysID)
+	require_Equal(t, s.SystemAccount().Issuer, op2SigningKeyID)
 
 	// A signing key belonging to the strict second operator is trusted for pushes.
 	accountKP, err := nkeys.CreateAccount()
 	require_NoError(t, err)
 	accountPub, err := accountKP.PublicKey()
+	require_NoError(t, err)
+	accountID, err := accountKP.ID()
 	require_NoError(t, err)
 	accountClaim := jwt.NewAccountClaims(accountPub)
 	accountJWT, err := accountClaim.Encode(op2SigningKey)
@@ -6477,15 +6508,15 @@ func TestJWTMultipleOperatorResolverTrust(t *testing.T) {
 	untrustedJWT, err := untrustedClaim.Encode(untrustedOperator)
 	require_NoError(t, err)
 	require_Equal(t, updateJwt(t, s.ClientURL(), sysCreds, untrustedJWT, 1), 0)
-	storedJWT, err := s.AccountResolver().(*DirAccResolver).LoadAcc(accountPub)
+	storedJWT, err := s.AccountResolver().(*DirAccResolver).LoadAcc(accountID)
 	require_NoError(t, err)
 	require_Equal(t, storedJWT, accountJWT)
 
 	// The second operator's signing key is also trusted for account deletion.
-	nc := natsConnect(t, s.ClientURL(), nats.UserCredentials(sysCreds))
+	nc := natsConnect(t, s.ClientURL(), pqUserCredentials(t, sysCreds))
 	defer nc.Close()
-	deleteClaim := jwt.NewGenericClaims(op2SigningKeyPub)
-	deleteClaim.Data["accounts"] = []string{accountPub}
+	deleteClaim := jwt.NewGenericClaims(op2SigningKeyID)
+	deleteClaim.Data["accounts"] = []string{accountID}
 	deleteJWT, err := deleteClaim.Encode(op2SigningKey)
 	require_NoError(t, err)
 	resp, err := nc.Request(accDeleteReqSubj, []byte(deleteJWT), time.Second)
@@ -9063,4 +9094,527 @@ func TestApplyAccountLimitsDoesNotDisconnectAtExactSubsLimit(t *testing.T) {
 	closed := c.isClosed()
 	c.mu.Unlock()
 	require_False(t, closed)
+}
+
+func pqConnectRaw(t *testing.T, s *Server, ujwt string, ukp nkeys.KeyPair) (net.Conn, *bufio.Reader, string) {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", s.Addr().String(), 2*time.Second)
+	require_NoError(t, err)
+	br := bufio.NewReader(conn)
+	infoLine, err := br.ReadString('\n')
+	require_NoError(t, err)
+	require_True(t, strings.HasPrefix(infoLine, "INFO "))
+
+	var info struct {
+		Nonce string `json:"nonce"`
+	}
+	require_NoError(t, json.Unmarshal([]byte(infoLine[5:]), &info))
+
+	sig := ""
+	if ukp != nil {
+		rawSig, err := signAuthNonce(ukp, []byte(info.Nonce), nkeys.ContextClientAuthNonceV1)
+		require_NoError(t, err)
+		sig = base64.RawURLEncoding.EncodeToString(rawSig)
+	}
+	connect := fmt.Sprintf("CONNECT {\"jwt\":%q,\"sig\":%q,\"verbose\":true,\"pedantic\":true}\r\nPING\r\n", ujwt, sig)
+	_, err = conn.Write([]byte(connect))
+	require_NoError(t, err)
+	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	line, err := br.ReadString('\n')
+	if err != nil {
+		conn.Close()
+		return nil, nil, err.Error()
+	}
+	return conn, br, line
+}
+
+func pqUserCredentials(t testing.TB, credsFile string) nats.Option {
+	t.Helper()
+	data, err := os.ReadFile(credsFile)
+	require_NoError(t, err)
+	uJWT, err := nkeys.ParseDecoratedJWT(data)
+	require_NoError(t, err)
+	kp, err := nkeys.ParseDecoratedNKey(data)
+	require_NoError(t, err)
+	return nats.UserJWT(
+		func() (string, error) { return uJWT, nil },
+		func(nonce []byte) ([]byte, error) {
+			return signAuthNonce(kp, nonce, nkeys.ContextClientAuthNonceV1)
+		},
+	)
+}
+
+func TestJWTPQOperatorAndUserAuthMatrix(t *testing.T) {
+	for _, alg := range []nkeys.Alg{nkeys.AlgMLDSA44, nkeys.AlgMLDSA65, nkeys.AlgMLDSA87} {
+		t.Run(alg.String(), func(t *testing.T) {
+			opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, alg)
+			require_NoError(t, err)
+			opPub, _ := opKP.PublicKey()
+			opSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, alg)
+			require_NoError(t, err)
+			opSKPub, _ := opSK.PublicKey()
+
+			oc := jwt.NewOperatorClaims(opPub)
+			oc.Name = "OP-" + alg.String()
+			oc.StrictSigningKeyUsage = true
+			oc.SigningKeys.Add(opSKPub)
+			_, err = oc.Encode(opKP)
+			require_NoError(t, err)
+
+			accKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, alg)
+			require_NoError(t, err)
+			accPub, _ := accKP.PublicKey()
+			accID, _ := accKP.ID()
+			accSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, alg)
+			require_NoError(t, err)
+			accSKPub, _ := accSK.PublicKey()
+			scopedSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, alg)
+			require_NoError(t, err)
+			scopedSKPub, _ := scopedSK.PublicKey()
+			scopedBearerSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, alg)
+			require_NoError(t, err)
+			scopedBearerSKPub, _ := scopedBearerSK.PublicKey()
+
+			scope := jwt.NewUserScope()
+			scope.Key = scopedSKPub
+			scope.Role = "reader"
+			scope.Template.Sub.Allow.Add("data.>")
+			scope.Template.Pub.Allow.Add("data.>")
+
+			bearerScope := jwt.NewUserScope()
+			bearerScope.Key = scopedBearerSKPub
+			bearerScope.Role = "bearer-reader"
+			bearerScope.Template.BearerToken = true
+			bearerScope.Template.Sub.Allow.Add("data.>")
+
+			ac := jwt.NewAccountClaims(accPub)
+			ac.Name = "ACC-" + alg.String()
+			ac.SigningKeys.Add(accSKPub)
+			ac.SigningKeys.AddScopedSigner(scope)
+			ac.SigningKeys.AddScopedSigner(bearerScope)
+			ajwt, err := ac.Encode(opSK)
+			require_NoError(t, err)
+
+			mr := &MemAccResolver{}
+			require_NoError(t, mr.Store(accID, ajwt))
+
+			opts := DefaultOptions()
+			opts.Port = -1
+			opts.TrustedOperators = []*jwt.OperatorClaims{oc}
+			opts.AccountResolver = mr
+			s := RunServer(opts)
+			defer s.Shutdown()
+
+			u1KP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, alg)
+			require_NoError(t, err)
+			u1Pub, _ := u1KP.PublicKey()
+			u1Seed, _ := u1KP.Seed()
+			u1c := jwt.NewUserClaims(u1Pub)
+			u1c.IssuerAccount = accID
+			u1jwt, err := u1c.Encode(accSK)
+			require_NoError(t, err)
+
+			creds1, err := jwt.FormatUserConfigWithKey(u1jwt, u1Seed, accSKPub)
+			require_NoError(t, err)
+			credsFile := filepath.Join(t.TempDir(), "u1.creds")
+			require_NoError(t, os.WriteFile(credsFile, creds1, 0600))
+
+			nc1, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, credsFile))
+			require_NoError(t, err)
+			defer nc1.Close()
+
+			u2KP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, alg)
+			require_NoError(t, err)
+			u2Pub, _ := u2KP.PublicKey()
+			u2Seed, _ := u2KP.Seed()
+			u2c := jwt.NewUserClaims(u2Pub)
+			u2c.IssuerAccount = accID
+			u2c.SetScoped(true)
+			u2jwt, err := u2c.Encode(scopedSK)
+			require_NoError(t, err)
+			creds2, err := jwt.FormatUserConfigWithKey(u2jwt, u2Seed, scopedSKPub)
+			require_NoError(t, err)
+			credsFile2 := filepath.Join(t.TempDir(), "u2.creds")
+			require_NoError(t, os.WriteFile(credsFile2, creds2, 0600))
+
+			nc2, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, credsFile2))
+			require_NoError(t, err)
+			defer nc2.Close()
+
+			sub, err := nc2.SubscribeSync("data.hello")
+			require_NoError(t, err)
+			require_NoError(t, nc2.Flush())
+			require_NoError(t, nc1.Publish("data.hello", []byte("pq-world")))
+			msg, err := sub.NextMsg(2 * time.Second)
+			require_NoError(t, err)
+			require_Equal(t, string(msg.Data), "pq-world")
+
+			// Plain PQ bearer token connects without nonce sig and is redacted in Connz.
+			u3KP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, alg)
+			require_NoError(t, err)
+			u3Pub, _ := u3KP.PublicKey()
+			u3c := jwt.NewUserClaims(u3Pub)
+			u3c.IssuerAccount = accID
+			u3c.BearerToken = true
+			u3jwt, err := u3c.Encode(accSK)
+			require_NoError(t, err)
+			require_Equal(t, redactBearerJWT(u3jwt), _EMPTY_)
+
+			conn3, _, line3 := pqConnectRaw(t, s, u3jwt, nil)
+			require_True(t, conn3 != nil)
+			require_True(t, strings.HasPrefix(line3, "+OK"))
+			conn3.Close()
+
+			// Wrong nonce signature rejected.
+			wrongKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, alg)
+			require_NoError(t, err)
+			conn4, _, line4 := pqConnectRaw(t, s, u1jwt, wrongKP)
+			if conn4 != nil {
+				conn4.Close()
+			}
+			require_Contains(t, line4, "Authorization Violation")
+		})
+	}
+}
+
+func TestJWTPQ2ReviewerAuditRegressions(t *testing.T) {
+	// 1. Strict operator with zero signing keys is rejected (never turns off AuthRequired / operatorMode).
+	opEmpty, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opEmptyPub, _ := opEmpty.PublicKey()
+	ocEmpty := jwt.NewOperatorClaims(opEmptyPub)
+	ocEmpty.Name = "EMPTY-STRICT"
+	ocEmpty.StrictSigningKeyUsage = true
+	_, err := ocEmpty.Encode(opEmpty)
+	require_NoError(t, err)
+	optsEmpty := DefaultOptions()
+	optsEmpty.Port = -1
+	optsEmpty.TrustedOperators = []*jwt.OperatorClaims{ocEmpty}
+	optsEmpty.AccountResolver = &MemAccResolver{}
+	_, err = NewServer(optsEmpty)
+	require_Error(t, err)
+
+	// 2. default_js_domain accepts PQ-born account IDs (APQ2...).
+	opPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opPQPub, _ := opPQ.PublicKey()
+	ocPQ := jwt.NewOperatorClaims(opPQPub)
+	ocPQ.Name = "OP-JSDOM"
+	sysKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	sysPub, _ := sysKP.PublicKey()
+	sysID, _ := sysKP.ID()
+	ocPQ.SystemAccount = sysID
+	_, err = ocPQ.Encode(opPQ)
+	require_NoError(t, err)
+
+	pqAccKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	pqAccPub, _ := pqAccKP.PublicKey()
+	pqAccID, _ := pqAccKP.ID()
+	pqAccJWT, err := jwt.NewAccountClaims(pqAccPub).Encode(opPQ)
+	require_NoError(t, err)
+	sysJWT, err := jwt.NewAccountClaims(sysPub).Encode(opPQ)
+	require_NoError(t, err)
+
+	mr := &MemAccResolver{}
+	require_NoError(t, mr.Store(sysID, sysJWT))
+	require_NoError(t, mr.Store(pqAccID, pqAccJWT))
+
+	optsDom := DefaultOptions()
+	optsDom.Port = -1
+	optsDom.Cluster.Port = 0
+	optsDom.ServerName = "S-DOM"
+	optsDom.JetStream = true
+	optsDom.StoreDir = t.TempDir()
+	optsDom.TrustedOperators = []*jwt.OperatorClaims{ocPQ}
+	optsDom.AccountResolver = mr
+	optsDom.JsAccDefaultDomain = map[string]string{pqAccID: "hub"}
+	sDom := RunServer(optsDom)
+	defer sDom.Shutdown()
+
+	// 3. UpdateAccountClaims rejects mismatched ac.Subject != a.Name.
+	accLoaded, err := sDom.LookupAccount(pqAccID)
+	require_NoError(t, err)
+	otherAccKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	otherAccPub, _ := otherAccKP.PublicKey()
+	otherAC := jwt.NewAccountClaims(otherAccPub)
+	otherAC.Name = "OTHER"
+	sDom.UpdateAccountClaims(accLoaded, otherAC)
+	require_Equal(t, accLoaded.principalPublicKey(), pqAccPub)
+
+	// 5. Activation expiry invalidates narrower stream imports (foo.bar under foo.>)
+	// and renamed service imports (local.svc -> svc.api under svc.>).
+	expKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	expPub, _ := expKP.PublicKey()
+	expID, _ := expKP.ID()
+	impKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	impPub, _ := impKP.PublicKey()
+	impID, _ := impKP.ID()
+
+	expAC := jwt.NewAccountClaims(expPub)
+	expAC.Name = "EXP"
+	expAC.Exports.Add(&jwt.Export{Name: "stream-broad", Subject: "foo.>", Type: jwt.Stream, TokenReq: true})
+	expAC.Exports.Add(&jwt.Export{Name: "svc-broad", Subject: "svc.>", Type: jwt.Service, TokenReq: true})
+	expJWT, err := expAC.Encode(opPQ)
+	require_NoError(t, err)
+
+	expTime := time.Now().Add(2 * time.Second).Unix()
+	actStream := jwt.NewActivationClaims(impID)
+	actStream.IssuerAccount = expID
+	actStream.ImportSubject = "foo.>"
+	actStream.ImportType = jwt.Stream
+	actStream.Expires = expTime
+	actStreamJWT, err := actStream.Encode(expKP)
+	require_NoError(t, err)
+
+	actSvc := jwt.NewActivationClaims(impID)
+	actSvc.IssuerAccount = expID
+	actSvc.ImportSubject = "svc.>"
+	actSvc.ImportType = jwt.Service
+	actSvc.Expires = expTime
+	actSvcJWT, err := actSvc.Encode(expKP)
+	require_NoError(t, err)
+
+	impAC := jwt.NewAccountClaims(impPub)
+	impAC.Name = "IMP"
+	impAC.Imports.Add(&jwt.Import{
+		Name:    "narrow-stream",
+		Subject: "foo.bar",
+		Account: expID,
+		Type:    jwt.Stream,
+		Token:   actStreamJWT,
+	})
+	impAC.Imports.Add(&jwt.Import{
+		Name:         "renamed-svc",
+		Subject:      "svc.api",
+		LocalSubject: "local.svc",
+		Account:      expID,
+		Type:         jwt.Service,
+		Token:        actSvcJWT,
+	})
+	impJWT, err := impAC.Encode(opPQ)
+	require_NoError(t, err)
+
+	require_NoError(t, mr.Store(expID, expJWT))
+	require_NoError(t, mr.Store(impID, impJWT))
+
+	impAcc, err := sDom.LookupAccount(impID)
+	require_NoError(t, err)
+	// Confirm both imports start valid and then become invalid when the broader activations expire.
+	checkFor(t, 4*time.Second, 50*time.Millisecond, func() error {
+		impAcc.mu.RLock()
+		defer impAcc.mu.RUnlock()
+		if len(impAcc.imports.streams) != 1 || !impAcc.imports.streams[0].invalid {
+			return errors.New("narrow stream import still valid after broader activation expired")
+		}
+		sis := impAcc.imports.services["local.svc"]
+		if len(sis) != 1 || !sis[0].invalid {
+			return errors.New("renamed service import still valid after broader activation expired")
+		}
+		return nil
+	})
+
+	// 6. Untrusted PQ resolver_preload JWT with unknown issuer is NOT written to DirJWTStore.
+	rogueOp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	rogueAcc, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	rogueAccPub, _ := rogueAcc.PublicKey()
+	rogueAccID, _ := rogueAcc.ID()
+	rogueJWT, err := jwt.NewAccountClaims(rogueAccPub).Encode(rogueOp)
+	require_NoError(t, err)
+
+	dirPre := t.TempDir()
+	resPre, err := NewDirAccResolver(dirPre, 0, time.Minute, HardDelete)
+	require_NoError(t, err)
+	optsPre := DefaultOptions()
+	optsPre.Port = -1
+	optsPre.TrustedOperators = []*jwt.OperatorClaims{ocPQ}
+	optsPre.AccountResolver = resPre
+	optsPre.resolverPreloads = map[string]string{
+		sysID:      sysJWT,
+		rogueAccID: rogueJWT,
+	}
+	sPre := RunServer(optsPre)
+	defer sPre.Shutdown()
+	_, err = resPre.LoadAcc(rogueAccID)
+	require_Error(t, err)
+
+	// 8. initClient keeps c.mccl >= c.mcl when MaxControlLine > MAX_CONNECT_LINE_SIZE and MaxConnectLine == 0.
+	cTmp := &client{srv: sDom}
+	optsBig := DefaultOptions()
+	optsBig.MaxControlLine = 128 * 1024
+	optsBig.MaxConnectLine = 0
+	sBig := &Server{}
+	sBig.setOpts(optsBig)
+	cTmp.srv = sBig
+	cTmp.initClient()
+	require_Equal(t, cTmp.mccl, int32(128*1024))
+
+	// 9. checkActivation rejects structurally invalid jwt.Import (Share=true on Stream import).
+	expAcc, err := sDom.LookupAccount(expID)
+	require_NoError(t, err)
+	badShareImp := &jwt.Import{
+		Name:    "bad-share-stream",
+		Subject: "foo.bar",
+		Account: expID,
+		Type:    jwt.Stream,
+		Share:   true,
+		Token:   actStreamJWT,
+	}
+	expAcc.mu.RLock()
+	require_False(t, expAcc.checkActivation(impAcc, badShareImp, nil, false))
+	expAcc.mu.RUnlock()
+}
+
+func TestJWTPQ2NonceDomainSeparation(t *testing.T) {
+	// Helper to send a raw CONNECT with explicit user/proxy signing contexts to client or leaf port.
+	rawDialWithCtx := func(addr string, ujwt, nkey string, ukp nkeys.KeyPair, uCtx string, pkp nkeys.KeyPair, pCtx string) string {
+		conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		require_NoError(t, err)
+		defer conn.Close()
+		br := bufio.NewReader(conn)
+		infoLine, err := br.ReadString('\n')
+		require_NoError(t, err)
+		require_True(t, strings.HasPrefix(infoLine, "INFO "))
+		var info struct {
+			Nonce string `json:"nonce"`
+		}
+		require_NoError(t, json.Unmarshal([]byte(infoLine[5:]), &info))
+
+		var uSig, pSig string
+		if ukp != nil {
+			raw, err := ukp.SignWithContext([]byte(info.Nonce), uCtx)
+			require_NoError(t, err)
+			uSig = base64.RawURLEncoding.EncodeToString(raw)
+		}
+		if pkp != nil {
+			raw, err := pkp.SignWithContext([]byte(info.Nonce), pCtx)
+			require_NoError(t, err)
+			pSig = base64.RawURLEncoding.EncodeToString(raw)
+		}
+		connect := fmt.Sprintf("CONNECT {\"name\":\"raw-test\",\"jwt\":%q,\"nkey\":%q,\"sig\":%q,\"proxy_sig\":%q,\"verbose\":true}\r\nPING\r\n",
+			ujwt, nkey, uSig, pSig)
+		_, err = conn.Write([]byte(connect))
+		require_NoError(t, err)
+		conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		line, err := br.ReadString('\n')
+		if err != nil {
+			return err.Error()
+		}
+		return line
+	}
+
+	// 1. Operator-mode PQ JWT user + PQ trusted proxy + PQ leafnode hub & remote.
+	opKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opPub, _ := opKP.PublicKey()
+	oc := jwt.NewOperatorClaims(opPub)
+	oc.Name = "OP-DOM"
+	_, err := oc.Encode(opKP)
+	require_NoError(t, err)
+
+	accKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accPub, _ := accKP.PublicKey()
+	accID, _ := accKP.ID()
+	accClaim := jwt.NewAccountClaims(accPub)
+	accClaim.Limits.LeafNodeConn = jwt.NoLimit
+	acJWT, err := accClaim.Encode(opKP)
+	require_NoError(t, err)
+
+	uKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	uPub, _ := uKP.PublicKey()
+	uSeed, _ := uKP.Seed()
+	uc := jwt.NewUserClaims(uPub)
+	uc.ProxyRequired = true
+	uJWT, err := uc.Encode(accKP)
+	require_NoError(t, err)
+
+	leafUKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	leafUPub, _ := leafUKP.PublicKey()
+	leafUSeed, _ := leafUKP.Seed()
+	leafUJWT, err := jwt.NewUserClaims(leafUPub).Encode(accKP)
+	require_NoError(t, err)
+	leafCredsBytes, err := jwt.FormatUserConfigWithKey(leafUJWT, leafUSeed, accPub)
+	require_NoError(t, err)
+	leafCredsFile := filepath.Join(t.TempDir(), "leaf.creds")
+	require_NoError(t, os.WriteFile(leafCredsFile, leafCredsBytes, 0600))
+
+	proxyKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA65)
+	proxyPub, _ := proxyKP.PublicKey()
+
+	mr := &MemAccResolver{}
+	require_NoError(t, mr.Store(accID, acJWT))
+	opts := DefaultOptions()
+	opts.Port = -1
+	opts.LeafNode.Host = "127.0.0.1"
+	opts.LeafNode.Port = -1
+	opts.TrustedOperators = []*jwt.OperatorClaims{oc}
+	opts.AccountResolver = mr
+	opts.Proxies = &ProxiesConfig{Trusted: []*ProxyConfig{{Key: proxyPub}}}
+	s := RunServer(opts)
+	defer s.Shutdown()
+
+	clientAddr := s.Addr().String()
+	leafAddr := fmt.Sprintf("127.0.0.1:%d", s.opts.LeafNode.Port)
+
+	// Valid client + proxy contexts -> +OK
+	require_True(t, strings.HasPrefix(rawDialWithCtx(clientAddr, uJWT, "", uKP, nkeys.ContextClientAuthNonceV1, proxyKP, nkeys.ContextProxyAuthNonceV1), "+OK"))
+	// Empty context (signing oracle!) on user -> rejected
+	require_Contains(t, rawDialWithCtx(clientAddr, uJWT, "", uKP, "", proxyKP, nkeys.ContextProxyAuthNonceV1), "Authorization Violation")
+	// Leaf context replayed on client port -> rejected
+	require_Contains(t, rawDialWithCtx(clientAddr, uJWT, "", uKP, nkeys.ContextLeafAuthNonceV1, proxyKP, nkeys.ContextProxyAuthNonceV1), "Authorization Violation")
+	// JWT context replayed on client port -> rejected
+	require_Contains(t, rawDialWithCtx(clientAddr, uJWT, "", uKP, nkeys.ContextJWTV2, proxyKP, nkeys.ContextProxyAuthNonceV1), "Authorization Violation")
+	// Wrong proxy context (client context or empty) -> rejected
+	require_Contains(t, rawDialWithCtx(clientAddr, uJWT, "", uKP, nkeys.ContextClientAuthNonceV1, proxyKP, ""), "Authorization Violation")
+	require_Contains(t, rawDialWithCtx(clientAddr, uJWT, "", uKP, nkeys.ContextClientAuthNonceV1, proxyKP, nkeys.ContextClientAuthNonceV1), "Authorization Violation")
+
+	// Leaf port rejects client context and empty context, accepts ContextLeafAuthNonceV1!
+	require_Contains(t, rawDialWithCtx(leafAddr, leafUJWT, "", leafUKP, "", nil, ""), "Authorization Violation")
+	require_Contains(t, rawDialWithCtx(leafAddr, leafUJWT, "", leafUKP, nkeys.ContextClientAuthNonceV1, nil, ""), "Authorization Violation")
+	leafOK := rawDialWithCtx(leafAddr, leafUJWT, "", leafUKP, nkeys.ContextLeafAuthNonceV1, nil, "")
+	if !strings.HasPrefix(leafOK, "PONG") && !strings.HasPrefix(leafOK, "+OK") && !strings.HasPrefix(leafOK, "INFO ") && !strings.HasPrefix(leafOK, "LS+") {
+		t.Fatalf("expected valid leafnode auth response, got %q", leafOK)
+	}
+
+	// Real outbound PQ leafnode server (server/leafnode.go signing with ContextLeafAuthNonceV1) connects cleanly!
+	remoteURL, err := url.Parse("nats-leaf://" + leafAddr)
+	require_NoError(t, err)
+	leafOpts := DefaultOptions()
+	leafOpts.Port = -1
+	leafOpts.Cluster.Name = "leaf-cluster"
+	leafOpts.LeafNode.Remotes = []*RemoteLeafOpts{{URLs: []*url.URL{remoteURL}, Credentials: leafCredsFile}}
+	sLeaf := RunServer(leafOpts)
+	defer sLeaf.Shutdown()
+	checkLeafNodeConnectedCount(t, s, 1)
+
+	// 2. Non-JWT PQ NKey user & leaf listener NKey enforce ContextClientAuthNonceV1 vs ContextLeafAuthNonceV1.
+	nkOpts := DefaultOptions()
+	nkOpts.Port = -1
+	nkOpts.LeafNode.Host = "127.0.0.1"
+	nkOpts.LeafNode.Port = -1
+	nkOpts.Nkeys = []*NkeyUser{{Nkey: uPub}}
+	nkOpts.LeafNode.Nkey = leafUPub
+	sNK := RunServer(nkOpts)
+	defer sNK.Shutdown()
+
+	nkClientAddr := sNK.Addr().String()
+	nkLeafAddr := fmt.Sprintf("127.0.0.1:%d", sNK.opts.LeafNode.Port)
+	require_Contains(t, rawDialWithCtx(nkClientAddr, "", uPub, uKP, "", nil, ""), "Authorization Violation")
+	require_Contains(t, rawDialWithCtx(nkClientAddr, "", uPub, uKP, nkeys.ContextLeafAuthNonceV1, nil, ""), "Authorization Violation")
+	require_True(t, strings.HasPrefix(rawDialWithCtx(nkClientAddr, "", uPub, uKP, nkeys.ContextClientAuthNonceV1, nil, ""), "+OK"))
+
+	require_Contains(t, rawDialWithCtx(nkLeafAddr, "", leafUPub, leafUKP, "", nil, ""), "Authorization Violation")
+	require_Contains(t, rawDialWithCtx(nkLeafAddr, "", leafUPub, leafUKP, nkeys.ContextClientAuthNonceV1, nil, ""), "Authorization Violation")
+	nkLeafOK := rawDialWithCtx(nkLeafAddr, "", leafUPub, leafUKP, nkeys.ContextLeafAuthNonceV1, nil, "")
+	if !strings.HasPrefix(nkLeafOK, "PONG") && !strings.HasPrefix(nkLeafOK, "+OK") && !strings.HasPrefix(nkLeafOK, "INFO ") && !strings.HasPrefix(nkLeafOK, "LS+") {
+		t.Fatalf("expected valid leafnode NKey auth response, got %q", nkLeafOK)
+	}
+
+	// Outbound leafnode with raw PQ seed (Nkey) connects cleanly to leaf listener NKey!
+	nkRemoteURL, err := url.Parse("nats-leaf://" + nkLeafAddr)
+	require_NoError(t, err)
+	nkLeafOpts := DefaultOptions()
+	nkLeafOpts.Port = -1
+	nkLeafOpts.Cluster.Name = "leaf-cluster"
+	nkLeafOpts.LeafNode.Remotes = []*RemoteLeafOpts{{URLs: []*url.URL{nkRemoteURL}, Nkey: string(leafUSeed)}}
+	sNKLeaf := RunServer(nkLeafOpts)
+	defer sNKLeaf.Shutdown()
+	checkLeafNodeConnectedCount(t, sNK, 1)
+	_ = uSeed
 }

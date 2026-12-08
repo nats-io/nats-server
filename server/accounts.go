@@ -93,22 +93,25 @@ type Account struct {
 	jsLimits     map[string]JetStreamAccountLimits
 	nrgAccount   string
 	limits
-	expired        atomic.Bool
-	incomplete     bool
-	signingKeys    map[string]jwt.Scope
-	signingKeyPubs map[string]string
-	extAuth        *jwt.ExternalAuthorization
-	srv            *Server // server this account is registered with (possibly nil)
-	lds            string  // loop detection subject for leaf nodes
-	siReply        []byte  // service reply prefix, will form wildcard subscription.
-	siReplyOnce    sync.Once
-	eventIds       *nuid.NUID
-	eventIdsMu     sync.Mutex
-	defaultPerms   *Permissions
-	tags           jwt.TagList
-	nameTag        string
-	lastLimErr     int64
-	routePoolIdx   int
+	expired               atomic.Bool
+	incomplete            bool
+	signingKeys           map[string]jwt.Scope
+	signingKeyPubs        map[string]string
+	principalID           string
+	principalPub          string
+	strictSigningKeyUsage bool
+	extAuth               *jwt.ExternalAuthorization
+	srv                   *Server // server this account is registered with (possibly nil)
+	lds                   string  // loop detection subject for leaf nodes
+	siReply               []byte  // service reply prefix, will form wildcard subscription.
+	siReplyOnce           sync.Once
+	eventIds              *nuid.NUID
+	eventIdsMu            sync.Mutex
+	defaultPerms          *Permissions
+	tags                  jwt.TagList
+	nameTag               string
+	lastLimErr            int64
+	routePoolIdx          int
 	// If the trace destination is specified and a message with a traceParentHdr
 	// is received, and has the least significant bit of the last token set to 1,
 	// then if traceDestSampling is > 0 and < 100, a random value will be selected
@@ -120,8 +123,27 @@ type Account struct {
 	jscmMu sync.Mutex
 }
 
+// principalPublicKey returns the account's active principal public key
+// (Account.PublicKey when set, else Account.Name for classical accounts).
+func (a *Account) principalPublicKey() string {
+	if a == nil {
+		return _EMPTY_
+	}
+	a.mu.RLock()
+	pub := a.principalPub
+	name := a.Name
+	a.mu.RUnlock()
+	if pub != _EMPTY_ {
+		return pub
+	}
+	if nkeys.IsValidPublicKey(name) {
+		return name
+	}
+	return _EMPTY_
+}
+
 // resolveKey resolves a canonical issuer ID to its full encoded NKey public key
-// from this account's active signing keys. Implements jwt.KeyResolver.
+// from this account's active signing keys or principal key. Implements jwt.KeyResolver.
 func (a *Account) resolveKey(issuerID string) (string, bool) {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
@@ -136,10 +158,14 @@ func (a *Account) resolveKeyNoLock(issuerID string) (string, bool) {
 	if pub, ok := a.signingKeyPubs[issuerID]; ok && pub != _EMPTY_ {
 		return pub, true
 	}
+	if a.principalID != _EMPTY_ && issuerID == a.principalID && a.principalPub != _EMPTY_ {
+		return a.principalPub, true
+	}
 	if _, ok := a.signingKeys[issuerID]; ok && nkeys.IsValidPublicKey(issuerID) {
 		return issuerID, true
 	}
-	if issuerID == a.Name && nkeys.IsValidPublicKey(a.Name) {
+	// Fallback only when no PQ principal key has been set (classical / non-JWT accounts).
+	if a.principalPub == _EMPTY_ && issuerID == a.Name && nkeys.IsValidPublicKey(a.Name) {
 		return a.Name, true
 	}
 	return _EMPTY_, false
@@ -3489,7 +3515,7 @@ func (a *Account) isClaimAccount() bool {
 // This will replace any exports or imports previously defined.
 // Lock MUST NOT be held upon entry.
 func (s *Server) UpdateAccountClaims(a *Account, ac *jwt.AccountClaims) {
-	s.updateAccountClaimsWithRefresh(a, ac, true)
+	_ = s.updateAccountClaimsWithRefresh(a, ac, _EMPTY_, true)
 }
 
 func (a *Account) traceLabel() string {
@@ -3562,20 +3588,40 @@ func (a *Account) isAllowedAcount(acc string) bool {
 }
 
 // updateAccountClaimsWithRefresh will update an existing account with new claims.
-// If refreshImportingAccounts is true it will also update incomplete dependent accounts
+// If refreshImportingAccounts is true it will also update incomplete dependent accounts.
+// When rawClaimJWT is non-empty, Issuer and claimJWT are committed atomically
+// under the serialized claim-update lock only if the update passes all checks.
 // This will replace any exports or imports previously defined.
 // Lock MUST NOT be held upon entry.
-func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaims, refreshImportingAccounts bool) {
-	if a == nil {
-		return
+func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaims, rawClaimJWT string, refreshImportingAccounts bool) error {
+	if a == nil || ac == nil {
+		return nil
 	}
 	// Rebuilding the exports below empties them, so must not overlap with the
 	// checks at the end that mark imports of other accounts invalid.
 	a.cmu.Lock()
+
+	// Enforce immutable account identity (Subject == a.Name) under the serialized claim lock.
+	a.mu.RLock()
+	accName := a.Name
+	accIssuer := a.Issuer
+	a.mu.RUnlock()
+	if ac.Subject != _EMPTY_ && ac.Subject != accName {
+		a.cmu.Unlock()
+		return ErrAccountValidation
+	}
+	if ac.Issuer != _EMPTY_ {
+		accIssuer = ac.Issuer
+	}
+	opStrict := s.isStrictSigningKeyOperator(accIssuer)
+
 	s.Debugf("Updating account claims: %s/%s", a.Name, ac.Name)
 	a.checkExpiration(ac.Claims())
 
 	a.mu.Lock()
+	if ac.Issuer != _EMPTY_ {
+		a.Issuer = ac.Issuer
+	}
 	// Clone to update, only select certain fields.
 	old := &Account{
 		Name:         a.Name,
@@ -3636,10 +3682,15 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 
 	alteredScope := map[string]struct{}{}
 
-	// update account signing keys
+	// update account principal key and signing keys (keyed by canonical ID,
+	// with parallel ID -> full pubkey map for PQ verification)
+	a.principalID = ac.PrincipalID()
+	a.principalPub = ac.PrincipalPublicKey()
+	a.strictSigningKeyUsage = ac.StrictSigningKeyUsage
+
 	a.signingKeys = nil
 	a.signingKeyPubs = nil
-	_, strict := s.strictSigningKeyUsage[a.Issuer]
+	strict := opStrict || ac.StrictSigningKeyUsage
 	if len(ac.SigningKeys) > 0 || !strict {
 		a.signingKeys = make(map[string]jwt.Scope)
 		a.signingKeyPubs = make(map[string]string)
@@ -3651,7 +3702,16 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 		a.signingKeyPubs[kid] = k
 	}
 	if !strict {
-		a.signingKeys[a.Name] = nil
+		pid := a.principalID
+		if pid == _EMPTY_ {
+			pid = a.Name
+		}
+		ppub := a.principalPub
+		if ppub == _EMPTY_ {
+			ppub = pid
+		}
+		a.signingKeys[pid] = nil
+		a.signingKeyPubs[pid] = ppub
 	}
 	if len(a.signingKeys) != len(old.signingKeys) {
 		signersChanged = true
@@ -4159,6 +4219,14 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 		}
 	}
 
+	// Commit rawClaimJWT under a.cmu.Lock() right before releasing so concurrent
+	// updates can never overwrite claimJWT with a rejected downgrade.
+	if rawClaimJWT != _EMPTY_ {
+		a.mu.Lock()
+		a.claimJWT = rawClaimJWT
+		a.mu.Unlock()
+	}
+
 	// Updating other accounts below takes their lock, so release ours first.
 	a.cmu.Unlock()
 
@@ -4178,7 +4246,7 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 				if accClaims, _, err := s.verifyAccountClaims(claimJWT); err == nil {
 					// Since claimJWT has not changed, acc can become complete
 					// but it won't alter incomplete for it's dependents accounts.
-					s.updateAccountClaimsWithRefresh(acc, accClaims, false)
+					_ = s.updateAccountClaimsWithRefresh(acc, accClaims, _EMPTY_, false)
 					// old.Name was deleted before ranging over accounts
 					// If it exists again, UpdateAccountClaims set it for failed imports of acc.
 					// So there was one import of acc that imported this account and failed again.
@@ -4192,11 +4260,12 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 			return true
 		})
 	}
+	return nil
 }
 
 // Helper to build an internal account structure from a jwt.AccountClaims.
 // Lock MUST NOT be held upon entry.
-func (s *Server) buildInternalAccount(ac *jwt.AccountClaims) *Account {
+func (s *Server) buildInternalAccount(ac *jwt.AccountClaims, rawClaimJWT string) *Account {
 	acc := NewAccount(ac.Subject)
 	acc.Issuer = ac.Issuer
 	// Set this here since we are placing in s.tmpAccounts below and may be
@@ -4210,8 +4279,8 @@ func (s *Server) buildInternalAccount(ac *jwt.AccountClaims) *Account {
 		return v.(*Account)
 	}
 
-	// Update based on claims.
-	s.UpdateAccountClaims(acc, ac)
+	// Update based on claims and store rawClaimJWT/claimAlg atomically before registration.
+	_ = s.updateAccountClaimsWithRefresh(acc, ac, rawClaimJWT, true)
 
 	return acc
 }

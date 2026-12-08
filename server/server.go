@@ -1808,6 +1808,16 @@ func (s *Server) resolveOperatorKey(issuerID string) (string, bool) {
 	return s.resolveOperatorKeyLocked(issuerID)
 }
 
+func (s *Server) isStrictSigningKeyOperator(issuer string) bool {
+	if issuer == _EMPTY_ {
+		return false
+	}
+	s.mu.RLock()
+	_, strict := s.strictSigningKeyUsage[issuer]
+	s.mu.RUnlock()
+	return strict
+}
+
 func (s *Server) isOperatorMode() bool {
 	return s.operatorMode.Load()
 }
@@ -2010,8 +2020,7 @@ func (s *Server) SetSystemAccount(accName string) error {
 	if err != nil {
 		return err
 	}
-	acc := s.buildInternalAccount(ac)
-	acc.claimJWT = jwt
+	acc := s.buildInternalAccount(ac, jwt)
 	// Due to race, we need to make sure that we are not
 	// registering twice.
 	if racc := s.registerAccount(acc); racc != nil {
@@ -2361,22 +2370,7 @@ func (s *Server) updateAccountWithClaimJWT(acc *Account, claimJWT string) error 
 	}
 	accClaims, _, err := s.verifyAccountClaims(claimJWT)
 	if err == nil && accClaims != nil {
-		acc.mu.Lock()
-		// if an account is updated with a different operator signing key, we want to
-		// show a consistent issuer.
-		acc.Issuer = accClaims.Issuer
-		if acc.Name != accClaims.Subject {
-			acc.mu.Unlock()
-			return ErrAccountValidation
-		}
-		acc.mu.Unlock()
-		s.UpdateAccountClaims(acc, accClaims)
-		acc.mu.Lock()
-		// needs to be set after update completed.
-		// This causes concurrent calls to return with sameClaim=true if the change is effective.
-		acc.claimJWT = claimJWT
-		acc.mu.Unlock()
-		return nil
+		return s.updateAccountClaimsWithRefresh(acc, accClaims, claimJWT, true)
 	}
 	return err
 }
@@ -2468,7 +2462,7 @@ func (s *Server) fetchAccount(name string) (*Account, error) {
 	if accClaims == nil {
 		return nil, err
 	}
-	acc := s.buildInternalAccount(accClaims)
+	acc := s.buildInternalAccount(accClaims, claimJWT)
 	// Due to possible race, if registerAccount() returns a non
 	// nil account, it means the same account was already
 	// registered and we should use this one.
@@ -2484,7 +2478,6 @@ func (s *Server) fetchAccount(name string) (*Account, error) {
 	var needImportSubs bool
 
 	acc.mu.Lock()
-	acc.claimJWT = claimJWT
 	if len(acc.imports.services) > 0 {
 		if acc.ic == nil {
 			acc.ic = s.createInternalAccountClient()
