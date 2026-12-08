@@ -7908,7 +7908,7 @@ func TestConfigReloadNoRaceWithServiceImports(t *testing.T) {
 	srv := RunServer(mkOpts())
 	defer srv.Shutdown()
 
-	sign := func(nonce []byte) ([]byte, error) { return kp.Sign(nonce) }
+	sign := func(nonce []byte) ([]byte, error) { return signAuthNonce(kp, nonce, nkeys.ContextClientAuthNonceV1) }
 	nc, js := jsClientConnect(t, srv, nats.Nkey(pub, sign), nats.Timeout(5*time.Second))
 	defer nc.Close()
 
@@ -8564,9 +8564,9 @@ func TestReloadPQAllowedAlgorithmsParentChainAndProxyKey(t *testing.T) {
 		Nonce string `json:"nonce"`
 	}
 	require_NoError(t, json.Unmarshal([]byte(strings.TrimPrefix(strings.TrimSpace(infoLine), "INFO ")), &info2))
-	u2Sig, err := u2.Sign([]byte(info2.Nonce))
+	u2Sig, err := signAuthNonce(u2, []byte(info2.Nonce), nkeys.ContextClientAuthNonceV1)
 	require_NoError(t, err)
-	proxySig, err := proxyKP.Sign([]byte(info2.Nonce))
+	proxySig, err := signAuthNonce(proxyKP, []byte(info2.Nonce), nkeys.ContextProxyAuthNonceV1)
 	require_NoError(t, err)
 	_, err = fmt.Fprintf(c2, "CONNECT {\"jwt\":%q,\"sig\":%q,\"proxy_sig\":%q,\"verbose\":true}\r\nPING\r\n",
 		u2JWT, base64.RawURLEncoding.EncodeToString(u2Sig), base64.RawURLEncoding.EncodeToString(proxySig))
@@ -8722,7 +8722,7 @@ func TestReloadPQOperatorRotation(t *testing.T) {
 	uPQFile := filepath.Join(confDir, "upq.creds")
 	require_NoError(t, os.WriteFile(uPQFile, uPQCreds, 0600))
 
-	ncPQ, err := nats.Connect(s.ClientURL(), nats.UserCredentials(uPQFile), nats.NoReconnect())
+	ncPQ, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, uPQFile), nats.NoReconnect())
 	require_NoError(t, err)
 	defer ncPQ.Close()
 
@@ -8797,8 +8797,6 @@ func TestReloadPQ2AuditRegressions(t *testing.T) {
 	ac := jwt.NewAccountClaims(accPub)
 	ac.Name = "ACC"
 	ac.SigningKeys.Add(accSKPub)
-	acJWT, err := ac.Encode(opSK)
-	require_NoError(t, err)
 
 	// Migrated classical->PQ account to also test MEM resolver downgrade ratchet on reload!
 	accOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
@@ -8822,7 +8820,7 @@ func TestReloadPQ2AuditRegressions(t *testing.T) {
 	edActJWT, err := edAct.Encode(accOld)
 	require_NoError(t, err)
 	ac.Imports.Add(&jwt.Import{Name: "ed-imp", Subject: "ed.>", Account: accOldPub, Type: jwt.Stream, Token: edActJWT})
-	acJWT, err = ac.Encode(opSK)
+	acJWT, err := ac.Encode(opSK)
 	require_NoError(t, err)
 
 	confDir := t.TempDir()
@@ -8866,15 +8864,15 @@ func TestReloadPQ2AuditRegressions(t *testing.T) {
 		return f
 	}
 
-	ncPrincipal, err := nats.Connect(s.ClientURL(), nats.UserCredentials(makeCreds(accKP, accPub, "")), nats.NoReconnect())
+	ncPrincipal, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, makeCreds(accKP, accPub, "")), nats.NoReconnect())
 	require_NoError(t, err)
 	defer ncPrincipal.Close()
 
-	ncSK, err := nats.Connect(s.ClientURL(), nats.UserCredentials(makeCreds(accSK, accSKPub, accID)), nats.NoReconnect())
+	ncSK, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, makeCreds(accSK, accSKPub, accID)), nats.NoReconnect())
 	require_NoError(t, err)
 	defer ncSK.Close()
 
-	ncMig, err := nats.Connect(s.ClientURL(), nats.UserCredentials(makeCreds(migSK, migSKPub, accOldPub)), nats.NoReconnect())
+	ncMig, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, makeCreds(migSK, migSKPub, accOldPub)), nats.NoReconnect())
 	require_NoError(t, err)
 	defer ncMig.Close()
 
@@ -9084,7 +9082,7 @@ func TestReloadPQ2SanjayAuditRegressions(t *testing.T) {
 	defer s.Shutdown()
 
 	// Auth callout responder returning UserClaims with EMPTY Name (exercises c.pubKey clear!).
-	ncSvc, err := nats.Connect(s.ClientURL(), nats.UserCredentials(svcCreds), nats.NoReconnect())
+	ncSvc, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, svcCreds), nats.NoReconnect())
 	require_NoError(t, err)
 	defer ncSvc.Close()
 	_, err = ncSvc.Subscribe("$SYS.REQ.USER.AUTH", func(m *nats.Msg) {
@@ -9108,7 +9106,7 @@ func TestReloadPQ2SanjayAuditRegressions(t *testing.T) {
 
 	// Connect all 3 clients before reload:
 	// 1. Regular PQ user
-	ncPQ, err := nats.Connect(s.ClientURL(), nats.UserCredentials(uPQCreds), nats.NoReconnect())
+	ncPQ, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, uPQCreds), nats.NoReconnect())
 	require_NoError(t, err)
 	defer ncPQ.Close()
 	// 2. Auth-callout client (authenticates via Ed25519-subject sentinel, empty arc.Name)
@@ -9131,7 +9129,7 @@ func TestReloadPQ2SanjayAuditRegressions(t *testing.T) {
 	require_NoError(t, err)
 	require_NoError(t, os.WriteFile(b2Creds, b2Fmt, 0600))
 	require_NoError(t, s.AccountResolver().Store(app2ID, app2JWT))
-	ncBearer, err := nats.Connect(s.ClientURL(), nats.UserCredentials(b2Creds), nats.NoReconnect())
+	ncBearer, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, b2Creds), nats.NoReconnect())
 	require_NoError(t, err)
 	defer ncBearer.Close()
 

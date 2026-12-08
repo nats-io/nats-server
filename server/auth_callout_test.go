@@ -5372,7 +5372,7 @@ func TestAuthCalloutPQDualXKeyAndCutover(t *testing.T) {
 	require_NoError(t, os.WriteFile(svcCredsFile, svcCreds, 0600))
 	_ = svcEdSeed
 
-	ncSvc, err := nats.Connect(s.ClientURL(), nats.UserCredentials(svcCredsFile))
+	ncSvc, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, svcCredsFile))
 	require_NoError(t, err)
 	defer ncSvc.Close()
 

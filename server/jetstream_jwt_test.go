@@ -2456,7 +2456,7 @@ func TestJetStreamJWTPQImmutableAccountIdentity(t *testing.T) {
 	}
 
 	// Create stream & publish on classical account A_old.
-	ncOld, err := nats.Connect(s.ClientURL(), nats.UserCredentials(makeCreds(nkeys.AlgEd25519, accOld, accOldPub, "")))
+	ncOld, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, makeCreds(nkeys.AlgEd25519, accOld, accOldPub, "")))
 	require_NoError(t, err)
 	jsOld, err := ncOld.JetStream()
 	require_NoError(t, err)
@@ -2467,7 +2467,7 @@ func TestJetStreamJWTPQImmutableAccountIdentity(t *testing.T) {
 	ncOld.Close()
 
 	// Create stream & publish on brand-new PQ account APQ2...
-	ncPQBorn, err := nats.Connect(s.ClientURL(), nats.UserCredentials(makeCreds(nkeys.AlgMLDSA44, accPQBorn, accPQBornPub, "")))
+	ncPQBorn, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, makeCreds(nkeys.AlgMLDSA44, accPQBorn, accPQBornPub, "")))
 	require_NoError(t, err)
 	jsPQBorn, err := ncPQBorn.JetStream()
 	require_NoError(t, err)
@@ -2501,7 +2501,7 @@ func TestJetStreamJWTPQImmutableAccountIdentity(t *testing.T) {
 	require_NoError(t, s.updateAccountWithClaimJWT(acc, rotatedJWT))
 
 	// Connect with PQ principal P1 user and verify stream + messages are seamlessly intact!
-	ncP1, err := nats.Connect(s.ClientURL(), nats.UserCredentials(makeCreds(nkeys.AlgMLDSA44, accP1, accP1Pub, accOldPub)))
+	ncP1, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, makeCreds(nkeys.AlgMLDSA44, accP1, accP1Pub, accOldPub)))
 	require_NoError(t, err)
 	jsP1, err := ncP1.JetStream()
 	require_NoError(t, err)
@@ -2523,7 +2523,7 @@ func TestJetStreamJWTPQImmutableAccountIdentity(t *testing.T) {
 	s = startServer()
 	defer s.Shutdown()
 
-	ncP1After, err := nats.Connect(s.ClientURL(), nats.UserCredentials(makeCreds(nkeys.AlgMLDSA44, accP1, accP1Pub, accOldPub)))
+	ncP1After, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, makeCreds(nkeys.AlgMLDSA44, accP1, accP1Pub, accOldPub)))
 	require_NoError(t, err)
 	defer ncP1After.Close()
 	jsP1After, err := ncP1After.JetStream()
@@ -2532,7 +2532,7 @@ func TestJetStreamJWTPQImmutableAccountIdentity(t *testing.T) {
 	require_NoError(t, err)
 	require_Equal(t, string(msg2.Data), "after-rotation")
 
-	ncPQAfter, err := nats.Connect(s.ClientURL(), nats.UserCredentials(makeCreds(nkeys.AlgMLDSA44, accPQBorn, accPQBornPub, "")))
+	ncPQAfter, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, makeCreds(nkeys.AlgMLDSA44, accPQBorn, accPQBornPub, "")))
 	require_NoError(t, err)
 	defer ncPQAfter.Close()
 	jsPQAfter, err := ncPQAfter.JetStream()

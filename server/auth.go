@@ -1174,7 +1174,7 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options) (au
 				c.Debugf("User nkey not valid: %v", err)
 				return false
 			}
-			if err := pub.Verify(c.nonce, sig); err != nil {
+			if err := verifyAuthNonce(pub, c.nonce, sig, authNonceContextForKind(c.kind)); err != nil {
 				c.Debugf("Signature not verified")
 				return false
 			}
@@ -1276,7 +1276,7 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options) (au
 				c.Debugf("User nkey not valid: %v", err)
 				return false
 			}
-			if err := pub.Verify(c.nonce, sig); err != nil {
+			if err := verifyAuthNonce(pub, c.nonce, sig, authNonceContextForKind(c.kind)); err != nil {
 				c.Debugf("Signature not verified")
 				return false
 			}
@@ -1325,6 +1325,27 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options) (au
 	return false
 }
 
+func authNonceContextForKind(kind int) string {
+	if kind == LEAF {
+		return nkeys.ContextLeafAuthNonceV1
+	}
+	return nkeys.ContextClientAuthNonceV1
+}
+
+func verifyAuthNonce(pub nkeys.KeyPair, nonce, sig []byte, ctx string) error {
+	if pub.Algorithm().IsPostQuantum() {
+		return pub.VerifyWithContext(nonce, sig, ctx)
+	}
+	return pub.Verify(nonce, sig)
+}
+
+func signAuthNonce(kp nkeys.KeyPair, nonce []byte, ctx string) ([]byte, error) {
+	if kp.Algorithm().IsPostQuantum() {
+		return kp.SignWithContext(nonce, ctx)
+	}
+	return kp.Sign(nonce)
+}
+
 // If there are configured trusted proxies and this connection comes
 // from a proxy whose signature can be verified by one of the known
 // trusted key, this function will return `true, true`. If the signature
@@ -1356,7 +1377,7 @@ func (s *Server) proxyCheck(c *client, opts *Options) (bool, bool) {
 			continue
 		}
 		// We stop at the first that is valid.
-		if err := kp.Verify(c.nonce, sig); err == nil {
+		if err := verifyAuthNonce(kp, c.nonce, sig, nkeys.ContextProxyAuthNonceV1); err == nil {
 			pub, _ := kp.PublicKey()
 			// Need to hold both locks so the proxiedConns is only
 			// registered while the client isn't closed.
@@ -1705,7 +1726,7 @@ func (s *Server) isLeafNodeAuthorized(c *client) bool {
 			c.Debugf("User nkey not valid: %v", err)
 			return false
 		}
-		if err := pub.Verify(c.nonce, sig); err != nil {
+		if err := verifyAuthNonce(pub, c.nonce, sig, nkeys.ContextLeafAuthNonceV1); err != nil {
 			c.Debugf("Signature not verified")
 			return false
 		}

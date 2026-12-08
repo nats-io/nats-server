@@ -1247,7 +1247,11 @@ func (c *client) sendLeafConnect(clusterName string, headers bool) error {
 		// Wipe our key on exit.
 		defer kp.Wipe()
 
-		sigraw, _ := kp.Sign(c.nonce)
+		sigraw, err := signAuthNonce(kp, c.nonce, nkeys.ContextLeafAuthNonceV1)
+		if err != nil {
+			c.Errorf("Error signing leafnode nonce: %v", err)
+			return err
+		}
 		sig := base64.RawURLEncoding.EncodeToString(sigraw)
 		cinfo.JWT = bytesToString(tmp)
 		cinfo.Sig = sig
@@ -1259,7 +1263,11 @@ func (c *client) sendLeafConnect(clusterName string, headers bool) error {
 		}
 		// Wipe our key on exit.
 		defer kp.Wipe()
-		sigraw, _ := kp.Sign(c.nonce)
+		sigraw, err := signAuthNonce(kp, c.nonce, nkeys.ContextLeafAuthNonceV1)
+		if err != nil {
+			c.Errorf("Error signing leafnode nonce: %v", err)
+			return err
+		}
 		sig := base64.RawURLEncoding.EncodeToString(sigraw)
 		pkey, _ := kp.PublicKey()
 		cinfo.Nkey = pkey

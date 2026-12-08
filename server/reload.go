@@ -2245,7 +2245,7 @@ func diffOptions(s *Server, oldOpts, newOpts *Options) ([]option, error) {
 			}
 			if oldValue != nil && newValue != nil {
 				ov, nv := reflect.ValueOf(oldValue), reflect.ValueOf(newValue)
-				if ov.Type() == nv.Type() && ov.Kind() == reflect.Ptr && ov.Pointer() == nv.Pointer() {
+				if ov.Type() == nv.Type() && ov.Kind() == reflect.Pointer && ov.Pointer() == nv.Pointer() {
 					continue
 				}
 			}
