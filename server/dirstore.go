@@ -307,8 +307,8 @@ func (store *DirJWTStore) packWalk(maxJWTs int, tombstones bool, cb func(partial
 					return nil // only include indexed files
 				}
 			}
-			store.Unlock()
 			jwtBytes, err := os.ReadFile(path)
+			store.Unlock()
 			if err != nil {
 				return err
 			}
@@ -344,35 +344,38 @@ func (store *DirJWTStore) packWalk(maxJWTs int, tombstones bool, cb func(partial
 // is newer or anything like that.
 func (store *DirJWTStore) Merge(pack string) error {
 	newJWTs := strings.Split(pack, "\n")
+	var errs []error
 	for _, line := range newJWTs {
 		if line == _EMPTY_ { // ignore blank lines
 			continue
 		}
 		split := strings.Split(line, "|")
 		if len(split) != 2 {
-			return fmt.Errorf("line in package didn't contain 2 entries: %q", line)
+			errs = append(errs, fmt.Errorf("line in package didn't contain 2 entries: %q", line))
+			continue
 		}
 		pubKey, tombstone := strings.CutPrefix(split[0], packTombstonePrefix)
 		if !nkeys.IsValidPublicAccountKey(pubKey) {
-			return fmt.Errorf("key to merge is not a valid public account key")
+			errs = append(errs, fmt.Errorf("key to merge is not a valid public account key"))
+			continue
 		}
 		if !tombstone {
 			if err := store.saveIfNewer(pubKey, split[1]); err != nil {
-				return err
+				errs = append(errs, err)
 			}
 			continue
 		}
 		// Apply a delete that a peer sent during sync.
 		if deleted := decodeUnverified(split[1]); deleted.Subject != pubKey {
-			return fmt.Errorf("jwt subject nkey and provided nkey do not match")
+			errs = append(errs, fmt.Errorf("jwt subject nkey and provided nkey do not match"))
 		} else if store.deleteType != NoDelete {
 			// A peer's delete doesn't apply to a JWT re-issued after it.
 			if err := store.delete(pubKey, deleted.IssuedAt, deleted); err != nil && err != errJWTReissued {
-				return err
+				errs = append(errs, err)
 			}
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (store *DirJWTStore) Reload() error {
@@ -420,13 +423,27 @@ func (store *DirJWTStore) pathForKey(publicKey string) string {
 	if !nkeys.IsValidPublicKey(publicKey) {
 		return _EMPTY_
 	}
+	if strings.ContainsAny(publicKey, `/\.`) || filepath.Base(publicKey) != publicKey {
+		return _EMPTY_
+	}
 	fileName := fmt.Sprintf("%s%s", publicKey, fileExtension)
+	var p string
 	if store.shard {
 		last := publicKey[len(publicKey)-2:]
-		return filepath.Join(store.directory, last, fileName)
+		p = filepath.Join(store.directory, last, fileName)
 	} else {
-		return filepath.Join(store.directory, fileName)
+		p = filepath.Join(store.directory, fileName)
 	}
+	cleanDir := filepath.Clean(store.directory)
+	cleanPath := filepath.Clean(p)
+	if rel, err := filepath.Rel(cleanDir, cleanPath); err != nil || rel == "." || rel == ".." ||
+		strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return _EMPTY_
+	}
+	if cleanDir != "." && cleanDir != string(filepath.Separator) && !strings.HasPrefix(cleanPath, cleanDir+string(filepath.Separator)) {
+		return _EMPTY_
+	}
+	return cleanPath
 }
 
 // Load checks the memory store and returns the matching JWT or an error
@@ -546,7 +563,9 @@ func (store *DirJWTStore) delete(publicKey string, deletedAt int64, deleted *jwt
 		return err
 	}
 	store.expiration.unTrack(publicKey)
-	store.deleted(publicKey)
+	if store.deleted != nil {
+		store.deleted(publicKey)
+	}
 	return nil
 }
 
@@ -766,6 +785,9 @@ func (pq *expirationTracker) updateTrack(publicKey string) {
 }
 
 func (pq *expirationTracker) unTrack(publicKey string) {
+	if pq == nil {
+		return
+	}
 	if it, ok := pq.idx[publicKey]; ok {
 		xorAssign(&pq.hash, it.Value.(*jwtItem).hash)
 		heap.Remove(pq, it.Value.(*jwtItem).index)

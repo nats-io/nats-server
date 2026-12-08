@@ -46,7 +46,7 @@ func titleCase(m string) string {
 
 // Process a callout on this client's behalf.
 func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequired, trustedProxy bool, ujwt string) (authorized bool, errStr string) {
-	isOperatorMode := s.trustedKeys != nil
+	isOperatorMode := s.isOperatorMode()
 
 	// this is the account the user connected in, or the one running the callout
 	var acc *Account

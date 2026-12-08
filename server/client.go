@@ -2427,7 +2427,7 @@ func (c *client) processConnect(arg []byte) error {
 	}
 
 	// when not in operator mode, discard the jwt
-	if srv != nil && srv.trustedKeys == nil {
+	if srv != nil && !srv.isOperatorMode() {
 		c.opts.JWT = _EMPTY_
 	}
 

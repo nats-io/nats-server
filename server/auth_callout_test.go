@@ -2092,6 +2092,7 @@ func TestAuthCalloutEncryptionUnavailable(t *testing.T) {
 			opts := &Options{}
 			if operator {
 				s.trustedKeys = []string{ojwt}
+				s.operatorMode.Store(true)
 				acc.extAuth = &jwt.ExternalAuthorization{XKey: curvePublic}
 			} else {
 				opts.AuthCallout = &AuthCallout{XKey: curvePublic}

@@ -287,6 +287,8 @@ type Server struct {
 
 	// Trusted public operator keys.
 	trustedKeys []string
+	// Lock-free indicator of operator mode (true iff trustedKeys != nil).
+	operatorMode atomic.Bool
 	// map of trusted keys to operator setting StrictSigningKeyUsage
 	strictSigningKeyUsage map[string]struct{}
 
@@ -1673,6 +1675,10 @@ func (s *Server) ActivePeers() (peers []string) {
 	return peers
 }
 
+func (s *Server) isOperatorMode() bool {
+	return s.operatorMode.Load()
+}
+
 // isTrustedIssuer will check that the issuer is a trusted public key.
 // This is used to make sure an account was signed by a trusted operator.
 func (s *Server) isTrustedIssuer(issuer string) bool {
@@ -1697,13 +1703,15 @@ func (s *Server) processTrustedKeys() bool {
 	opts := s.getOpts()
 	if trustedKeys != _EMPTY_ && !s.initStampedTrustedKeys() {
 		return false
-	} else if opts.TrustedKeys != nil {
+	} else if opts.TrustedKeys != nil || len(opts.TrustedOperators) > 0 {
 		for _, key := range opts.TrustedKeys {
 			if !nkeys.IsValidPublicOperatorKey(key) {
 				return false
 			}
 		}
-		s.trustedKeys = append([]string(nil), opts.TrustedKeys...)
+		// Keep s.trustedKeys non-nil in operator mode even if opts.TrustedKeys is empty.
+		s.trustedKeys = make([]string, len(opts.TrustedKeys))
+		copy(s.trustedKeys, opts.TrustedKeys)
 		for _, claim := range opts.TrustedOperators {
 			if !claim.StrictSigningKeyUsage {
 				continue
@@ -1713,6 +1721,7 @@ func (s *Server) processTrustedKeys() bool {
 			}
 		}
 	}
+	s.operatorMode.Store(s.trustedKeys != nil)
 	return true
 }
 

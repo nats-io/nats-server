@@ -154,6 +154,9 @@ func validateTrustedOperators(o *Options) error {
 		}
 		o.TrustedKeys = append(o.TrustedKeys, opc.SigningKeys...)
 	}
+	if len(o.TrustedOperators) > 0 && len(o.TrustedKeys) == 0 {
+		return fmt.Errorf("trusted operators produced no usable signing keys")
+	}
 	for _, key := range o.TrustedKeys {
 		if !nkeys.IsValidPublicOperatorKey(key) {
 			return fmt.Errorf("trusted Keys %q are required to be a valid public operator nkey", key)

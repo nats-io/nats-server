@@ -986,8 +986,8 @@ func TestNotificationOnPack(t *testing.T) {
 	}
 	msg, err := packStore.Pack(-1)
 	require_NoError(t, err)
-	packStore.Close()
 	hash := packStore.Hash()
+	packStore.Close()
 	for _, shard := range []bool{true, false, true, false} {
 		dirMerge := t.TempDir()
 		mergeStore, err := NewExpiringDirJWTStore(dirMerge, shard, false, NoDelete, infDur, 0, true, 0, notification)
@@ -996,7 +996,7 @@ func TestNotificationOnPack(t *testing.T) {
 		err = mergeStore.Merge(msg)
 		require_NoError(t, err)
 		assertStoreSize(t, mergeStore, len(jwts))
-		hash1 := packStore.Hash()
+		hash1 := mergeStore.Hash()
 		require_True(t, bytes.Equal(hash[:], hash1[:]))
 		for i := 0; i < len(jwts); i++ {
 			<-notificationChan
@@ -1005,7 +1005,7 @@ func TestNotificationOnPack(t *testing.T) {
 		err = mergeStore.Merge(msg)
 		require_NoError(t, err)
 		assertStoreSize(t, mergeStore, len(jwts))
-		hash2 := packStore.Hash()
+		hash2 := mergeStore.Hash()
 		require_True(t, bytes.Equal(hash1[:], hash2[:]))
 
 		hash = hash1

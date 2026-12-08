@@ -3009,27 +3009,33 @@ func (a *Account) streamActivationExpired(exportAcc *Account, subject string) {
 		a.mu.RUnlock()
 		return
 	}
-	var si *streamImport
+	var candidates []*streamImport
 	for _, im := range a.imports.streams {
-		if im.acc == exportAcc && im.from == subject {
-			si = im
-			break
+		if im.acc == exportAcc && !im.invalid && (im.from == subject || subjectIsSubsetMatch(im.from, subject)) {
+			candidates = append(candidates, im)
 		}
 	}
-
-	if si == nil || si.invalid {
-		a.mu.RUnlock()
+	a.mu.RUnlock()
+	if len(candidates) == 0 {
 		return
 	}
-	a.mu.RUnlock()
 
-	if si.acc.checkActivation(a, si.claim, nil, false) {
-		// The token has been updated most likely and we are good to go.
+	var invalidated []*streamImport
+	exportAcc.mu.RLock()
+	for _, si := range candidates {
+		if !exportAcc.checkActivation(a, si.claim, nil, false) {
+			invalidated = append(invalidated, si)
+		}
+	}
+	exportAcc.mu.RUnlock()
+	if len(invalidated) == 0 {
 		return
 	}
 
 	a.mu.Lock()
-	si.invalid = true
+	for _, si := range invalidated {
+		si.invalid = true
+	}
 	clients := a.getClientsLocked()
 	awcsti := map[string]struct{}{a.Name: {}}
 	a.mu.Unlock()
@@ -3045,20 +3051,35 @@ func (a *Account) serviceActivationExpired(dstAcc *Account, subject string) {
 		a.mu.RUnlock()
 		return
 	}
-	si := a.getServiceImportForAccountLocked(dstAcc.Name, subject)
-	if si == nil || si.invalid {
-		a.mu.RUnlock()
-		return
+	var candidates []*serviceImport
+	for _, sis := range a.imports.services {
+		for _, si := range sis {
+			if si.acc == dstAcc && !si.invalid && (si.from == subject || si.to == subject || subjectIsSubsetMatch(si.to, subject)) {
+				candidates = append(candidates, si)
+			}
+		}
 	}
 	a.mu.RUnlock()
+	if len(candidates) == 0 {
+		return
+	}
 
-	if si.acc.checkActivation(a, si.claim, nil, false) {
-		// The token has been updated most likely and we are good to go.
+	var invalidated []*serviceImport
+	dstAcc.mu.RLock()
+	for _, si := range candidates {
+		if !dstAcc.checkActivation(a, si.claim, nil, false) {
+			invalidated = append(invalidated, si)
+		}
+	}
+	dstAcc.mu.RUnlock()
+	if len(invalidated) == 0 {
 		return
 	}
 
 	a.mu.Lock()
-	si.invalid = true
+	for _, si := range invalidated {
+		si.invalid = true
+	}
 	a.mu.Unlock()
 }
 
@@ -3087,6 +3108,7 @@ func isRevoked(revocations map[string]int64, subject string, issuedAt int64) boo
 
 // checkActivation will check the activation token for validity.
 // ea may only be nil in cases where revocation may not be checked, say triggered by expiration timer.
+// a.mu read lock must be held on entry.
 func (a *Account) checkActivation(importAcc *Account, claim *jwt.Import, ea *exportAuth, expTimer bool) bool {
 	if claim == nil || claim.Token == _EMPTY_ {
 		return false
