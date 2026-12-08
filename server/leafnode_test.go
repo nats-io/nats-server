@@ -6767,7 +6767,7 @@ func TestLeafNodeSignatureCB(t *testing.T) {
 	defer s.Shutdown()
 
 	_, akp := createAccount(s)
-	kp, _ := nkeys.CreateUser()
+	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 	pub, _ := kp.PublicKey()
 	nuc := jwt.NewUserClaims(pub)
 	ujwt, err := nuc.Encode(akp)
@@ -10853,11 +10853,10 @@ func TestLeafNodeAccountUpdateKeepsRemoteInterest(t *testing.T) {
 	aCreds := newUser(t, aKp)
 
 	// The leaf user may receive anything, but may not publish "events".
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, aKp.Algorithm())
 	seed, _ := ukp.Seed()
 	upub, _ := ukp.PublicKey()
-	uclaim := newJWTTestUserClaims()
-	uclaim.Subject = upub
+	uclaim := jwt.NewUserClaims(upub)
 	uclaim.Pub.Deny.Add("events")
 	ujwt, err := uclaim.Encode(aKp)
 	require_NoError(t, err)
@@ -10948,11 +10947,10 @@ func TestLeafNodeAccountDefaultPermsUpdateKeepsLeafPerms(t *testing.T) {
 	aJwt := encodeClaim(t, aClaim, aPub)
 
 	userCreds := func(allowAll bool) string {
-		ukp, _ := nkeys.CreateUser()
+		ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, aKp.Algorithm())
 		seed, _ := ukp.Seed()
 		upub, _ := ukp.PublicKey()
-		uclaim := newJWTTestUserClaims()
-		uclaim.Subject = upub
+		uclaim := jwt.NewUserClaims(upub)
 		if allowAll {
 			uclaim.Pub.Allow.Add(">")
 			uclaim.Sub.Allow.Add(">")
@@ -13768,11 +13766,11 @@ func TestLeafNodeNoAccPanicOnLeafSubBeforeConnectOperatorMode(t *testing.T) {
 	// Setup operator JWT-based server with leafnode port.
 	// This confirms that even with full operator/JWT auth configured,
 	// a raw TCP connection can bypass auth and trigger the panic.
-	sysAcc, _ := nkeys.CreateAccount()
-	sysAccPub, _ := sysAcc.PublicKey()
-
 	okp, _ := nkeys.FromSeed(oSeed)
 	opub, _ := okp.PublicKey()
+
+	sysAcc, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
+	sysAccPub, _ := sysAcc.PublicKey()
 
 	// Create operator claim with system account.
 	oc := jwt.NewOperatorClaims(opub)

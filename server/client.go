@@ -272,6 +272,7 @@ type client struct {
 	mpay       int32
 	msubs      int32
 	mcl        int32
+	mccl       int32
 	mu         sync.RWMutex
 	cid        uint64
 	start      time.Time
@@ -763,6 +764,10 @@ func (c *client) initClient() {
 	c.mcl = int32(opts.MaxControlLine)
 	if c.mcl == 0 {
 		c.mcl = MAX_CONTROL_LINE_SIZE
+	}
+	c.mccl = int32(opts.MaxConnectLine)
+	if c.mccl <= 0 {
+		c.mccl = max(MAX_CONNECT_LINE_SIZE, c.mcl)
 	}
 
 	c.subs = make(map[string]*subscription)
@@ -2427,7 +2432,7 @@ func (c *client) processConnect(arg []byte) error {
 	}
 
 	// when not in operator mode, discard the jwt
-	if srv != nil && srv.trustedKeys == nil {
+	if srv != nil && !srv.isOperatorMode() {
 		c.opts.JWT = _EMPTY_
 	}
 

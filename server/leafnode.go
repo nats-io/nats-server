@@ -179,7 +179,9 @@ func (s *Server) solicitLeafNodeRemotes(remotes []*RemoteLeafOpts) {
 				s.Errorf("LeafNode Remote Credentials file %q malformed", creds)
 			} else if _, err := nkeys.FromSeed(items[1][1]); err != nil {
 				s.Errorf("LeafNode Remote Credentials file %q has malformed seed", creds)
-			} else if uc, err := jwt.DecodeUserClaims(string(items[0][1])); err != nil {
+			} else if ut, err := jwt.ParseUnverified(string(items[0][1])); err != nil || ut.Type() != jwt.UserClaim {
+				s.Errorf("LeafNode Remote Credentials file %q has malformed user jwt", creds)
+			} else if uc, ok := ut.UnverifiedClaims().(*jwt.UserClaims); !ok {
 				s.Errorf("LeafNode Remote Credentials file %q has malformed user jwt", creds)
 			} else if isSysAccRemote {
 				if !uc.Permissions.Pub.Empty() || !uc.Permissions.Sub.Empty() || uc.Permissions.Resp != nil {
@@ -282,14 +284,14 @@ func validateLeafNode(o *Options) error {
 			return fmt.Errorf("operator mode does not allow specifying users in leafnode config")
 		}
 		for _, r := range o.LeafNode.Remotes {
-			if !nkeys.IsValidPublicAccountKey(r.LocalAccount) {
+			if !nkeys.IsValidAccountID(r.LocalAccount) {
 				return fmt.Errorf(
 					"operator mode requires account nkeys in remotes. " +
 						"Please add an `account` key to each remote in your `leafnodes` section, to assign it to an account. " +
-						"Each account value should be a 56 character public key, starting with the letter 'A'")
+						"Each account value should be a valid account NKey ID starting with the letter 'A'")
 			}
 		}
-		if o.LeafNode.Port != 0 && o.LeafNode.Account != "" && !nkeys.IsValidPublicAccountKey(o.LeafNode.Account) {
+		if o.LeafNode.Port != 0 && o.LeafNode.Account != "" && !nkeys.IsValidAccountID(o.LeafNode.Account) {
 			return fmt.Errorf("operator mode and non account nkeys are incompatible")
 		}
 	}

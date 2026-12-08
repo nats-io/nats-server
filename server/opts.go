@@ -469,6 +469,8 @@ type Options struct {
 	HTTPSPort                  int           `json:"https_port"`
 	AuthTimeout                float64       `json:"auth_timeout"`
 	MaxControlLine             int32         `json:"max_control_line"`
+	MaxConnectLine             int32         `json:"max_connect_line,omitempty"`
+	AllowedAlgorithms          []string      `json:"allowed_algorithms,omitempty"`
 	MaxPayload                 int32         `json:"max_payload"`
 	MaxPending                 int64         `json:"max_pending"`
 	NoFastProducerStall        bool          `json:"-"`
@@ -604,6 +606,7 @@ type Options struct {
 
 	// private fields for operator mode
 	operatorJWT            []string
+	operatorRotationJWT    []string
 	resolverPreloads       map[string]string
 	resolverPinnedAccounts map[string]struct{}
 
@@ -867,6 +870,15 @@ func (o *Options) Clone() *Options {
 		for i, g := range o.Gateway.Gateways {
 			clone.Gateway.Gateways[i] = g.clone()
 		}
+	}
+	if len(o.AllowedAlgorithms) > 0 {
+		clone.AllowedAlgorithms = append([]string(nil), o.AllowedAlgorithms...)
+	}
+	if len(o.operatorJWT) > 0 {
+		clone.operatorJWT = append([]string(nil), o.operatorJWT...)
+	}
+	if len(o.operatorRotationJWT) > 0 {
+		clone.operatorRotationJWT = append([]string(nil), o.operatorRotationJWT...)
 	}
 	// FIXME(dlc) - clone leaf node stuff.
 	return clone
@@ -1380,6 +1392,33 @@ func (o *Options) processConfigFileLine(k string, v any, errors *[]error, warnin
 			return
 		}
 		o.MaxControlLine = int32(v.(int64))
+	case "max_connect_line":
+		if v.(int64) < 0 {
+			err := &configErr{tk, fmt.Sprintf("%s value cannot be negative", k)}
+			*errors = append(*errors, err)
+			return
+		}
+		if v.(int64) > 1<<31-1 {
+			err := &configErr{tk, fmt.Sprintf("%s value is too big", k)}
+			*errors = append(*errors, err)
+			return
+		}
+		o.MaxConnectLine = int32(v.(int64))
+	case "allowed_algorithms":
+		algs, err := parseStringArray("allowed_algorithms", tk, &lt, v, errors)
+		if err != nil {
+			return
+		}
+		if len(algs) == 0 {
+			*errors = append(*errors, &configErr{tk, "allowed_algorithms cannot be empty"})
+			return
+		}
+		for _, alg := range algs {
+			if !jwt.IsAllowedAlgorithm(alg) {
+				*errors = append(*errors, &configErr{tk, fmt.Sprintf("unsupported algorithm %q in allowed_algorithms", alg)})
+			}
+		}
+		o.AllowedAlgorithms = algs
 	case "max_payload":
 		if v.(int64) > 1<<31-1 {
 			err := &configErr{tk, fmt.Sprintf("%s value is too big", k)}
@@ -1544,14 +1583,17 @@ func (o *Options) processConfigFileLine(k string, v any, errors *[]error, warnin
 		}
 		// Assume for now these are file names, but they can also be the JWT itself inline.
 		o.TrustedOperators = make([]*jwt.OperatorClaims, 0, len(opFiles))
+		o.operatorJWT = make([]string, 0, len(opFiles))
+		o.operatorRotationJWT = make([]string, 0, len(opFiles))
 		for _, fname := range opFiles {
-			theJWT, opc, err := readOperatorJWT(fname)
+			theJWT, rotJWT, opc, err := readOperatorOrRotationJWT(fname)
 			if err != nil {
 				err := &configErr{tk, fmt.Sprintf("error parsing operator JWT: %v", err)}
 				*errors = append(*errors, err)
 				continue
 			}
 			o.operatorJWT = append(o.operatorJWT, theJWT)
+			o.operatorRotationJWT = append(o.operatorRotationJWT, rotJWT)
 			o.TrustedOperators = append(o.TrustedOperators, opc)
 		}
 		if len(o.TrustedOperators) == 1 {
@@ -1745,11 +1787,17 @@ func (o *Options) processConfigFileLine(k string, v any, errors *[]error, warnin
 				continue
 			} else {
 				// Make sure this is a valid account JWT, that is a config error.
-				// We will warn of expirations, etc later.
-				if _, err := jwt.DecodeAccountClaims(jwtstr); err != nil {
+				// Full operator signature verification runs once options are complete.
+				if ut, err := jwt.ParseUnverified(jwtstr); err != nil || ut.Type() != jwt.AccountClaim {
 					err := &configErr{tk, "invalid account JWT"}
 					*errors = append(*errors, err)
 					continue
+				} else if !nkeys.Algorithm(ut.Issuer()).IsPostQuantum() {
+					if _, err := ut.Verify(nil); err != nil {
+						err := &configErr{tk, "invalid account JWT"}
+						*errors = append(*errors, err)
+						continue
+					}
 				}
 				o.resolverPreloads[key] = jwtstr
 			}
@@ -3210,7 +3258,7 @@ func parseRemoteLeafNodes(v any, errors *[]error, warnings *[]error) ([]*RemoteL
 				remote.Credentials = p
 			case "nkey", "seed":
 				nk := v.(string)
-				if pb, _, err := nkeys.DecodeSeed([]byte(nk)); err != nil || pb != nkeys.PrefixByteUser {
+				if pb, _, _, err := nkeys.DecodeSeed([]byte(nk)); err != nil || pb != nkeys.PrefixByteUser {
 					err := &configErr{tk, fmt.Sprintf("Remote leafnode nkey is not a valid seed: %q", v)}
 					*errors = append(*errors, err)
 					continue
@@ -6275,6 +6323,9 @@ func setBaselineOptions(opts *Options) {
 
 	if opts.MaxControlLine == 0 {
 		opts.MaxControlLine = MAX_CONTROL_LINE_SIZE
+	}
+	if opts.MaxConnectLine <= 0 {
+		opts.MaxConnectLine = max(MAX_CONNECT_LINE_SIZE, opts.MaxControlLine)
 	}
 	if opts.MaxPayload == 0 {
 		opts.MaxPayload = MAX_PAYLOAD_SIZE

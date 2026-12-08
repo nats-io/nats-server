@@ -134,7 +134,7 @@ func TestJetStreamLeafNodeUniqueServerNameCrossJSDomain(t *testing.T) {
 
 func TestJetStreamLeafNodeJwtPermsAndJSDomains(t *testing.T) {
 	createAcc := func(js bool) (string, string, nkeys.KeyPair) {
-		kp, _ := nkeys.CreateAccount()
+		kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 		aPub, _ := kp.PublicKey()
 		claim := jwt.NewAccountClaims(aPub)
 		if js {

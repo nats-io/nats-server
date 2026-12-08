@@ -14,6 +14,7 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/tls"
 	"encoding/base64"
@@ -645,7 +646,7 @@ func TestConfigReloadRotateTLSMultiCert(t *testing.T) {
 }
 
 func TestConfigReloadTrustedOperatorAndTrustedKeysUnsupported(t *testing.T) {
-	kp, _ := nkeys.CreateAccount()
+	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	aPub, _ := kp.PublicKey()
 	claim := jwt.NewAccountClaims(aPub)
 	aJwt, err := claim.Encode(oKp)
@@ -716,7 +717,7 @@ func TestConfigReloadDefaultSentinel(t *testing.T) {
 	preloadConfig, err := json.MarshalIndent(preload, "", " ")
 	require_NoError(t, err)
 
-	uKP, err := nkeys.CreateUser()
+	uKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, aKP.Algorithm())
 	require_NoError(t, err)
 	uPub, err := uKP.PublicKey()
 	require_NoError(t, err)
@@ -4534,7 +4535,7 @@ func TestConfigReloadAuthDoesNotBreakRouteInterest(t *testing.T) {
 
 func TestConfigReloadAccountResolverTLSConfig(t *testing.T) {
 	kp, _ := nkeys.FromSeed(oSeed)
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, kp.Algorithm())
 	apub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(apub)
 	ajwt, err := nac.Encode(kp)
@@ -7759,7 +7760,7 @@ func TestConfigReloadDoesNotDisconnectJWTClientSendingNkey(t *testing.T) {
 	preloadConfig, err := json.MarshalIndent(preload, "", " ")
 	require_NoError(t, err)
 
-	uKP, err := nkeys.CreateUser()
+	uKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, aKP.Algorithm())
 	require_NoError(t, err)
 	uPub, err := uKP.PublicKey()
 	require_NoError(t, err)
@@ -8306,4 +8307,929 @@ func testConfigReloadAddsAccountServiceImport(t *testing.T, sysLine string) {
 	if _, err := ncP.Request("svc.other", []byte("hello"), time.Second); err != nil {
 		t.Fatalf("Service import between two accounts added by the same reload is not working: %v", err)
 	}
+}
+
+func TestReloadPQAllowedAlgorithmsAndMaxConnectLine(t *testing.T) {
+	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPQPub, _ := opPQ.PublicKey()
+	opEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opEdPub, _ := opEd.PublicKey()
+
+	oc := jwt.NewOperatorClaims(opPQPub)
+	oc.Name = "OP-RELOAD"
+	oc.SigningKeys.Add(opEdPub)
+	opJWT, err := oc.Encode(opPQ)
+	require_NoError(t, err)
+
+	accPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	accPQPub, _ := accPQ.PublicKey()
+	accPQID, _ := accPQ.ID()
+	accEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	accEdPub, _ := accEd.PublicKey()
+
+	ac := jwt.NewAccountClaims(accPQPub)
+	ac.SigningKeys.Add(accEdPub)
+	ajwt, err := ac.Encode(opPQ)
+	require_NoError(t, err)
+
+	// Separate account signed by Ed25519 operator signing key (to verify cached account is rejected after reload).
+	accOpEd, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	accOpEdPub, _ := accOpEd.PublicKey()
+	ajwtOpEd, err := jwt.NewAccountClaims(accOpEdPub).Encode(opEd)
+	require_NoError(t, err)
+
+	uEd, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	uEdPub, _ := uEd.PublicKey()
+	uEdC := jwt.NewUserClaims(uEdPub)
+	uEdC.IssuerAccount = accPQID
+	uEdJWT, err := uEdC.Encode(accEd)
+	require_NoError(t, err)
+
+	uOpEd, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	uOpEdPub, _ := uOpEd.PublicKey()
+	uOpEdJWT, err := jwt.NewUserClaims(uOpEdPub).Encode(accOpEd)
+	require_NoError(t, err)
+
+	uPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	uPQPub, _ := uPQ.PublicKey()
+	uPQJWT, err := jwt.NewUserClaims(uPQPub).Encode(accPQ)
+	require_NoError(t, err)
+
+	renderConf := func(algs string, maxConnLine int) []byte {
+		return []byte(fmt.Sprintf(`
+			listen: 127.0.0.1:-1
+			max_connect_line: %d
+			allowed_algorithms: [%s]
+			operator: %s
+			resolver: MEM
+			resolver_preload: {
+				%s: %s
+				%s: %s
+			}
+		`, maxConnLine, algs, opJWT, accPQID, ajwt, accOpEdPub, ajwtOpEd))
+	}
+
+	conf := createConfFile(t, renderConf(`"ML-DSA-44", "ed25519-nkey"`, 32768))
+	defer removeFile(t, conf)
+	s, opts := RunServerWithConfig(conf)
+	defer s.Shutdown()
+	require_Equal(t, opts.MaxConnectLine, int32(32768))
+
+	// Before reload: keep a live Ed25519 connection open AND populate cached accOpEd.
+	cLiveEd, _, l1 := pqConnectRaw(t, s, uEdJWT, uEd)
+	require_True(t, cLiveEd != nil)
+	defer cLiveEd.Close()
+	require_True(t, strings.HasPrefix(l1, "+OK"))
+
+	cCached, _, lCached := pqConnectRaw(t, s, uOpEdJWT, uOpEd)
+	require_True(t, cCached != nil)
+	cCached.Close()
+	require_True(t, strings.HasPrefix(lCached, "+OK"))
+
+	// Hot reload to ML-DSA-44 only + 128KB max_connect_line.
+	require_NoError(t, os.WriteFile(conf, renderConf(`"ML-DSA-44"`, 131072), 0600))
+	require_NoError(t, s.Reload())
+	require_Equal(t, s.getOpts().MaxConnectLine, int32(131072))
+
+	// Live Ed25519 connection must be evicted by reload (either direct close or -ERR then close).
+	cLiveEd.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 256)
+	var readErr error
+	for {
+		_, readErr = cLiveEd.Read(buf)
+		if readErr != nil {
+			break
+		}
+	}
+	require_Error(t, readErr)
+	if ne, ok := readErr.(net.Error); ok && ne.Timeout() {
+		t.Fatalf("expected live Ed25519 connection to be closed on reload, got read timeout: %v", readErr)
+	}
+
+	// Cached account signed by now-disallowed Ed25519 operator key is no longer trusted.
+	require_False(t, s.isTrustedIssuer(opEdPub))
+
+	// After reload: Ed25519 rejected, ML-DSA-44 allowed.
+	c2, _, l2 := pqConnectRaw(t, s, uEdJWT, uEd)
+	if c2 != nil {
+		c2.Close()
+	}
+	require_Contains(t, l2, "Authorization Violation")
+
+	c3, _, l3 := pqConnectRaw(t, s, uPQJWT, uPQ)
+	require_True(t, c3 != nil)
+	c3.Close()
+	if !strings.HasPrefix(l3, "+OK") {
+		t.Fatalf("expected +OK for ML-DSA-44 user after reload, got: %q", l3)
+	}
+}
+
+func TestReloadPQAllowedAlgorithmsParentChainAndProxyKey(t *testing.T) {
+	// 1. Classical Ed25519 operator: tightening allowed_algorithms to ML-DSA-44 only
+	// must fail Reload() because the parent operator JWT/key is Ed25519!
+	opEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opEdPub, _ := opEd.PublicKey()
+
+	oc := jwt.NewOperatorClaims(opEdPub)
+	oc.Name = "OP-PARENT-ED"
+	ojwt, err := oc.Encode(opEd)
+	require_NoError(t, err)
+
+	accEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	accEdPub, _ := accEd.PublicKey()
+	ac := jwt.NewAccountClaims(accEdPub)
+	ac.Name = "ACC-ED"
+	ajwt, err := ac.Encode(opEd)
+	require_NoError(t, err)
+
+	uEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	uEdPub, _ := uEd.PublicKey()
+	uEdJWT, err := jwt.NewUserClaims(uEdPub).Encode(accEd)
+	require_NoError(t, err)
+
+	renderParentConf := func(algs string) []byte {
+		return fmt.Appendf(nil, `
+			port: -1
+			allowed_algorithms: [%s]
+			operator: %s
+			resolver: MEMORY
+			resolver_preload: {
+				%s: %s
+			}
+		`, algs, ojwt, accEdPub, ajwt)
+	}
+
+	conf := createConfFile(t, renderParentConf(`"ML-DSA-44", "ed25519-nkey"`))
+	defer removeFile(t, conf)
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	cLive, _, line := pqConnectRaw(t, s, uEdJWT, uEd)
+	require_True(t, cLive != nil)
+	defer cLive.Close()
+	require_True(t, strings.HasPrefix(line, "+OK"))
+
+	// Tightening allowed_algorithms to ML-DSA-44 only must fail Reload() while the
+	// operator itself is still Ed25519 (rejecting disallowed parent operator JWT).
+	require_NoError(t, os.WriteFile(conf, renderParentConf(`"ML-DSA-44"`), 0600))
+	require_Error(t, s.Reload())
+	s.Shutdown()
+
+	// 2. ML-DSA-44 operator with an ML-DSA-65 signing key + Ed25519 proxy key:
+	// - Live ML-DSA-44 user on ML-DSA-44 account signed by ML-DSA-65 operator SK -> evicted on reload!
+	// - Live ML-DSA-44 user on ML-DSA-44 account connected via Ed25519 proxy key -> evicted on reload!
+	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPQPub, _ := opPQ.PublicKey()
+	opSK65, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA65)
+	require_NoError(t, err)
+	opSK65Pub, _ := opSK65.PublicKey()
+
+	ocPQ := jwt.NewOperatorClaims(opPQPub)
+	ocPQ.Name = "OP-PQ"
+	ocPQ.SigningKeys.Add(opSK65Pub)
+	ojwtPQ, err := ocPQ.Encode(opPQ)
+	require_NoError(t, err)
+
+	// Account 1: ML-DSA-44 account signed by ML-DSA-65 operator SK (only parent account JWT alg is disallowed on reload).
+	acc1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	acc1Pub, _ := acc1.PublicKey()
+	acc1ID, _ := acc1.ID()
+	ajwt1, err := jwt.NewAccountClaims(acc1Pub).Encode(opSK65)
+	require_NoError(t, err)
+	u1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	u1Pub, _ := u1.PublicKey()
+	u1JWT, err := jwt.NewUserClaims(u1Pub).Encode(acc1)
+	require_NoError(t, err)
+
+	// Account 2: ML-DSA-44 account signed by ML-DSA-44 operator key, connected via Ed25519 proxyKey.
+	acc2, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	acc2Pub, _ := acc2.PublicKey()
+	acc2ID, _ := acc2.ID()
+	ajwt2, err := jwt.NewAccountClaims(acc2Pub).Encode(opPQ)
+	require_NoError(t, err)
+	u2, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	u2Pub, _ := u2.PublicKey()
+	uc2 := jwt.NewUserClaims(u2Pub)
+	uc2.ProxyRequired = true
+	u2JWT, err := uc2.Encode(acc2)
+	require_NoError(t, err)
+
+	proxyKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	proxyPub, _ := proxyKP.PublicKey()
+
+	renderConf2 := func(algs string) []byte {
+		return fmt.Appendf(nil, `
+			port: -1
+			allowed_algorithms: [%s]
+			operator: %s
+			proxies: {
+				trusted: [{key: %q}]
+			}
+			resolver: MEMORY
+			resolver_preload: {
+				%s: %s
+				%s: %s
+			}
+		`, algs, ojwtPQ, proxyPub, acc1ID, ajwt1, acc2ID, ajwt2)
+	}
+
+	conf2 := createConfFile(t, renderConf2(`"ML-DSA-44", "ML-DSA-65", "ed25519-nkey"`))
+	defer removeFile(t, conf2)
+	s2, _ := RunServerWithConfig(conf2)
+	defer s2.Shutdown()
+
+	// Connect u1 (ML-DSA-44 user under ML-DSA-65-signed account).
+	c1, _, l1 := pqConnectRaw(t, s2, u1JWT, u1)
+	require_True(t, c1 != nil)
+	defer c1.Close()
+	require_True(t, strings.HasPrefix(l1, "+OK"))
+
+	// Connect u2 (ML-DSA-44 user under ML-DSA-44 account, via Ed25519 proxy key).
+	c2, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", s2.Addr().(*net.TCPAddr).Port), 2*time.Second)
+	require_NoError(t, err)
+	defer c2.Close()
+	br2 := bufio.NewReader(c2)
+	infoLine, err := br2.ReadString('\n')
+	require_NoError(t, err)
+	var info2 struct {
+		Nonce string `json:"nonce"`
+	}
+	require_NoError(t, json.Unmarshal([]byte(strings.TrimPrefix(strings.TrimSpace(infoLine), "INFO ")), &info2))
+	u2Sig, err := u2.Sign([]byte(info2.Nonce))
+	require_NoError(t, err)
+	proxySig, err := proxyKP.Sign([]byte(info2.Nonce))
+	require_NoError(t, err)
+	_, err = fmt.Fprintf(c2, "CONNECT {\"jwt\":%q,\"sig\":%q,\"proxy_sig\":%q,\"verbose\":true}\r\nPING\r\n",
+		u2JWT, base64.RawURLEncoding.EncodeToString(u2Sig), base64.RawURLEncoding.EncodeToString(proxySig))
+	require_NoError(t, err)
+	l2, err := br2.ReadString('\n')
+	require_NoError(t, err)
+	require_True(t, strings.HasPrefix(l2, "+OK"))
+
+	// Reload to ML-DSA-44 only: BOTH c1 (ML-DSA-65 parent account sig) and c2 (Ed25519 proxyKey) must be closed!
+	require_NoError(t, os.WriteFile(conf2, renderConf2(`"ML-DSA-44"`), 0600))
+	require_NoError(t, s2.Reload())
+
+	for name, conn := range map[string]net.Conn{"mldsa65-account-sig": c1, "ed25519-proxy-key": c2} {
+		conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 256)
+		var rerr error
+		for {
+			_, rerr = conn.Read(buf)
+			if rerr != nil {
+				break
+			}
+		}
+		require_Error(t, rerr)
+		if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
+			t.Fatalf("expected %s connection to be closed on allowed_algorithms reload, got timeout", name)
+		}
+	}
+}
+
+func TestReloadPQOperatorRotation(t *testing.T) {
+	now := time.Now().UTC()
+
+	// Classical O_old -> PQ O_new (ML-DSA-44) -> PQ O_new2 (ML-DSA-65)
+	opOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	opOldPub, _ := opOld.PublicKey()
+	opNew, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opNewPub, _ := opNew.PublicKey()
+	opNew2, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA65)
+	opNew2Pub, _ := opNew2.PublicKey()
+
+	sysKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	sysPub, _ := sysKP.PublicKey()
+	accKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	accPub, _ := accKP.PublicKey()
+	accPQKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accPQPub, _ := accPQKP.PublicKey()
+	accPQID, _ := accPQKP.ID()
+
+	curOp := jwt.NewOperatorClaims(opOldPub)
+	curOp.Name = "OP"
+	curOp.SystemAccount = sysPub
+	curOpJWT, err := curOp.Encode(opOld)
+	require_NoError(t, err)
+
+	sysAC := jwt.NewAccountClaims(sysPub)
+	sysAC.Name = "SYS"
+	sysJWT, err := sysAC.Encode(opOld)
+	require_NoError(t, err)
+
+	accAC := jwt.NewAccountClaims(accPub)
+	accAC.Name = "LEGACY"
+	accJWT, err := accAC.Encode(opOld)
+	require_NoError(t, err)
+
+	confDir := t.TempDir()
+	confFile := filepath.Join(confDir, "server.conf")
+	opFile := filepath.Join(confDir, "op.jwt")
+	require_NoError(t, os.WriteFile(opFile, []byte(curOpJWT), 0600))
+
+	renderConf := func(extraPreload string) string {
+		return fmt.Sprintf(`
+			port: -1
+			operator: %q
+			system_account: %q
+			resolver: MEMORY
+			resolver_preload: {
+				%s: %s
+				%s: %s
+				%s
+			}
+		`, opFile, sysPub, sysPub, sysJWT, accPub, accJWT, extraPreload)
+	}
+	require_NoError(t, os.WriteFile(confFile, []byte(renderConf("")), 0600))
+
+	s, _ := RunServerWithConfig(confFile)
+	defer s.Shutdown()
+
+	// Connect a legacy client under O_old.
+	uOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	uOldPub, _ := uOld.PublicKey()
+	uOldSeed, _ := uOld.Seed()
+	uOldJWT, err := jwt.NewUserClaims(uOldPub).Encode(accKP)
+	require_NoError(t, err)
+	uOldCreds, err := jwt.FormatUserConfig(uOldJWT, uOldSeed)
+	require_NoError(t, err)
+	uOldFile := filepath.Join(confDir, "uold.creds")
+	require_NoError(t, os.WriteFile(uOldFile, uOldCreds, 0600))
+
+	ncOld, err := nats.Connect(s.ClientURL(), nats.UserCredentials(uOldFile), nats.NoReconnect())
+	require_NoError(t, err)
+	defer ncOld.Close()
+
+	// Build O_new retaining O_old in SigningKeys and preserving SystemAccount.
+	nextOp := jwt.NewOperatorClaims(opNewPub)
+	nextOp.Name = "OP"
+	nextOp.SystemAccount = sysPub
+	nextOp.SigningKeys.Add(opOldPub)
+	nextOpJWT, err := nextOp.Encode(opNew)
+	require_NoError(t, err)
+
+	// 1. Plain O_new JWT (without RotationClaims) MUST be rejected by SIGHUP reload!
+	require_NoError(t, os.WriteFile(opFile, []byte(nextOpJWT), 0600))
+	require_Error(t, s.Reload(), ErrConfigReloadNotSupported)
+
+	// 2. Forged / expired / wrong-prev RotationClaims MUST be rejected!
+	rotBadPrev := jwt.NewOperatorRotationClaims(opOldPub)
+	rotBadPrev.Prev = jwt.TokenDigest("wrong-prev")
+	rotBadPrev.OperatorJWT = nextOpJWT
+	rotBadPrev.Expires = now.Add(15 * time.Minute).Unix()
+	rotBadPrevJWT, err := rotBadPrev.Encode(opOld)
+	require_NoError(t, err)
+	require_NoError(t, os.WriteFile(opFile, []byte(rotBadPrevJWT), 0600))
+	require_Error(t, s.Reload(), ErrConfigReloadNotSupported)
+
+	// 3. Valid RotationClaims (O_old -> O_new) SUCCEEDS live!
+	rot1 := jwt.NewOperatorRotationClaims(opOldPub)
+	rot1.Prev = jwt.TokenDigest(curOpJWT)
+	rot1.OperatorJWT = nextOpJWT
+	rot1.Expires = now.Add(15 * time.Minute).Unix()
+	rot1JWT, err := rot1.Encode(opOld)
+	require_NoError(t, err)
+
+	accPQAC := jwt.NewAccountClaims(accPQPub)
+	accPQAC.Name = "NEW_PQ"
+	accPQJWT, err := accPQAC.Encode(opNew)
+	require_NoError(t, err)
+
+	require_NoError(t, os.WriteFile(opFile, []byte(rot1JWT), 0600))
+	require_NoError(t, os.WriteFile(confFile, []byte(renderConf(fmt.Sprintf("%s: %s", accPQID, accPQJWT))), 0600))
+	require_NoError(t, s.Reload())
+
+	// Existing O_old client stays connected (O_old is in O_new.SigningKeys),
+	// AND brand-new PQ account signed by O_new works immediately!
+	require_True(t, ncOld.IsConnected())
+
+	uPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	uPQPub, _ := uPQ.PublicKey()
+	uPQSeed, _ := uPQ.Seed()
+	uPQJWT, err := jwt.NewUserClaims(uPQPub).Encode(accPQKP)
+	require_NoError(t, err)
+	uPQCreds, err := jwt.FormatUserConfigWithKey(uPQJWT, uPQSeed, accPQPub)
+	require_NoError(t, err)
+	uPQFile := filepath.Join(confDir, "upq.creds")
+	require_NoError(t, os.WriteFile(uPQFile, uPQCreds, 0600))
+
+	ncPQ, err := nats.Connect(s.ClientURL(), nats.UserCredentials(uPQFile), nats.NoReconnect())
+	require_NoError(t, err)
+	defer ncPQ.Close()
+
+	// Server can immediately produce a PQ callout signer even though s.kp started Ed25519!
+	pqCalloutKP, _, err := s.authCalloutSigner(false)
+	require_NoError(t, err)
+	require_True(t, pqCalloutKP.Algorithm().IsPostQuantum())
+
+	// 4. Idempotent second Reload() with same rotation file succeeds!
+	require_NoError(t, s.Reload())
+
+	// 5. PQ -> PQ operator rotation (O_new -> O_new2 ML-DSA-65) via RotationClaims also succeeds!
+	nextOp2 := jwt.NewOperatorClaims(opNew2Pub)
+	nextOp2.Name = "OP"
+	nextOp2.SystemAccount = sysPub
+	nextOp2.SigningKeys.Add(opNewPub)
+	nextOp2JWT, err := nextOp2.Encode(opNew2)
+	require_NoError(t, err)
+
+	rot2 := jwt.NewOperatorRotationClaims(opNewPub)
+	rot2.Prev = jwt.TokenDigest(nextOpJWT)
+	rot2.OperatorJWT = nextOp2JWT
+	rot2.Expires = now.Add(15 * time.Minute).Unix()
+	rot2JWT, err := rot2.Encode(opNew)
+	require_NoError(t, err)
+	require_NoError(t, os.WriteFile(opFile, []byte(rot2JWT), 0600))
+	require_NoError(t, s.Reload())
+
+	// O_old was NOT in O_new2.SigningKeys -> ncOld is evicted, while ncPQ (signed by O_new) stays connected!
+	checkFor(t, 2*time.Second, 25*time.Millisecond, func() error {
+		if ncOld.IsConnected() {
+			return errors.New("client under removed O_old still connected after O_new2 rotation")
+		}
+		return nil
+	})
+	require_True(t, ncPQ.IsConnected())
+
+	// 6. Step 4: swap config to standalone O_new2 JWT (same subject) -> reloads cleanly!
+	require_NoError(t, os.WriteFile(opFile, []byte(nextOp2JWT), 0600))
+	require_NoError(t, s.Reload())
+	require_True(t, ncPQ.IsConnected())
+}
+
+func TestReloadPQ2AuditRegressions(t *testing.T) {
+	// 1. Enabling Operator.StrictSigningKeyUsage on SIGHUP reload recomputes cached
+	//    account signers and immediately evicts live principal-signed clients!
+	opPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opPQPub, _ := opPQ.PublicKey()
+	opSK, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opSKPub, _ := opSK.PublicKey()
+	accKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accPub, _ := accKP.PublicKey()
+	accID, _ := accKP.ID()
+	accSK, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accSKPub, _ := accSK.PublicKey()
+	sysKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	sysPub, _ := sysKP.PublicKey()
+	sysID, _ := sysKP.ID()
+
+	op1 := jwt.NewOperatorClaims(opPQPub)
+	op1.Name = "OP"
+	op1.SystemAccount = sysID
+	op1.SigningKeys.Add(opSKPub)
+	op1JWT, err := op1.Encode(opPQ)
+	require_NoError(t, err)
+
+	sysAC := jwt.NewAccountClaims(sysPub)
+	sysAC.Name = "SYS"
+	sysJWT, err := sysAC.Encode(opSK)
+	require_NoError(t, err)
+
+	ac := jwt.NewAccountClaims(accPub)
+	ac.Name = "ACC"
+	ac.SigningKeys.Add(accSKPub)
+	acJWT, err := ac.Encode(opSK)
+	require_NoError(t, err)
+
+	// Migrated classical->PQ account to also test MEM resolver downgrade ratchet on reload!
+	accOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	accOldPub, _ := accOld.PublicKey()
+	accP1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accP1Pub, _ := accP1.PublicKey()
+	migSK, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	migSKPub, _ := migSK.PublicKey()
+	migAC := jwt.NewAccountClaims(accOldPub)
+	migAC.Name = "MIG"
+	migAC.PublicKey = accP1Pub
+	migAC.SigningKeys.Add(accOldPub, migSKPub)
+	migAC.Exports.Add(&jwt.Export{Name: "ed-stream", Subject: "ed.>", Type: jwt.Stream, TokenReq: true})
+	migJWT, err := migAC.Encode(opSK)
+	require_NoError(t, err)
+
+	// Importing account with an Ed25519-signed activation for migAC's stream (to test allowed_algorithms reload!).
+	edAct := jwt.NewActivationClaims(accID)
+	edAct.ImportSubject = "ed.>"
+	edAct.ImportType = jwt.Stream
+	edActJWT, err := edAct.Encode(accOld)
+	require_NoError(t, err)
+	ac.Imports.Add(&jwt.Import{Name: "ed-imp", Subject: "ed.>", Account: accOldPub, Type: jwt.Stream, Token: edActJWT})
+	acJWT, err = ac.Encode(opSK)
+	require_NoError(t, err)
+
+	confDir := t.TempDir()
+	confFile := filepath.Join(confDir, "srv.conf")
+	opFile := filepath.Join(confDir, "op.jwt")
+	require_NoError(t, os.WriteFile(opFile, []byte(op1JWT), 0600))
+
+	render := func(migPreload, algsLine string) string {
+		return fmt.Sprintf(`
+			port: -1
+			operator: %q
+			system_account: %q
+			%s
+			resolver: MEMORY
+			resolver_preload: {
+				%s: %s
+				%s: %s
+				%s: %s
+			}
+		`, opFile, sysID, algsLine, sysID, sysJWT, accID, acJWT, accOldPub, migPreload)
+	}
+	require_NoError(t, os.WriteFile(confFile, []byte(render(migJWT, "")), 0600))
+
+	s, _ := RunServerWithConfig(confFile)
+	defer s.Shutdown()
+
+	credIdx := 0
+	makeCreds := func(signer nkeys.KeyPair, signerPub, issAcc string) string {
+		credIdx++
+		ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+		upub, _ := ukp.PublicKey()
+		useed, _ := ukp.Seed()
+		uc := jwt.NewUserClaims(upub)
+		uc.IssuerAccount = issAcc
+		ujwt, err := uc.Encode(signer)
+		require_NoError(t, err)
+		creds, err := jwt.FormatUserConfigWithKey(ujwt, useed, signerPub)
+		require_NoError(t, err)
+		f := filepath.Join(confDir, fmt.Sprintf("u-%d.creds", credIdx))
+		require_NoError(t, os.WriteFile(f, creds, 0600))
+		return f
+	}
+
+	ncPrincipal, err := nats.Connect(s.ClientURL(), nats.UserCredentials(makeCreds(accKP, accPub, "")), nats.NoReconnect())
+	require_NoError(t, err)
+	defer ncPrincipal.Close()
+
+	ncSK, err := nats.Connect(s.ClientURL(), nats.UserCredentials(makeCreds(accSK, accSKPub, accID)), nats.NoReconnect())
+	require_NoError(t, err)
+	defer ncSK.Close()
+
+	ncMig, err := nats.Connect(s.ClientURL(), nats.UserCredentials(makeCreds(migSK, migSKPub, accOldPub)), nats.NoReconnect())
+	require_NoError(t, err)
+	defer ncMig.Close()
+
+	// Verify Ed25519-activated stream import works before allowed_algorithms tightening.
+	subEd, err := ncSK.SubscribeSync("ed.msg")
+	require_NoError(t, err)
+	require_NoError(t, ncSK.Flush())
+	require_NoError(t, ncMig.Publish("ed.msg", []byte("before-tighten")))
+	m1, err := subEd.NextMsg(2 * time.Second)
+	require_NoError(t, err)
+	require_Equal(t, string(m1.Data), "before-tighten")
+
+	// Reload 1: enable Operator.StrictSigningKeyUsage = true -> ncPrincipal MUST be evicted, ncSK stays!
+	op1Strict := jwt.NewOperatorClaims(opPQPub)
+	op1Strict.Name = "OP"
+	op1Strict.SystemAccount = sysID
+	op1Strict.StrictSigningKeyUsage = true
+	op1Strict.SigningKeys.Add(opSKPub)
+	op1StrictJWT, err := op1Strict.Encode(opPQ)
+	require_NoError(t, err)
+	require_NoError(t, os.WriteFile(opFile, []byte(op1StrictJWT), 0600))
+	require_NoError(t, s.Reload())
+
+	checkFor(t, 2*time.Second, 25*time.Millisecond, func() error {
+		if ncPrincipal.IsConnected() {
+			return errors.New("principal client still connected after Operator.StrictSigningKeyUsage reload")
+		}
+		return nil
+	})
+	require_True(t, ncSK.IsConnected())
+
+	// Reload 2: tighten allowed_algorithms to PQ-only AND attempt classical downgrade of migAC in resolver_preload!
+	// - Ed25519-activated stream import MUST stop delivering immediately!
+	// - Downgraded migAC preload MUST NOT delete or downgrade the live PQ migAC account!
+	migDownAC := jwt.NewAccountClaims(accOldPub)
+	migDownAC.Name = "MIG"
+	migDownJWT, err := migDownAC.Encode(opSK)
+	require_NoError(t, err)
+	require_NoError(t, os.WriteFile(confFile, []byte(render(migDownJWT, `allowed_algorithms: ["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"]`)), 0600))
+	require_NoError(t, s.Reload())
+
+	// Live PQ migAC is preserved (not deleted, principalPublicKey still accP1Pub)!
+	migLive, err := s.LookupAccount(accOldPub)
+	require_NoError(t, err)
+	require_Equal(t, migLive.principalPublicKey(), accP1Pub)
+
+	// Ed25519-activated stream import no longer delivers!
+	require_NoError(t, ncMig.Publish("ed.msg", []byte("after-tighten")))
+	require_NoError(t, ncMig.Flush())
+	if m2, err := subEd.NextMsg(150 * time.Millisecond); err == nil {
+		t.Fatalf("expected Ed25519-activated import to stop after PQ-only reload, got %q", string(m2.Data))
+	}
+
+	// Reload 3: DirAccResolver stays attached (Server != nil) across SIGHUP reload!
+	dirResDir := t.TempDir()
+	dirConf := filepath.Join(confDir, "dir.conf")
+	dirOpFile := filepath.Join(confDir, "dirop.jwt")
+	require_NoError(t, os.WriteFile(dirOpFile, []byte(op1JWT), 0600))
+	renderDir := func() string {
+		return fmt.Sprintf(`
+			port: -1
+			operator: %q
+			system_account: %q
+			resolver: {
+				type: full
+				dir: %q
+			}
+			resolver_preload: {
+				%s: %s
+			}
+		`, dirOpFile, sysID, dirResDir, sysID, sysJWT)
+	}
+	require_NoError(t, os.WriteFile(dirConf, []byte(renderDir()), 0600))
+	sDir, _ := RunServerWithConfig(dirConf)
+	defer sDir.Shutdown()
+	require_NoError(t, os.WriteFile(dirOpFile, []byte(op1StrictJWT), 0600))
+	require_NoError(t, sDir.Reload())
+	dr, ok := sDir.AccountResolver().(*DirAccResolver)
+	require_True(t, ok && dr.Server == sDir && dr.DirJWTStore.verify != nil)
+	require_True(t, sDir.getOpts().AccountResolver == sDir.AccountResolver())
+}
+
+func TestReloadPQ2SanjayAuditRegressions(t *testing.T) {
+	now := time.Now().UTC()
+
+	// Setup: PQ O_old (ML-DSA-65) -> PQ O_new (ML-DSA-44), with O_old initially in O_new.SigningKeys,
+	// then simultaneously drop O_old + update resolver_preload to O_new-signed account
+	// + tighten allowed_algorithms to ML-DSA-44. Live PQ client + PQ bearer client
+	// + PQ auth-callout client (empty arc.Name) MUST all survive!
+	opOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA65)
+	opOldPub, _ := opOld.PublicKey()
+	opNew, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opNewPub, _ := opNew.PublicKey()
+	opNewID, _ := opNew.ID()
+
+	sysKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	sysPub, _ := sysKP.PublicKey()
+	sysID, _ := sysKP.ID()
+
+	ocNewWithOld := jwt.NewOperatorClaims(opNewPub)
+	ocNewWithOld.Name = "OP"
+	ocNewWithOld.SystemAccount = sysID
+	ocNewWithOld.SigningKeys.Add(opOldPub)
+	opNewWithOldJWT, err := ocNewWithOld.Encode(opNew)
+	require_NoError(t, err)
+
+	ocNewOnly := jwt.NewOperatorClaims(opNewPub)
+	ocNewOnly.Name = "OP"
+	ocNewOnly.SystemAccount = sysID
+	opNewOnlyJWT, err := ocNewOnly.Encode(opNew)
+	require_NoError(t, err)
+
+	sysJWT, err := jwt.NewAccountClaims(sysPub).Encode(opNew)
+	require_NoError(t, err)
+
+	appKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	appPub, _ := appKP.PublicKey()
+	appID, _ := appKP.ID()
+	appSK, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	appSKPub, _ := appSK.PublicKey()
+
+	svcKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	svcPub, _ := svcKP.PublicKey()
+	svcID, _ := svcKP.ID()
+	svcSeed, _ := svcKP.Seed()
+
+	buildApp := func(opSigner nkeys.KeyPair) string {
+		ac := jwt.NewAccountClaims(appPub)
+		ac.Name = "APP"
+		ac.SigningKeys.Add(appSKPub)
+		ac.Authorization.AuthUsers.Add(svcID)
+		ac.Authorization.AllowedAccounts.Add(appID)
+		tok, err := ac.Encode(opSigner)
+		require_NoError(t, err)
+		return tok
+	}
+	// Signed by O_old initially, then re-signed by O_new on simultaneous reload!
+	appOldSignedJWT := buildApp(opOld)
+	appNewSignedJWT := buildApp(opNew)
+
+	// Sentinel user with Ed25519 subject ID (56 chars) but ML-DSA-44 signature & BearerToken=true.
+	sentKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	sentPub, _ := sentKP.PublicKey()
+	sentUC := jwt.NewUserClaims(sentPub)
+	sentUC.IssuerAccount = appID
+	sentUC.BearerToken = true
+	sentJWT, err := sentUC.Encode(appSK)
+	require_NoError(t, err)
+
+	// Standalone PQ-signed bearer user with classical Ed25519 subject ID (never NKey-verified).
+	bKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	bPub, _ := bKP.PublicKey()
+	bUC := jwt.NewUserClaims(bPub)
+	bUC.IssuerAccount = appID
+	bUC.BearerToken = true
+	bJWT, err := bUC.Encode(appSK)
+	require_NoError(t, err)
+	bCreds := filepath.Join(t.TempDir(), "bearer.creds")
+	bSeed, _ := bKP.Seed()
+	bFmt, err := jwt.FormatUserConfigWithKey(bJWT, bSeed, appSKPub)
+	require_NoError(t, err)
+	require_NoError(t, os.WriteFile(bCreds, bFmt, 0600))
+
+	// Auth callout service user (ML-DSA-44).
+	svcUC := jwt.NewUserClaims(svcPub)
+	svcUC.IssuerAccount = appID
+	svcJWT, err := svcUC.Encode(appSK)
+	require_NoError(t, err)
+	svcCreds := filepath.Join(t.TempDir(), "svc.creds")
+	svcFmt, err := jwt.FormatUserConfigWithKey(svcJWT, svcSeed, appSKPub)
+	require_NoError(t, err)
+	require_NoError(t, os.WriteFile(svcCreds, svcFmt, 0600))
+
+	// Regular PQ user (ML-DSA-44).
+	uPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	uPQPub, _ := uPQ.PublicKey()
+	uPQSeed, _ := uPQ.Seed()
+	uPQUC := jwt.NewUserClaims(uPQPub)
+	uPQUC.IssuerAccount = appID
+	uPQJWT, err := uPQUC.Encode(appSK)
+	require_NoError(t, err)
+	uPQCreds := filepath.Join(t.TempDir(), "upq.creds")
+	uPQFmt, err := jwt.FormatUserConfigWithKey(uPQJWT, uPQSeed, appSKPub)
+	require_NoError(t, err)
+	require_NoError(t, os.WriteFile(uPQCreds, uPQFmt, 0600))
+
+	confDir := t.TempDir()
+	opFile := filepath.Join(confDir, "op.jwt")
+	confFile := filepath.Join(confDir, "s.conf")
+	require_NoError(t, os.WriteFile(opFile, []byte(opNewWithOldJWT), 0600))
+	render := func(appJWT, extra string) string {
+		return fmt.Sprintf(`
+			port: -1
+			operator: %q
+			system_account: %q
+			default_sentinel: %q
+			resolver: MEMORY
+			resolver_preload: {
+				%s: %s
+				%s: %s
+			}
+			%s
+		`, opFile, sysID, sentJWT, sysID, sysJWT, appID, appJWT, extra)
+	}
+	require_NoError(t, os.WriteFile(confFile, []byte(render(appOldSignedJWT, "")), 0600))
+	s, _ := RunServerWithConfig(confFile)
+	defer s.Shutdown()
+
+	// Auth callout responder returning UserClaims with EMPTY Name (exercises c.pubKey clear!).
+	ncSvc, err := nats.Connect(s.ClientURL(), nats.UserCredentials(svcCreds), nats.NoReconnect())
+	require_NoError(t, err)
+	defer ncSvc.Close()
+	_, err = ncSvc.Subscribe("$SYS.REQ.USER.AUTH", func(m *nats.Msg) {
+		rc, err := jwt.DecodeAuthorizationRequestClaims(string(m.Data))
+		if err != nil {
+			return
+		}
+		uc := jwt.NewUserClaims(rc.UserNkey)
+		uc.IssuerAccount = appID
+		// Deliberately leave uc.Name == ""!
+		uTok, _ := uc.Encode(appSK)
+		resp := jwt.NewAuthorizationResponseClaims(rc.UserNkey)
+		resp.Audience = rc.Server.ID
+		resp.IssuerAccount = appID
+		resp.Jwt = uTok
+		rTok, _ := resp.Encode(appSK)
+		_ = m.Respond([]byte(rTok))
+	})
+	require_NoError(t, err)
+	require_NoError(t, ncSvc.Flush())
+
+	// Connect all 3 clients before reload:
+	// 1. Regular PQ user
+	ncPQ, err := nats.Connect(s.ClientURL(), nats.UserCredentials(uPQCreds), nats.NoReconnect())
+	require_NoError(t, err)
+	defer ncPQ.Close()
+	// 2. Auth-callout client (authenticates via Ed25519-subject sentinel, empty arc.Name)
+	ncCallout, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+	require_NoError(t, err)
+	defer ncCallout.Close()
+	// 3. PQ-signed Bearer JWT user with classical Ed25519 subject ID (on a non-callout account).
+	app2KP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	app2Pub, _ := app2KP.PublicKey()
+	app2ID, _ := app2KP.ID()
+	app2JWT, err := jwt.NewAccountClaims(app2Pub).Encode(opNew)
+	require_NoError(t, err)
+	b2UC := jwt.NewUserClaims(bPub)
+	b2UC.IssuerAccount = app2ID
+	b2UC.BearerToken = true
+	b2JWT, err := b2UC.Encode(app2KP)
+	require_NoError(t, err)
+	b2Creds := filepath.Join(t.TempDir(), "b2.creds")
+	b2Fmt, err := jwt.FormatUserConfigWithKey(b2JWT, bSeed, app2Pub)
+	require_NoError(t, err)
+	require_NoError(t, os.WriteFile(b2Creds, b2Fmt, 0600))
+	require_NoError(t, s.AccountResolver().Store(app2ID, app2JWT))
+	ncBearer, err := nats.Connect(s.ClientURL(), nats.UserCredentials(b2Creds), nats.NoReconnect())
+	require_NoError(t, err)
+	defer ncBearer.Close()
+
+	// Simultaneous SIGHUP: drop O_old + update resolver_preload to O_new-signed appJWT + tighten allowed_algorithms!
+	require_NoError(t, os.WriteFile(opFile, []byte(opNewOnlyJWT), 0600))
+	confAfter := fmt.Sprintf(`
+		port: -1
+		operator: %q
+		system_account: %q
+		default_sentinel: %q
+		allowed_algorithms: ["ML-DSA-44"]
+		resolver: MEMORY
+		resolver_preload: {
+			%s: %s
+			%s: %s
+			%s: %s
+		}
+	`, opFile, sysID, sentJWT, sysID, sysJWT, appID, appNewSignedJWT, app2ID, app2JWT)
+	require_NoError(t, os.WriteFile(confFile, []byte(confAfter), 0600))
+	require_NoError(t, s.Reload())
+
+	// All 4 valid PQ sessions (ncSvc, ncPQ, ncCallout, ncBearer) MUST stay connected!
+	for name, nc := range map[string]*nats.Conn{
+		"svc":     ncSvc,
+		"pq":      ncPQ,
+		"callout": ncCallout,
+		"bearer":  ncBearer,
+	} {
+		require_NoError(t, nc.Flush())
+		if !nc.IsConnected() {
+			t.Fatalf("expected %s connection to survive simultaneous operator/preload/allowed_algorithms reload", name)
+		}
+	}
+
+	// P0 #4: Switching resolver type (MEMORY -> FULL) on reload MUST fail with ErrConfigReloadNotSupported.
+	badResConf := fmt.Sprintf(`
+		port: -1
+		operator: %q
+		system_account: %q
+		resolver: {
+			type: full
+			dir: %q
+		}
+	`, opFile, sysID, t.TempDir())
+	require_NoError(t, os.WriteFile(confFile, []byte(badResConf), 0600))
+	err = s.Reload()
+	require_Error(t, err, ErrConfigReloadNotSupported)
+
+	// P0 #4b: Changing DirAccResolver directory on reload MUST fail with ErrConfigReloadNotSupported.
+	d1, d2 := t.TempDir(), t.TempDir()
+	dConf := filepath.Join(confDir, "dir2.conf")
+	writeDirConf := func(dir string) {
+		cfg := fmt.Sprintf(`
+			port: -1
+			operator: %q
+			system_account: %q
+			resolver: {
+				type: full
+				dir: %q
+			}
+			resolver_preload: {
+				%s: %s
+			}
+		`, opFile, sysID, dir, sysID, sysJWT)
+		require_NoError(t, os.WriteFile(dConf, []byte(cfg), 0600))
+	}
+	writeDirConf(d1)
+	sDir, _ := RunServerWithConfig(dConf)
+	defer sDir.Shutdown()
+	writeDirConf(d2)
+	err = sDir.Reload()
+	require_Error(t, err, ErrConfigReloadNotSupported)
+
+	// P1 #8: Programmatic ReloadOptions tampering with rotated operator claims MUST fail.
+	ocOld := jwt.NewOperatorClaims(opOldPub)
+	ocOld.Name = "OP"
+	ocOld.SystemAccount = sysID
+	opOldJWT, err := ocOld.Encode(opOld)
+	require_NoError(t, err)
+	rot := jwt.NewOperatorRotationClaims(opOldPub)
+	rot.Prev = jwt.TokenDigest(opOldJWT)
+	rot.OperatorJWT = opNewWithOldJWT
+	rot.Expires = now.Add(10 * time.Minute).Unix()
+	rotJWT, err := rot.Encode(opOld)
+	require_NoError(t, err)
+
+	tampered := *ocNewWithOld
+	tampered.SigningKeys = jwt.StringList{} // stripped O_old!
+	oldOpts := &Options{
+		TrustedOperators: []*jwt.OperatorClaims{ocOld},
+		operatorJWT:      []string{opOldJWT},
+	}
+	newOpts := &Options{
+		TrustedOperators:    []*jwt.OperatorClaims{&tampered},
+		operatorJWT:         []string{opNewWithOldJWT},
+		operatorRotationJWT: []string{rotJWT},
+	}
+	_, err = validateTrustedOperatorsReload(oldOpts, newOpts)
+	require_Error(t, err)
+	_ = opNewID
 }

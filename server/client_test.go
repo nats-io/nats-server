@@ -3124,6 +3124,7 @@ func TestClientApplyAccountLimitsSigningKeysRace(t *testing.T) {
 	require_NoError(t, err)
 
 	// The scope stored in the account's signing keys map.
+	sid, _ := skp.ID()
 	scope := jwt.NewUserScope()
 	scope.Key = spub
 	scope.Template.Limits.Payload = jwt.NoLimit
@@ -3132,7 +3133,7 @@ func TestClientApplyAccountLimitsSigningKeysRace(t *testing.T) {
 	acc := &Account{Name: apub, Issuer: apub}
 	acc.mpay = jwt.NoLimit
 	acc.msubs = jwt.NoLimit
-	acc.signingKeys = map[string]jwt.Scope{spub: scope}
+	acc.signingKeys = map[string]jwt.Scope{sid: scope}
 
 	srv := &Server{opts: &Options{}}
 	c := &client{srv: srv, acc: acc, kind: CLIENT}
@@ -3156,7 +3157,7 @@ func TestClientApplyAccountLimitsSigningKeysRace(t *testing.T) {
 		for range iters {
 			acc.mu.Lock()
 			acc.signingKeys = make(map[string]jwt.Scope)
-			acc.signingKeys[spub] = scope
+			acc.signingKeys[sid] = scope
 			acc.signingKeys[acc.Name] = nil
 			acc.mu.Unlock()
 		}
@@ -3171,12 +3172,13 @@ func TestClientApplyAccountLimitsMpayAtomicRace(t *testing.T) {
 	apub, _ := akp.PublicKey()
 	skp, _ := nkeys.CreateAccount()
 	spub, _ := skp.PublicKey()
+	sid, _ := skp.ID()
 
 	// Build a user JWT issued by the signing key on behalf of the account.
 	nkp, _ := nkeys.CreateUser()
 	upub, _ := nkp.PublicKey()
 	nuc := jwt.NewUserClaims(upub)
-	nuc.IssuerAccount = apub // != Issuer (spub) so the scoped signingKeys branch runs
+	nuc.IssuerAccount = apub // != Issuer (sid) so the scoped signingKeys branch runs
 	nuc.Limits.Payload = 2048
 	nuc.Limits.Subs = 20
 	// Encoding sets the issuer to the signing key.
@@ -3193,7 +3195,7 @@ func TestClientApplyAccountLimitsMpayAtomicRace(t *testing.T) {
 	acc := &Account{Name: apub, Issuer: apub}
 	acc.mpay = jwt.NoLimit
 	acc.msubs = jwt.NoLimit
-	acc.signingKeys = map[string]jwt.Scope{spub: scope}
+	acc.signingKeys = map[string]jwt.Scope{sid: scope}
 
 	srv := &Server{opts: &Options{}}
 	c := &client{srv: srv, acc: acc, kind: CLIENT}
@@ -4372,7 +4374,7 @@ func TestInProcessAllowedConnectionType(t *testing.T) {
 
 			buildMemAccResolver(s)
 
-			kp, _ := nkeys.CreateAccount()
+			kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 			aPub, _ := kp.PublicKey()
 			claim := jwt.NewAccountClaims(aPub)
 			aJwt, err := claim.Encode(oKp)

@@ -41,25 +41,25 @@ func init() {
 
 	nkone, _ := nkeys.CreateAccount()
 	pub, _ := nkone.PublicKey()
-	one = pub
+	one, _ = nkone.ID()
 	ac := jwt.NewAccountClaims(pub)
 	jwt1, _ = ac.Encode(op)
 
 	nktwo, _ := nkeys.CreateAccount()
 	pub, _ = nktwo.PublicKey()
-	two = pub
+	two, _ = nktwo.ID()
 	ac = jwt.NewAccountClaims(pub)
 	jwt2, _ = ac.Encode(op)
 
 	nkthree, _ := nkeys.CreateAccount()
 	pub, _ = nkthree.PublicKey()
-	three = pub
+	three, _ = nkthree.ID()
 	ac = jwt.NewAccountClaims(pub)
 	jwt3, _ = ac.Encode(op)
 
 	nkfour, _ := nkeys.CreateAccount()
 	pub, _ = nkfour.PublicKey()
-	four = pub
+	four, _ = nkfour.ID()
 	ac = jwt.NewAccountClaims(pub)
 	jwt4, _ = ac.Encode(op)
 }
@@ -416,9 +416,9 @@ func TestDirStoreMergeTieBreak(t *testing.T) {
 		claim.Tags.Add("other")
 		jwt2, err = claim.Encode(accKey)
 		require_NoError(t, err)
-		c1, err := jwt.DecodeGeneric(jwt1)
+		c1, err := jwt.DecodeGenericWithKey(jwt1, pubKey)
 		require_NoError(t, err)
-		c2, err := jwt.DecodeGeneric(jwt2)
+		c2, err := jwt.DecodeGenericWithKey(jwt2, pubKey)
 		require_NoError(t, err)
 		if c1.IssuedAt == c2.IssuedAt {
 			break
@@ -550,8 +550,8 @@ func TestLimit(t *testing.T) {
 		require_NotEqual(t, h, nh)
 		h = nh
 	}
-	// first account should be gone now accountKey.PublicKey()
-	key, _ := accountKey.PublicKey()
+	// first account should be gone now
+	key, _ := accountKey.ID()
 	_, err = os.Stat(fmt.Sprintf("%s/%s.jwt", dir, key))
 	require_True(t, os.IsNotExist(err))
 
@@ -572,13 +572,13 @@ func TestLimitNoEvict(t *testing.T) {
 
 	accountKey1, err := nkeys.CreateAccount()
 	require_NoError(t, err)
-	pKey1, err := accountKey1.PublicKey()
+	pKey1, err := accountKey1.ID()
 	require_NoError(t, err)
 	accountKey2, err := nkeys.CreateAccount()
 	require_NoError(t, err)
 	accountKey3, err := nkeys.CreateAccount()
 	require_NoError(t, err)
-	pKey3, err := accountKey3.PublicKey()
+	pKey3, err := accountKey3.ID()
 	require_NoError(t, err)
 
 	createTestAccount(t, dirStore, 100, accountKey1)
@@ -623,13 +623,13 @@ func TestLruLoad(t *testing.T) {
 
 	accountKey1, err := nkeys.CreateAccount()
 	require_NoError(t, err)
-	pKey1, err := accountKey1.PublicKey()
+	pKey1, err := accountKey1.ID()
 	require_NoError(t, err)
 	accountKey2, err := nkeys.CreateAccount()
 	require_NoError(t, err)
 	accountKey3, err := nkeys.CreateAccount()
 	require_NoError(t, err)
-	pKey3, err := accountKey3.PublicKey()
+	pKey3, err := accountKey3.ID()
 	require_NoError(t, err)
 
 	createTestAccount(t, dirStore, 10, accountKey1)
@@ -658,14 +658,14 @@ func TestLruVolume(t *testing.T) {
 
 	key, err := nkeys.CreateAccount()
 	require_NoError(t, err)
-	keys[0], err = key.PublicKey()
+	keys[0], err = key.ID()
 	require_NoError(t, err)
 	createTestAccount(t, dirStore, 10000, key) // not intended to expire
 	assertStoreSize(t, dirStore, 1)
 
 	key, err = nkeys.CreateAccount()
 	require_NoError(t, err)
-	keys[1], err = key.PublicKey()
+	keys[1], err = key.ID()
 	require_NoError(t, err)
 	createTestAccount(t, dirStore, 10000, key)
 	assertStoreSize(t, dirStore, 2)
@@ -673,7 +673,7 @@ func TestLruVolume(t *testing.T) {
 	for i := 2; i < replaceCnt; i++ {
 		k, err := nkeys.CreateAccount()
 		require_NoError(t, err)
-		keys[i], err = k.PublicKey()
+		keys[i], err = k.ID()
 		require_NoError(t, err)
 
 		createTestAccount(t, dirStore, 10000+rand.IntN(10000), k) // not intended to expire
@@ -698,13 +698,13 @@ func TestLru(t *testing.T) {
 
 	accountKey1, err := nkeys.CreateAccount()
 	require_NoError(t, err)
-	pKey1, err := accountKey1.PublicKey()
+	pKey1, err := accountKey1.ID()
 	require_NoError(t, err)
 	accountKey2, err := nkeys.CreateAccount()
 	require_NoError(t, err)
 	accountKey3, err := nkeys.CreateAccount()
 	require_NoError(t, err)
-	pKey3, err := accountKey3.PublicKey()
+	pKey3, err := accountKey3.ID()
 	require_NoError(t, err)
 
 	createTestAccount(t, dirStore, 1000, accountKey1)
@@ -750,7 +750,7 @@ func TestReload(t *testing.T) {
 		t.Helper()
 		accKey, err := nkeys.CreateAccount()
 		require_NoError(t, err)
-		pKey, err := accKey.PublicKey()
+		pKey, err := accKey.ID()
 		require_NoError(t, err)
 		pubKey, err := accKey.PublicKey()
 		require_NoError(t, err)
@@ -939,13 +939,15 @@ func TestRemove(t *testing.T) {
 			require_NoError(t, err)
 			pubKey, err := accountKey.PublicKey()
 			require_NoError(t, err)
+			accID, err := accountKey.ID()
+			require_NoError(t, err)
 			createTestAccount(t, dirStore, 0, accountKey)
 			require_OneJWT()
 			dirStore.delete(pubKey, time.Now().Unix(), nil)
 			if deleteType == NoDelete {
 				require_True(t, delPubKey == "")
 			} else {
-				require_True(t, delPubKey == pubKey)
+				require_Equal(t, delPubKey, accID)
 			}
 			f, err := filepath.Glob(dir + string(os.PathSeparator) + "/*.jwt")
 			require_NoError(t, err)
@@ -986,8 +988,8 @@ func TestNotificationOnPack(t *testing.T) {
 	}
 	msg, err := packStore.Pack(-1)
 	require_NoError(t, err)
-	packStore.Close()
 	hash := packStore.Hash()
+	packStore.Close()
 	for _, shard := range []bool{true, false, true, false} {
 		dirMerge := t.TempDir()
 		mergeStore, err := NewExpiringDirJWTStore(dirMerge, shard, false, NoDelete, infDur, 0, true, 0, notification)
@@ -996,7 +998,7 @@ func TestNotificationOnPack(t *testing.T) {
 		err = mergeStore.Merge(msg)
 		require_NoError(t, err)
 		assertStoreSize(t, mergeStore, len(jwts))
-		hash1 := packStore.Hash()
+		hash1 := mergeStore.Hash()
 		require_True(t, bytes.Equal(hash[:], hash1[:]))
 		for i := 0; i < len(jwts); i++ {
 			<-notificationChan
@@ -1005,7 +1007,7 @@ func TestNotificationOnPack(t *testing.T) {
 		err = mergeStore.Merge(msg)
 		require_NoError(t, err)
 		assertStoreSize(t, mergeStore, len(jwts))
-		hash2 := packStore.Hash()
+		hash2 := mergeStore.Hash()
 		require_True(t, bytes.Equal(hash1[:], hash2[:]))
 
 		hash = hash1
@@ -1076,7 +1078,7 @@ func TestDirStoreMergeKeepsDeleted(t *testing.T) {
 		}))
 	}
 	live := func(store *DirJWTStore, pubKey string) bool {
-		_, err := os.Stat(filepath.Join(store.directory, pubKey+fileExtension))
+		_, err := os.Stat(filepath.Join(store.directory, normalizeDirStoreKey(pubKey)+fileExtension))
 		return err == nil
 	}
 	a, b := newStore(), newStore()
@@ -1108,7 +1110,7 @@ func TestDirStoreMergeKeepsDeleted(t *testing.T) {
 	// b must apply the tombstone from a.
 	merge(a, b)
 	require_False(t, live(b, pubKey))
-	_, err = os.Stat(filepath.Join(b.directory, pubKey+fileExtension+deletedSuffix))
+	_, err = os.Stat(filepath.Join(b.directory, normalizeDirStoreKey(pubKey)+fileExtension+deletedSuffix))
 	require_NoError(t, err)
 
 	// A newer JWT creates the account again. JWTs are issued with second precision.
@@ -1145,6 +1147,139 @@ func TestDirStoreMergeKeepsDeleted(t *testing.T) {
 	createTestAccount(t, a, 0, fourthKey)
 	require_Error(t, a.delete(fourthPubKey, time.Now().Unix()-10, nil), errJWTReissued)
 	require_True(t, live(a, fourthPubKey))
-	_, err = os.Stat(filepath.Join(a.directory, fourthPubKey+fileExtension+deletedSuffix))
+	_, err = os.Stat(filepath.Join(a.directory, normalizeDirStoreKey(fourthPubKey)+fileExtension+deletedSuffix))
 	require_True(t, os.IsNotExist(err))
+}
+
+func TestDirStorePQPublicKeyDowngradeRatchet(t *testing.T) {
+	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	accOld, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	accOldPub, _ := accOld.PublicKey()
+	accP1, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	accP1Pub, _ := accP1.PublicKey()
+	accP2, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA65)
+	require_NoError(t, err)
+	accP2Pub, _ := accP2.PublicKey()
+
+	store, err := NewDirJWTStore(t.TempDir(), false, true)
+	require_NoError(t, err)
+	defer store.Close()
+
+	// 1. Classical account saved initially.
+	acOld := jwt.NewAccountClaims(accOldPub)
+	acOld.Name = "TENANT"
+	oldJWT, err := acOld.Encode(opPQ)
+	require_NoError(t, err)
+	require_NoError(t, store.save(accOldPub, oldJWT))
+
+	// 2. Upgraded to PQ principal P1 (immutable sub = accOldPub).
+	acP1 := jwt.NewAccountClaims(accOldPub)
+	acP1.Name = "TENANT"
+	acP1.PublicKey = accP1Pub
+	p1JWT, err := acP1.Encode(opPQ)
+	require_NoError(t, err)
+	require_NoError(t, store.save(accOldPub, p1JWT))
+
+	// 3. Attempting to downgrade PublicKey back to "" via save() MUST fail!
+	acDown := jwt.NewAccountClaims(accOldPub)
+	acDown.Name = "TENANT"
+	downJWT, err := acDown.Encode(opPQ)
+	require_NoError(t, err)
+	require_Error(t, store.save(accOldPub, downJWT), errAccountPublicKeyDowngrade)
+
+	// 4. Attempting to downgrade via saveIfNewer() with >= iat MUST fail!
+	require_Error(t, store.saveIfNewer(accOldPub, downJWT), errAccountPublicKeyDowngrade)
+
+	// 5. PQ -> PQ rotation (P1 -> P2) succeeds cleanly!
+	acP2 := jwt.NewAccountClaims(accOldPub)
+	acP2.Name = "TENANT"
+	acP2.PublicKey = accP2Pub
+	p2JWT, err := acP2.Encode(opPQ)
+	require_NoError(t, err)
+	require_NoError(t, store.save(accOldPub, p2JWT))
+	loaded, err := store.load(accOldPub)
+	require_NoError(t, err)
+	require_Equal(t, loaded, p2JWT)
+}
+
+func TestDirStorePQTombstoneRatchetAndMergeResilience(t *testing.T) {
+	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opOther, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPQPub, _ := opPQ.PublicKey()
+	opPQID, _ := opPQ.ID()
+
+	accOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	accOldPub, _ := accOld.PublicKey()
+	accP1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accP1Pub, _ := accP1.PublicKey()
+	accGood, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accGoodPub, _ := accGood.PublicKey()
+	accGoodID, _ := accGood.ID()
+	accBad, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accBadPub, _ := accBad.PublicKey()
+	accBadID, _ := accBad.ID()
+
+	store, err := NewExpiringDirJWTStore(t.TempDir(), false, true, RenameDeleted, 0, 100, false, 0, nil)
+	require_NoError(t, err)
+	defer store.Close()
+
+	// 1. Save PQ-migrated account, delete with RenameDeleted tombstone, then try classical reissue -> MUST fail!
+	acP1 := jwt.NewAccountClaims(accOldPub)
+	acP1.Name = "MIG"
+	acP1.PublicKey = accP1Pub
+	p1JWT, err := acP1.Encode(opPQ)
+	require_NoError(t, err)
+	require_NoError(t, store.save(accOldPub, p1JWT))
+	require_NoError(t, store.delete(accOldPub, time.Now().UTC().Unix()+1, nil))
+
+	acDown := jwt.NewAccountClaims(accOldPub)
+	acDown.Name = "MIG"
+	downJWT, err := acDown.Encode(opPQ)
+	require_NoError(t, err)
+	require_Error(t, store.save(accOldPub, downJWT), errAccountPublicKeyDowngrade)
+	require_Error(t, store.saveIfNewer(accOldPub, downJWT), errAccountPublicKeyDowngrade)
+
+	// 1b. Peer tombstone gossip with newer IssuedAt and empty PublicKey MUST NOT
+	//     overwrite local PQ tombstone PublicKey (monotonically preserves ratchet).
+	peerStore, err := NewExpiringDirJWTStore(t.TempDir(), false, true, RenameDeleted, 0, 100, false, 0, nil)
+	require_NoError(t, err)
+	defer peerStore.Close()
+	require_NoError(t, peerStore.delete(accOldPub, time.Now().UTC().Unix()+10, nil))
+	peerPack, err := peerStore.Pack(-1)
+	require_NoError(t, err)
+	require_NoError(t, store.Merge(peerPack))
+	require_Error(t, store.save(accOldPub, downJWT), errAccountPublicKeyDowngrade)
+	require_Error(t, store.saveIfNewer(accOldPub, downJWT), errAccountPublicKeyDowngrade)
+
+	// 2. Merge with one untrusted/retired-issuer entry followed by a valid entry:
+	//    Merge returns an error for the bad entry, AND still persists the valid entry!
+	store.verify = func(claimJWT string) (*jwt.AccountClaims, error) {
+		c, err := jwt.DecodeWithResolver(claimJWT, func(id string) (string, bool) {
+			if id == opPQID {
+				return opPQPub, true
+			}
+			return "", false
+		})
+		if err != nil {
+			return nil, err
+		}
+		return c.(*jwt.AccountClaims), nil
+	}
+	badJWT, err := jwt.NewAccountClaims(accBadPub).Encode(opOther)
+	require_NoError(t, err)
+	goodJWT, err := jwt.NewAccountClaims(accGoodPub).Encode(opPQ)
+	require_NoError(t, err)
+	pack := fmt.Sprintf("%s|%s\n%s|%s", accBadID, badJWT, accGoodID, goodJWT)
+	err = store.Merge(pack)
+	require_Error(t, err)
+	gotGood, err := store.load(accGoodID)
+	require_NoError(t, err)
+	require_Equal(t, gotGood, goodJWT)
+	_, err = store.load(accBadID)
+	require_Error(t, err)
 }

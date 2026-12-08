@@ -132,7 +132,7 @@ func TestAsyncInfoWithSmallerMaxPayload(t *testing.T) {
 	const testMaxPayload = 522
 
 	okp, _ := nkeys.FromSeed(oSeed)
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
 	apub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(apub)
 	nac.Limits.Payload = testMaxPayload

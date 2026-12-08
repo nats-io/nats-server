@@ -16,6 +16,7 @@ package server
 import (
 	"bufio"
 	"bytes"
+	"crypto/fips140"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -25,6 +26,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -559,7 +561,7 @@ func TestAuthCalloutMQTTJwtPassedInConnectOptions(t *testing.T) {
 		}
 	`, storeDir)
 
-	ukp, err := nkeys.CreateUser()
+	ukp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	upub, err := ukp.PublicKey()
 	require_NoError(t, err)
@@ -1253,7 +1255,7 @@ func TestAuthCalloutVerifiedUserCalloutsWithSig(t *testing.T) {
 // For creating the authorized users in operator mode.
 func createAuthServiceUser(t *testing.T, accKp nkeys.KeyPair) (pub, creds string) {
 	t.Helper()
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, accKp.Algorithm())
 	seed, _ := ukp.Seed()
 	upub, _ := ukp.PublicKey()
 	uclaim := newJWTTestUserClaims()
@@ -1277,7 +1279,7 @@ func createBasicAccountLeaf(t *testing.T, accKp nkeys.KeyPair) (creds string) {
 
 func createBasicAccountBearer(t *testing.T, accKp nkeys.KeyPair) string {
 	t.Helper()
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, accKp.Algorithm())
 	upub, _ := ukp.PublicKey()
 	uclaim := newJWTTestUserClaims()
 	uclaim.Name = "default_sentinel"
@@ -1297,7 +1299,7 @@ func createBasicAccountBearer(t *testing.T, accKp nkeys.KeyPair) string {
 
 func createBasicAccount(t *testing.T, name string, accKp nkeys.KeyPair, addDeny bool) (creds string) {
 	t.Helper()
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, accKp.Algorithm())
 	seed, _ := ukp.Seed()
 	upub, _ := ukp.PublicKey()
 	uclaim := newJWTTestUserClaims()
@@ -1318,7 +1320,7 @@ func createBasicAccount(t *testing.T, name string, accKp nkeys.KeyPair, addDeny 
 
 func createScopedUser(t *testing.T, accKp nkeys.KeyPair, sk nkeys.KeyPair) (creds string) {
 	t.Helper()
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, sk.Algorithm())
 	seed, _ := ukp.Seed()
 	upub, _ := ukp.PublicKey()
 	uclaim := newJWTTestUserClaims()
@@ -2092,6 +2094,7 @@ func TestAuthCalloutEncryptionUnavailable(t *testing.T) {
 			opts := &Options{}
 			if operator {
 				s.trustedKeys = []string{ojwt}
+				s.operatorMode.Store(true)
 				acc.extAuth = &jwt.ExternalAuthorization{XKey: curvePublic}
 			} else {
 				opts.AuthCallout = &AuthCallout{XKey: curvePublic}
@@ -2712,7 +2715,7 @@ func TestAuthCalloutOperatorModeAuthUserNkeyInjectionDoesNotSkipCallout(t *testi
 	defer ac.Cleanup()
 
 	// An ordinary user in the AUTH account, which must go through the callout.
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 	upubOrdinary, _ := ukp.PublicKey()
 	uclaim := newJWTTestUserClaims()
 	uclaim.Name = "ordinary"
@@ -3152,7 +3155,7 @@ func TestAuthCalloutBadUser(t *testing.T) {
 
 	handler := func(m *nats.Msg) {
 		_, si, _, _, _ := decodeAuthRequest(t, m.Data)
-		kp, err := nkeys.CreateUser()
+		kp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 		require_NoError(t, err)
 		upk, err := kp.PublicKey()
 		require_NoError(t, err)
@@ -4433,7 +4436,7 @@ func TestAuthCalloutLeafNodeOperatorModeMismatchedCreds(t *testing.T) {
 	ukp1, _ := nkeys.CreateUser()
 	seed1, _ := ukp1.Seed()
 
-	ukp2, _ := nkeys.CreateUser()
+	ukp2, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, ckp.Algorithm())
 	upub2, _ := ukp2.PublicKey()
 
 	// Create JWT for user2 but pair with seed from user1.
@@ -5273,4 +5276,276 @@ func (lingerDialer) Dial(network, address string) (net.Conn, error) {
 		tc.SetLinger(0)
 	}
 	return c, nil
+}
+
+func TestAuthCalloutPQDualXKeyAndCutover(t *testing.T) {
+	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPQPub, _ := opPQ.PublicKey()
+	sysKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	sysPub, _ := sysKP.PublicKey()
+	sysID, _ := sysKP.ID()
+	oc := jwt.NewOperatorClaims(opPQPub)
+	oc.Name = "OP-CALLOUT"
+	oc.SystemAccount = sysID
+	_, err = oc.Encode(opPQ)
+	require_NoError(t, err)
+	sysAC := jwt.NewAccountClaims(sysPub)
+	sysAC.Name = "SYS"
+	sysJWT, err := sysAC.Encode(opPQ)
+	require_NoError(t, err)
+
+	// Migrated callout account: immutable sub = A_old, PQ principal = P1, A_old temporarily in SigningKeys, plus PQ SK & scoped SK.
+	accOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	accOldPub, _ := accOld.PublicKey()
+	accP1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accP1Pub, _ := accP1.PublicKey()
+	accSK, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accSKPub, _ := accSK.PublicKey()
+	accScopedSK, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accScopedSKPub, _ := accScopedSK.PublicKey()
+
+	// Auth service users: one classical Ed25519 + one PQ ML-DSA-44.
+	svcEd, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	svcEdPub, _ := svcEd.PublicKey()
+	svcEdSeed, _ := svcEd.Seed()
+	svcPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	svcPQPub, _ := svcPQ.PublicKey()
+	svcPQID, _ := svcPQ.ID()
+	svcPQSeed, _ := svcPQ.Seed()
+
+	// Sentinel user for unauthenticated clients to trigger callout.
+	sentKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	sentPub, _ := sentKP.PublicKey()
+	sentUC := jwt.NewUserClaims(sentPub)
+	sentUC.BearerToken = true
+	sentUC.IssuerAccount = accOldPub
+	sentJWT, err := sentUC.Encode(accSK)
+	require_NoError(t, err)
+
+	xwingKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteCurve, nkeys.AlgXWingMLDSA44)
+	require_NoError(t, err)
+	xwingPub, _ := xwingKP.PublicKey()
+
+	buildAccJWT := func(authUsers []string, xkey string, strict bool) string {
+		ac := jwt.NewAccountClaims(accOldPub)
+		ac.Name = "CALLOUT"
+		ac.PublicKey = accP1Pub
+		ac.StrictSigningKeyUsage = strict
+		ac.SigningKeys.Add(accSKPub)
+		if !strict {
+			ac.SigningKeys.Add(accOldPub)
+		}
+		us := jwt.NewUserScope()
+		us.Key = accScopedSKPub
+		us.Role = "scoped"
+		ac.SigningKeys.AddScopedSigner(us)
+		ac.Authorization.AuthUsers.Add(authUsers...)
+		ac.Authorization.AllowedAccounts.Add(accOldPub)
+		ac.Authorization.XKey = xkey
+		tok, err := ac.Encode(opPQ)
+		require_NoError(t, err)
+		return tok
+	}
+
+	mr := &MemAccResolver{}
+	require_NoError(t, mr.Store(sysID, sysJWT))
+	// Phase A (rolling upgrade): mixed classical + PQ auth_users, no X-Wing XKey -> outbound stays Ed25519!
+	require_NoError(t, mr.Store(accOldPub, buildAccJWT([]string{svcEdPub, svcPQID}, "", false)))
+
+	opts := DefaultOptions()
+	opts.Port = -1
+	opts.TrustedOperators = []*jwt.OperatorClaims{oc}
+	opts.AccountResolver = mr
+	opts.DefaultSentinel = sentJWT
+	s := RunServer(opts)
+	defer s.Shutdown()
+
+	// Connect PQ auth service user.
+	svcUC := jwt.NewUserClaims(svcPQPub)
+	svcUC.IssuerAccount = accOldPub
+	svcJWT, err := svcUC.Encode(accSK)
+	require_NoError(t, err)
+	svcCreds, err := jwt.FormatUserConfigWithKey(svcJWT, svcPQSeed, accSKPub)
+	require_NoError(t, err)
+	svcCredsFile := filepath.Join(t.TempDir(), "svc.creds")
+	require_NoError(t, os.WriteFile(svcCredsFile, svcCreds, 0600))
+	_ = svcEdSeed
+
+	ncSvc, err := nats.Connect(s.ClientURL(), nats.UserCredentials(svcCredsFile))
+	require_NoError(t, err)
+	defer ncSvc.Close()
+
+	var (
+		mu             sync.Mutex
+		lastReqAlg     string
+		lastReqSubj    string
+		respSigner     nkeys.KeyPair = accP1
+		respIssAccount string        = accOldPub
+		useXWing       bool
+	)
+
+	_, err = ncSvc.Subscribe("$SYS.REQ.USER.AUTH", func(m *nats.Msg) {
+		mu.Lock()
+		signer := respSigner
+		issAcc := respIssAccount
+		decrypt := useXWing
+		mu.Unlock()
+
+		payload := m.Data
+		srvXKey := m.Header.Get("Nats-Server-Xkey")
+		if decrypt && srvXKey != "" {
+			var derr error
+			payload, derr = xwingKP.Open(payload, srvXKey)
+			if derr != nil {
+				t.Errorf("xwing open failed: %v", derr)
+				return
+			}
+		}
+		ut, perr := jwt.ParseUnverified(string(payload))
+		if perr != nil {
+			t.Errorf("parse req failed: %v", perr)
+			return
+		}
+		rc, derr := jwt.DecodeAuthorizationRequestClaims(string(payload))
+		if derr != nil {
+			t.Errorf("decode req failed: %v", derr)
+			return
+		}
+		mu.Lock()
+		lastReqAlg = ut.Algorithm()
+		lastReqSubj = rc.Subject
+		mu.Unlock()
+
+		uc := jwt.NewUserClaims(rc.UserNkey)
+		uc.IssuerAccount = accOldPub
+		uJWT, err := uc.Encode(accSK)
+		if err != nil {
+			t.Errorf("encode user failed: %v", err)
+			return
+		}
+		resp := jwt.NewAuthorizationResponseClaims(rc.UserNkey)
+		resp.Audience = rc.Server.ID
+		resp.IssuerAccount = issAcc
+		resp.Jwt = uJWT
+		respTok, err := resp.Encode(signer)
+		if err != nil {
+			t.Errorf("encode resp failed: %v", err)
+			return
+		}
+		out := []byte(respTok)
+		if decrypt && srvXKey != "" {
+			out, err = xwingKP.Seal(out, srvXKey)
+			if err != nil {
+				t.Errorf("xwing seal failed: %v", err)
+				return
+			}
+		}
+		_ = m.Respond(out)
+	})
+	require_NoError(t, err)
+	require_NoError(t, ncSvc.Flush())
+
+	// Phase A: outbound request is Ed25519 (subject = A_old), inbound accepts ML-DSA response signed by P1!
+	nc1, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+	require_NoError(t, err)
+	nc1.Close()
+	mu.Lock()
+	require_Equal(t, lastReqAlg, jwt.AlgorithmNkey)
+	require_Equal(t, lastReqSubj, accOldPub)
+	mu.Unlock()
+
+	// Phase A2: inbound also accepts classical Ed25519 response signed by A_old (while in SigningKeys).
+	mu.Lock()
+	respSigner = accOld
+	respIssAccount = ""
+	mu.Unlock()
+	nc2, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+	require_NoError(t, err)
+	nc2.Close()
+
+	// Guardrail 1: outer response signed by P1 WITHOUT IssuerAccount = A_old MUST be rejected!
+	mu.Lock()
+	respSigner = accP1
+	respIssAccount = ""
+	mu.Unlock()
+	if ncBad, err := nats.Connect(s.ClientURL(), nats.NoReconnect()); err == nil {
+		ncBad.Close()
+		t.Fatalf("expected P1 auth response without IssuerAccount to fail")
+	}
+
+	// Guardrail 1: outer response signed by a scoped UserScope signing key MUST be rejected!
+	mu.Lock()
+	respSigner = accScopedSK
+	respIssAccount = accOldPub
+	mu.Unlock()
+	if ncBad, err := nats.Connect(s.ClientURL(), nats.NoReconnect()); err == nil {
+		ncBad.Close()
+		t.Fatalf("expected scoped UserScope signing key auth response to fail")
+	}
+
+	// Phase B: remove classical Ed25519 auth_user (all AuthUsers now PQ) -> outbound automatically cuts over to ML-DSA!
+	acc, err := s.LookupAccount(accOldPub)
+	require_NoError(t, err)
+	allPQJWT := buildAccJWT([]string{svcPQID}, "", false)
+	require_NoError(t, mr.Store(accOldPub, allPQJWT))
+	require_NoError(t, s.updateAccountWithClaimJWT(acc, allPQJWT))
+
+	mu.Lock()
+	respSigner = accSK
+	respIssAccount = accOldPub
+	mu.Unlock()
+	nc3, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+	require_NoError(t, err)
+	nc3.Close()
+	mu.Lock()
+	require_Equal(t, lastReqAlg, jwt.AlgorithmMLDSA44)
+	require_Equal(t, lastReqSubj, accOldPub)
+	mu.Unlock()
+
+	// Phase C: mixed AuthUsers + X-Wing XKey -> outbound cuts over to ML-DSA + X-Wing encryption!
+	// (X-Wing uses X25519+ChaCha20 internally, so server xkeys are disabled under strict FIPS 140-3.)
+	if !fips140.Enabled() {
+		xwingJWT := buildAccJWT([]string{svcEdPub, svcPQID}, xwingPub, false)
+		require_NoError(t, mr.Store(accOldPub, xwingJWT))
+		require_NoError(t, s.updateAccountWithClaimJWT(acc, xwingJWT))
+
+		mu.Lock()
+		useXWing = true
+		respSigner = accSK
+		respIssAccount = accOldPub
+		mu.Unlock()
+		nc4, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+		require_NoError(t, err)
+		nc4.Close()
+		mu.Lock()
+		require_Equal(t, lastReqAlg, jwt.AlgorithmMLDSA44)
+		require_Equal(t, lastReqSubj, accOldPub)
+		mu.Unlock()
+	}
+
+	// Phase D: Account.StrictSigningKeyUsage = true rejects outer response signed by P1, allows SK!
+	strictXKey := xwingPub
+	if fips140.Enabled() {
+		strictXKey = ""
+	}
+	strictJWT := buildAccJWT([]string{svcPQID}, strictXKey, true)
+	require_NoError(t, mr.Store(accOldPub, strictJWT))
+	require_NoError(t, s.updateAccountWithClaimJWT(acc, strictJWT))
+
+	mu.Lock()
+	respSigner = accP1
+	respIssAccount = accOldPub
+	mu.Unlock()
+	if ncStrictBad, err := nats.Connect(s.ClientURL(), nats.NoReconnect()); err == nil {
+		ncStrictBad.Close()
+		t.Fatalf("expected P1 auth response to be rejected under Account.StrictSigningKeyUsage")
+	}
+	mu.Lock()
+	respSigner = accSK
+	respIssAccount = accOldPub
+	mu.Unlock()
+	nc5, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+	require_NoError(t, err)
+	nc5.Close()
 }
