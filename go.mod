@@ -1,8 +1,8 @@
 module github.com/nats-io/nats-server/v2
 
-go 1.26.0
+go 1.27.0
 
-toolchain go1.26.11
+toolchain go1.27.4
 
 require (
 	github.com/antithesishq/antithesis-sdk-go v0.9.0-default-no-op
