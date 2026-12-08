@@ -9476,6 +9476,72 @@ func TestJWTPQAllowedAlgorithmsEnforcement(t *testing.T) {
 	require_Contains(t, err.Error(), "disallowed JWT algorithm")
 }
 
+func TestJWTPQExpiredOperatorRejected(t *testing.T) {
+	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+
+	ocExpired := jwt.NewOperatorClaims(opPub)
+	ocExpired.Name = "OP-EXPIRED"
+	ocExpired.Expires = time.Now().Add(-time.Minute).Unix()
+	_, err = ocExpired.Encode(opKP)
+	require_NoError(t, err)
+
+	opts := DefaultOptions()
+	opts.Port = -1
+	opts.TrustedOperators = []*jwt.OperatorClaims{ocExpired}
+	opts.AccountResolver = &MemAccResolver{}
+	_, err = NewServer(opts)
+	require_Error(t, err)
+
+	ocShort := jwt.NewOperatorClaims(opPub)
+	ocShort.Name = "OP-SHORT"
+	ocShort.Expires = time.Now().Add(2 * time.Second).Unix()
+	_, err = ocShort.Encode(opKP)
+	require_NoError(t, err)
+
+	accKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	accPub, _ := accKP.PublicKey()
+	accID, _ := accKP.ID()
+	ajwt, err := jwt.NewAccountClaims(accPub).Encode(opKP)
+	require_NoError(t, err)
+
+	uKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	uPub, _ := uKP.PublicKey()
+	ujwt, err := jwt.NewUserClaims(uPub).Encode(accKP)
+	require_NoError(t, err)
+
+	mr := &MemAccResolver{}
+	require_NoError(t, mr.Store(accID, ajwt))
+
+	opts2 := DefaultOptions()
+	opts2.Port = -1
+	opts2.TrustedOperators = []*jwt.OperatorClaims{ocShort}
+	opts2.AccountResolver = mr
+	s := RunServer(opts2)
+	defer s.Shutdown()
+
+	conn1, _, line1 := pqConnectRaw(t, s, ujwt, uKP)
+	require_True(t, conn1 != nil)
+	conn1.Close()
+	require_True(t, strings.HasPrefix(line1, "+OK"))
+
+	checkFor(t, 5*time.Second, 100*time.Millisecond, func() error {
+		if s.isTrustedIssuer(ocShort.Subject) {
+			return fmt.Errorf("operator still trusted")
+		}
+		return nil
+	})
+
+	conn2, _, line2 := pqConnectRaw(t, s, ujwt, uKP)
+	if conn2 != nil {
+		conn2.Close()
+	}
+	require_Contains(t, line2, "Authorization Violation")
+}
+
 func TestJWTPQCrossAccountActivation(t *testing.T) {
 	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
@@ -10342,4 +10408,109 @@ func TestJWTPQ2NonceDomainSeparation(t *testing.T) {
 	defer sNKLeaf.Shutdown()
 	checkLeafNodeConnectedCount(t, sNK, 1)
 	_ = uSeed
+}
+
+func TestJWTPQOperatorIdentityAndExpiryRenewal(t *testing.T) {
+	t.Run("ClassicalOperatorKeepsEd25519ServerID", func(t *testing.T) {
+		opEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+		require_NoError(t, err)
+		opEdPub, _ := opEd.PublicKey()
+		opEdSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+		require_NoError(t, err)
+		opEdSKPub, _ := opEdSK.PublicKey()
+
+		oc := jwt.NewOperatorClaims(opEdPub)
+		oc.Name = "OP-CLASSICAL"
+		oc.SigningKeys.Add(opEdSKPub)
+		_, err = oc.Encode(opEd)
+		require_NoError(t, err)
+
+		opts := DefaultOptions()
+		opts.Port = -1
+		opts.TrustedOperators = []*jwt.OperatorClaims{oc}
+		opts.AccountResolver = &MemAccResolver{}
+		s := RunServer(opts)
+		defer s.Shutdown()
+
+		require_Equal(t, s.kp.Algorithm(), nkeys.AlgEd25519)
+		require_Equal(t, s.legacyPub, s.ID())
+	})
+
+	t.Run("ExpiredOperatorLogsErrAndRenewsOnReload", func(t *testing.T) {
+		opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+		require_NoError(t, err)
+		opPub, _ := opKP.PublicKey()
+
+		accKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+		require_NoError(t, err)
+		accPub, _ := accKP.PublicKey()
+		accID, _ := accKP.ID()
+		ac := jwt.NewAccountClaims(accPub)
+		ac.Name = "APP"
+		ajwt, err := ac.Encode(opKP)
+		require_NoError(t, err)
+
+		uKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+		require_NoError(t, err)
+		uPub, _ := uKP.PublicKey()
+		ujwt, err := jwt.NewUserClaims(uPub).Encode(accKP)
+		require_NoError(t, err)
+
+		ocShort := jwt.NewOperatorClaims(opPub)
+		ocShort.Name = "OP-EXP"
+		ocShort.Expires = time.Now().UTC().Add(1 * time.Second).Unix()
+		ojwtShort, err := ocShort.Encode(opKP)
+		require_NoError(t, err)
+
+		renderConf := func(ojwt string) []byte {
+			return fmt.Appendf(nil, `
+				port: -1
+				operator: %s
+				resolver: MEMORY
+				resolver_preload: {
+					%s: %s
+				}
+			`, ojwt, accID, ajwt)
+		}
+		conf := createConfFile(t, renderConf(ojwtShort))
+		defer removeFile(t, conf)
+
+		s, _ := RunServerWithConfig(conf)
+		defer s.Shutdown()
+
+		capture := &captureErrorLogger{errCh: make(chan string, 16)}
+		s.SetLogger(capture, false, false)
+
+		// Wait until operator expires; login must fail AND log a clear ERR.
+		checkFor(t, 4*time.Second, 150*time.Millisecond, func() error {
+			conn, _, line := pqConnectRaw(t, s, ujwt, uKP)
+			if conn != nil {
+				conn.Close()
+			}
+			if !strings.Contains(line, "Authorization Violation") {
+				return fmt.Errorf("expected rejection after operator expiry, got %q", line)
+			}
+			return nil
+		})
+		select {
+		case msg := <-capture.errCh:
+			require_Contains(t, msg, "JWT expired")
+		case <-time.After(time.Second):
+			t.Fatalf("expected ERR log mentioning expired operator JWT")
+		}
+
+		// Renew operator JWT and reload without restart -> auth immediately recovers!
+		ocRenewed := jwt.NewOperatorClaims(opPub)
+		ocRenewed.Name = "OP-EXP"
+		ocRenewed.Expires = time.Now().UTC().Add(time.Hour).Unix()
+		ojwtRenewed, err := ocRenewed.Encode(opKP)
+		require_NoError(t, err)
+		require_NoError(t, os.WriteFile(conf, renderConf(ojwtRenewed), 0600))
+		require_NoError(t, s.Reload())
+
+		conn, _, line := pqConnectRaw(t, s, ujwt, uKP)
+		require_True(t, conn != nil)
+		conn.Close()
+		require_True(t, strings.HasPrefix(line, "+OK"))
+	})
 }

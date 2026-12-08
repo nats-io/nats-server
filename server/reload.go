@@ -859,6 +859,7 @@ func (t *trustedOperatorsOption) Apply(server *Server) {
 		server.Errorf("Reloaded: failed to process trusted operator keys")
 		return
 	}
+	server.lastOpExpErr.Store(0)
 	server.mu.Unlock()
 	server.Noticef("Reloaded: trusted operators")
 }

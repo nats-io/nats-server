@@ -277,6 +277,11 @@ func validateTrustedOperators(o *Options) error {
 	}
 	srvMajor, srvMinor, srvUpdate, _ := versionComponents(VERSION)
 	for _, opc := range o.TrustedOperators {
+		vr := jwt.CreateValidationResults()
+		opc.Validate(vr)
+		if vr.IsBlocking(true) {
+			return fmt.Errorf("operator %s is not valid: %v", opc.Subject, vr.Issues[0])
+		}
 		if _, ok := allowedKeyAlgs[nkeys.Algorithm(opc.Issuer)]; !ok {
 			return fmt.Errorf("operator %s uses disallowed algorithm %q", opc.Subject, nkeys.Algorithm(opc.Issuer))
 		}

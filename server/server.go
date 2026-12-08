@@ -205,6 +205,7 @@ type Server struct {
 	tmpAccounts         sync.Map // Temporarily stores accounts that are being built
 	activeAccounts      int32
 	accResolver         AccountResolver
+	lastOpExpErr        atomic.Int64 // Unix seconds of last expired/not-yet-valid operator error log
 	clients             map[uint64]*client
 	routes              map[string][]*client
 	remoteRoutePoolSize map[string]int                // Map for remote's configure route pool size
@@ -1853,8 +1854,21 @@ func (s *Server) ActivePeers() (peers []string) {
 
 type trustedOperatorKey struct {
 	pubKey    string
+	opSubject string
 	opSubjAlg nkeys.Alg
 	opJWTAlg  string
+	notBefore int64
+	expires   int64
+}
+
+func (k trustedOperatorKey) isActive(now int64) bool {
+	if k.notBefore > 0 && k.notBefore > now {
+		return false
+	}
+	if k.expires > 0 && now >= k.expires {
+		return false
+	}
+	return true
 }
 
 type allowedAlgsPolicy struct {
@@ -1972,13 +1986,21 @@ func (s *Server) authCalloutSigner(classical bool) (nkeys.KeyPair, string, error
 	return nil, _EMPTY_, fmt.Errorf("no post-quantum server signing key algorithm is permitted by allowed_algorithms")
 }
 
+const operatorExpiryErrInterval = int64(time.Minute / time.Second)
+
 func (s *Server) resolveOperatorKeyLocked(issuerID string) (string, bool) {
 	if issuerID == _EMPTY_ {
 		return _EMPTY_, false
 	}
+	now := time.Now().UTC().Unix()
+	var inactiveEntry *trustedOperatorKey
 	if entries, ok := s.trustedKeyMap[issuerID]; ok && len(entries) > 0 {
 		for i := range entries {
 			e := &entries[i]
+			if !e.isActive(now) {
+				inactiveEntry = e
+				continue
+			}
 			if !s.isKeyAlgorithmAllowed(nkeys.Algorithm(e.pubKey)) {
 				continue
 			}
@@ -1997,6 +2019,24 @@ func (s *Server) resolveOperatorKeyLocked(issuerID string) (string, bool) {
 			}
 		}
 	}
+	if inactiveEntry != nil {
+		for {
+			last := s.lastOpExpErr.Load()
+			if last > 0 && now-last < operatorExpiryErrInterval {
+				break
+			}
+			if s.lastOpExpErr.CompareAndSwap(last, now) {
+				if inactiveEntry.expires > 0 && now >= inactiveEntry.expires {
+					s.Errorf("Trusted operator %q JWT expired at %s; reload a renewed operator JWT to recover",
+						inactiveEntry.opSubject, time.Unix(inactiveEntry.expires, 0).UTC().Format(time.RFC3339))
+				} else if inactiveEntry.notBefore > 0 && inactiveEntry.notBefore > now {
+					s.Errorf("Trusted operator %q JWT is not valid before %s",
+						inactiveEntry.opSubject, time.Unix(inactiveEntry.notBefore, 0).UTC().Format(time.RFC3339))
+				}
+				break
+			}
+		}
+	}
 	return _EMPTY_, false
 }
 
@@ -2006,7 +2046,7 @@ func (s *Server) resolveOperatorKey(issuerID string) (string, bool) {
 	return s.resolveOperatorKeyLocked(issuerID)
 }
 
-func (s *Server) addTrustedKeyEntryLocked(pubKey string, opSubjAlg nkeys.Alg, opJWTAlg string) {
+func (s *Server) addTrustedKeyEntryLocked(pubKey, opSubject string, opSubjAlg nkeys.Alg, opJWTAlg string, notBefore, expires int64) {
 	if pubKey == _EMPTY_ {
 		return
 	}
@@ -2016,8 +2056,11 @@ func (s *Server) addTrustedKeyEntryLocked(pubKey string, opSubjAlg nkeys.Alg, op
 	}
 	s.trustedKeyMap[id] = append(s.trustedKeyMap[id], trustedOperatorKey{
 		pubKey:    pubKey,
+		opSubject: opSubject,
 		opSubjAlg: opSubjAlg,
 		opJWTAlg:  opJWTAlg,
+		notBefore: notBefore,
+		expires:   expires,
 	})
 }
 
@@ -2074,15 +2117,19 @@ func (s *Server) processTrustedKeys() bool {
 						opJWTAlg = ut.Algorithm()
 					}
 				}
+				if claim.Expires > 0 {
+					s.Warnf("Trusted operator %q (%s) has an expiration at %s; renew and reload before expiry to avoid authentication outage",
+						claim.Name, claim.Subject, time.Unix(claim.Expires, 0).UTC().Format(time.RFC3339))
+				}
 				if !claim.StrictSigningKeyUsage {
 					pub := claim.SubjectPublicKey()
 					if pub == _EMPTY_ {
 						pub = claim.Subject
 					}
-					s.addTrustedKeyEntryLocked(pub, opSubjAlg, opJWTAlg)
+					s.addTrustedKeyEntryLocked(pub, claim.Subject, opSubjAlg, opJWTAlg, claim.NotBefore, claim.Expires)
 				}
 				for _, key := range claim.SigningKeys {
-					s.addTrustedKeyEntryLocked(key, opSubjAlg, opJWTAlg)
+					s.addTrustedKeyEntryLocked(key, claim.Subject, opSubjAlg, opJWTAlg, claim.NotBefore, claim.Expires)
 					if claim.StrictSigningKeyUsage {
 						s.strictSigningKeyUsage[canonicalKeyID(key)] = struct{}{}
 					}
@@ -2090,7 +2137,7 @@ func (s *Server) processTrustedKeys() bool {
 			}
 		} else {
 			for _, key := range s.trustedKeys {
-				s.addTrustedKeyEntryLocked(key, nkeys.AlgUnknown, _EMPTY_)
+				s.addTrustedKeyEntryLocked(key, _EMPTY_, nkeys.AlgUnknown, _EMPTY_, 0, 0)
 			}
 		}
 	}
@@ -2128,7 +2175,7 @@ func (s *Server) initStampedTrustedKeys() bool {
 	}
 	s.trustedKeys = tks
 	for _, key := range s.trustedKeys {
-		s.addTrustedKeyEntryLocked(key, nkeys.AlgUnknown, _EMPTY_)
+		s.addTrustedKeyEntryLocked(key, _EMPTY_, nkeys.AlgUnknown, _EMPTY_, 0, 0)
 	}
 	return true
 }
