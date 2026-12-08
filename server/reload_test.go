@@ -8595,3 +8595,164 @@ func TestReloadPQAllowedAlgorithmsParentChainAndProxyKey(t *testing.T) {
 		}
 	}
 }
+
+func TestReloadPQ2AuditRegressions(t *testing.T) {
+	// 1. Enabling Operator.StrictSigningKeyUsage on SIGHUP reload recomputes cached
+	//    account signers and immediately evicts live principal-signed clients!
+	opPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opPQPub, _ := opPQ.PublicKey()
+	opSK, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opSKPub, _ := opSK.PublicKey()
+	accKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accPub, _ := accKP.PublicKey()
+	accID, _ := accKP.ID()
+	accSK, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accSKPub, _ := accSK.PublicKey()
+	sysKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	sysPub, _ := sysKP.PublicKey()
+	sysID, _ := sysKP.ID()
+
+	op1 := jwt.NewOperatorClaims(opPQPub)
+	op1.Name = "OP"
+	op1.SystemAccount = sysID
+	op1.SigningKeys.Add(opSKPub)
+	op1JWT, err := op1.Encode(opPQ)
+	require_NoError(t, err)
+
+	sysAC := jwt.NewAccountClaims(sysPub)
+	sysAC.Name = "SYS"
+	sysJWT, err := sysAC.Encode(opSK)
+	require_NoError(t, err)
+
+	ac := jwt.NewAccountClaims(accPub)
+	ac.Name = "ACC"
+	ac.SigningKeys.Add(accSKPub)
+
+	// Migrated classical->PQ account to also test MEM resolver downgrade ratchet on reload!
+	accOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	accOldPub, _ := accOld.PublicKey()
+	accP1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accP1Pub, _ := accP1.PublicKey()
+	migSK, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	migSKPub, _ := migSK.PublicKey()
+	migAC := jwt.NewAccountClaims(accOldPub)
+	migAC.Name = "MIG"
+	migAC.PublicKey = accP1Pub
+	migAC.SigningKeys.Add(accOldPub, migSKPub)
+	migAC.Exports.Add(&jwt.Export{Name: "ed-stream", Subject: "ed.>", Type: jwt.Stream, TokenReq: true})
+	migJWT, err := migAC.Encode(opSK)
+	require_NoError(t, err)
+
+	// Importing account with an Ed25519-signed activation for migAC's stream (to test allowed_algorithms reload!).
+	edAct := jwt.NewActivationClaims(accID)
+	edAct.ImportSubject = "ed.>"
+	edAct.ImportType = jwt.Stream
+	edActJWT, err := edAct.Encode(accOld)
+	require_NoError(t, err)
+	ac.Imports.Add(&jwt.Import{Name: "ed-imp", Subject: "ed.>", Account: accOldPub, Type: jwt.Stream, Token: edActJWT})
+	acJWT, err := ac.Encode(opSK)
+	require_NoError(t, err)
+
+	confDir := t.TempDir()
+	confFile := filepath.Join(confDir, "srv.conf")
+	opFile := filepath.Join(confDir, "op.jwt")
+	require_NoError(t, os.WriteFile(opFile, []byte(op1JWT), 0600))
+
+	render := func(migPreload, algsLine string) string {
+		return fmt.Sprintf(`
+			port: -1
+			operator: %q
+			system_account: %q
+			%s
+			resolver: MEMORY
+			resolver_preload: {
+				%s: %s
+				%s: %s
+				%s: %s
+			}
+		`, opFile, sysID, algsLine, sysID, sysJWT, accID, acJWT, accOldPub, migPreload)
+	}
+	require_NoError(t, os.WriteFile(confFile, []byte(render(migJWT, "")), 0600))
+
+	s, _ := RunServerWithConfig(confFile)
+	defer s.Shutdown()
+
+	credIdx := 0
+	makeCreds := func(signer nkeys.KeyPair, signerPub, issAcc string) string {
+		credIdx++
+		ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+		upub, _ := ukp.PublicKey()
+		useed, _ := ukp.Seed()
+		uc := jwt.NewUserClaims(upub)
+		uc.IssuerAccount = issAcc
+		ujwt, err := uc.Encode(signer)
+		require_NoError(t, err)
+		creds, err := jwt.FormatUserConfigWithKey(ujwt, useed, signerPub)
+		require_NoError(t, err)
+		f := filepath.Join(confDir, fmt.Sprintf("u-%d.creds", credIdx))
+		require_NoError(t, os.WriteFile(f, creds, 0600))
+		return f
+	}
+
+	ncPrincipal, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, makeCreds(accKP, accPub, "")), nats.NoReconnect())
+	require_NoError(t, err)
+	defer ncPrincipal.Close()
+
+	ncSK, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, makeCreds(accSK, accSKPub, accID)), nats.NoReconnect())
+	require_NoError(t, err)
+	defer ncSK.Close()
+
+	ncMig, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, makeCreds(migSK, migSKPub, accOldPub)), nats.NoReconnect())
+	require_NoError(t, err)
+	defer ncMig.Close()
+
+	// Verify Ed25519-activated stream import works before allowed_algorithms tightening.
+	subEd, err := ncSK.SubscribeSync("ed.msg")
+	require_NoError(t, err)
+	require_NoError(t, ncSK.Flush())
+	require_NoError(t, ncMig.Publish("ed.msg", []byte("before-tighten")))
+	m1, err := subEd.NextMsg(2 * time.Second)
+	require_NoError(t, err)
+	require_Equal(t, string(m1.Data), "before-tighten")
+
+	// Reload 1: enable Operator.StrictSigningKeyUsage = true -> ncPrincipal MUST be evicted, ncSK stays!
+	op1Strict := jwt.NewOperatorClaims(opPQPub)
+	op1Strict.Name = "OP"
+	op1Strict.SystemAccount = sysID
+	op1Strict.StrictSigningKeyUsage = true
+	op1Strict.SigningKeys.Add(opSKPub)
+	op1StrictJWT, err := op1Strict.Encode(opPQ)
+	require_NoError(t, err)
+	require_NoError(t, os.WriteFile(opFile, []byte(op1StrictJWT), 0600))
+	require_NoError(t, s.Reload())
+
+	checkFor(t, 2*time.Second, 25*time.Millisecond, func() error {
+		if ncPrincipal.IsConnected() {
+			return errors.New("principal client still connected after Operator.StrictSigningKeyUsage reload")
+		}
+		return nil
+	})
+	require_True(t, ncSK.IsConnected())
+
+	// Reload 2: tighten allowed_algorithms to PQ-only AND attempt classical downgrade of migAC in resolver_preload!
+	// - Ed25519-activated stream import MUST stop delivering immediately!
+	// - Downgraded migAC preload MUST NOT delete or downgrade the live PQ migAC account!
+	migDownAC := jwt.NewAccountClaims(accOldPub)
+	migDownAC.Name = "MIG"
+	migDownJWT, err := migDownAC.Encode(opSK)
+	require_NoError(t, err)
+	require_NoError(t, os.WriteFile(confFile, []byte(render(migDownJWT, `allowed_algorithms: ["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"]`)), 0600))
+	require_NoError(t, s.Reload())
+
+	// Live PQ migAC is preserved (not deleted, principalPublicKey still accP1Pub)!
+	migLive, err := s.LookupAccount(accOldPub)
+	require_NoError(t, err)
+	require_Equal(t, migLive.principalPublicKey(), accP1Pub)
+
+	// Ed25519-activated stream import no longer delivers!
+	require_NoError(t, ncMig.Publish("ed.msg", []byte("after-tighten")))
+	require_NoError(t, ncMig.Flush())
+	if m2, err := subEd.NextMsg(150 * time.Millisecond); err == nil {
+		t.Fatalf("expected Ed25519-activated import to stop after PQ-only reload, got %q", string(m2.Data))
+	}
+}

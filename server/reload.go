@@ -848,6 +848,99 @@ func (s *Server) revalidateAllTokenImports() {
 	}
 }
 
+type trustedOperatorsOption struct {
+	noopOption
+}
+
+func (t *trustedOperatorsOption) Apply(server *Server) {
+	server.mu.Lock()
+	if !server.processTrustedKeys() {
+		server.mu.Unlock()
+		server.Errorf("Reloaded: failed to process trusted operator keys")
+		return
+	}
+	server.mu.Unlock()
+	server.Noticef("Reloaded: trusted operators")
+}
+
+// enforceTrustedOperatorsAfterReload refreshes loaded accounts (strictness changes,
+// cold SYS bootstrap placeholder, issuer trust) after reloadAuthorization finishes.
+func (s *Server) enforceTrustedOperatorsAfterReload() {
+	s.mu.Lock()
+	conns := make([]*client, 0, len(s.clients)+len(s.leafs))
+	for _, c := range s.clients {
+		conns = append(conns, c)
+	}
+	for _, c := range s.leafs {
+		conns = append(conns, c)
+	}
+	var loadedAccs []*Account
+	s.accounts.Range(func(_, v any) bool {
+		acc := v.(*Account)
+		if acc != s.gacc {
+			loadedAccs = append(loadedAccs, acc)
+		}
+		return true
+	})
+	opts := s.getOpts()
+	allowColdSys := s.allowColdSysBootstrapKey(opts)
+	sysIssuer := getSystemAccountIssuer(opts.TrustedOperators, opts.SystemAccount)
+	s.mu.Unlock()
+
+	sysAcc := s.SystemAccount()
+	for _, acc := range loadedAccs {
+		acc.mu.RLock()
+		aIssuer := acc.Issuer
+		claimJWT := acc.claimJWT
+		acc.mu.RUnlock()
+		if claimJWT != _EMPTY_ {
+			if aIssuer != _EMPTY_ && s.isTrustedIssuer(aIssuer) {
+				if ac, _, err := s.verifyAccountClaims(claimJWT); err == nil && ac != nil {
+					_ = s.updateAccountClaimsWithRefresh(acc, ac, claimJWT, false)
+				}
+			}
+		} else if acc == sysAcc {
+			acc.mu.Lock()
+			if sysIssuer != _EMPTY_ {
+				acc.Issuer = sysIssuer
+			}
+			var hadKeys bool
+			var sysClients []*client
+			if !allowColdSys {
+				hadKeys = len(acc.signingKeys) > 0
+				acc.signingKeys = nil
+				acc.signingKeyPubs = nil
+				if hadKeys {
+					acc.signerGen++
+				}
+				sysClients = acc.getClientsLocked()
+			}
+			acc.mu.Unlock()
+			if hadKeys {
+				for _, c := range sysClients {
+					c.closeConnection(AuthenticationViolation)
+				}
+			}
+		}
+	}
+
+	for _, c := range conns {
+		c.mu.Lock()
+		acc := c.acc
+		c.mu.Unlock()
+		if acc == nil {
+			continue
+		}
+		acc.mu.RLock()
+		aIssuer := acc.Issuer
+		acc.mu.RUnlock()
+		if aIssuer != _EMPTY_ && !s.isTrustedIssuer(aIssuer) {
+			c.Debugf("Closing connection whose account issuer is no longer trusted after operator reload")
+			c.closeConnection(AuthenticationViolation)
+		}
+	}
+}
+
 func findOperatorRawJWT(opts *Options, subject string) string {
 	if opts == nil || subject == _EMPTY_ {
 		return _EMPTY_
@@ -861,6 +954,82 @@ func findOperatorRawJWT(opts *Options, subject string) string {
 		}
 	}
 	return _EMPTY_
+}
+
+// validateTrustedOperatorsReload checks whether a TrustedOperators reload from
+// oldOpts to newOpts is allowed. Same-subject updates require identical SystemAccount.
+// Subject changes (O_old -> O_new) are not supported on reload.
+func validateTrustedOperatorsReload(oldOpts, newOpts *Options) error {
+	oldOps := oldOpts.TrustedOperators
+	newOps := newOpts.TrustedOperators
+	if len(oldOps) == 0 || len(oldOps) != len(newOps) {
+		return errors.New("operator count changed")
+	}
+
+	oldSeen := make(map[string]struct{}, len(oldOps))
+	for _, op := range oldOps {
+		if _, dup := oldSeen[op.Subject]; dup {
+			return fmt.Errorf("duplicate operator subject %q in current config", op.Subject)
+		}
+		oldSeen[op.Subject] = struct{}{}
+	}
+	newBySubj := make(map[string]*jwt.OperatorClaims, len(newOps))
+	for _, op := range newOps {
+		if _, dup := newBySubj[op.Subject]; dup {
+			return fmt.Errorf("duplicate operator subject %q in new config", op.Subject)
+		}
+		newBySubj[op.Subject] = op
+	}
+
+	var verifyOpts []jwt.VerifyOption
+	if len(newOpts.AllowedAlgorithms) > 0 {
+		verifyOpts = []jwt.VerifyOption{jwt.WithAllowedAlgorithms(newOpts.AllowedAlgorithms...)}
+	}
+
+	var unmatchedOld []*jwt.OperatorClaims
+	matchedNew := make(map[string]struct{}, len(newOps))
+	for _, oldOp := range oldOps {
+		if newOp, ok := newBySubj[oldOp.Subject]; ok {
+			if canonicalKeyID(oldOp.SystemAccount) != canonicalKeyID(newOp.SystemAccount) {
+				return fmt.Errorf("system_account changed for operator %q", oldOp.Subject)
+			}
+			if !newOp.IsSelfSigned() {
+				return fmt.Errorf("updated operator %q must be self-signed", newOp.Subject)
+			}
+			// Verify any changed same-subject operator directly against the active operator's public key.
+			if !reflect.DeepEqual(oldOp, newOp) {
+				oldPub := oldOp.SubjectPublicKey()
+				if oldPub == _EMPTY_ {
+					return fmt.Errorf("missing active operator public key for %q", oldOp.Subject)
+				}
+				if newOp.SubjectPublicKey() != oldPub {
+					return fmt.Errorf("operator public key changed for %q without rotation", oldOp.Subject)
+				}
+				newRaw := findOperatorRawJWT(newOpts, newOp.Subject)
+				if newRaw == _EMPTY_ {
+					return fmt.Errorf("missing raw operator JWT for updated operator %q", newOp.Subject)
+				}
+				decoded, verr := jwt.DecodeWithKey(newRaw, oldPub, verifyOpts...)
+				if verr != nil {
+					return fmt.Errorf("updated operator %q failed verification against active key: %w", newOp.Subject, verr)
+				}
+				decodedOp, ok := decoded.(*jwt.OperatorClaims)
+				if !ok || !reflect.DeepEqual(decodedOp, newOp) {
+					return fmt.Errorf("updated operator %q claims do not match verified JWT", newOp.Subject)
+				}
+			}
+			matchedNew[newOp.Subject] = struct{}{}
+		} else {
+			unmatchedOld = append(unmatchedOld, oldOp)
+		}
+	}
+	if len(unmatchedOld) == 0 {
+		if len(matchedNew) != len(newOps) {
+			return errors.New("unmatched operators in new config")
+		}
+		return nil
+	}
+	return fmt.Errorf("operator subject change from %q is not supported on reload", unmatchedOld[0].Subject)
 }
 
 // maxPayloadOption implements the option interface for the `max_payload`
@@ -2096,6 +2265,11 @@ func diffOptions(s *Server, oldOpts, newOpts *Options) ([]option, error) {
 			diffOpts = append(diffOpts, &maxControlLineOption{newValue: newValue.(int32)})
 		case "maxconnectline":
 			diffOpts = append(diffOpts, &maxConnectLineOption{newValue: newValue.(int32)})
+		case "trustedoperators":
+			if err := validateTrustedOperatorsReload(oldOpts, newOpts); err != nil {
+				return nil, fmt.Errorf("%w for %s: %v", ErrConfigReloadNotSupported, field.Name, err)
+			}
+			diffOpts = append(diffOpts, &trustedOperatorsOption{})
 		case "allowedalgorithms":
 			diffOpts = append(diffOpts, &allowedAlgorithmsOption{newValue: newValue.([]string)})
 		case "maxpayload":
@@ -2411,6 +2585,7 @@ func (s *Server) applyOptions(ctx *reloadContext, opts []option) {
 		jsEnabled          = false
 		isStatszChange     = false
 		enforceAllowedAlgs = false
+		enforceTrustedOps  = false
 		co                 *clusterOption
 	)
 	for _, opt := range opts {
@@ -2418,6 +2593,8 @@ func (s *Server) applyOptions(ctx *reloadContext, opts []option) {
 		switch opt.(type) {
 		case *allowedAlgorithmsOption:
 			enforceAllowedAlgs = true
+		case *trustedOperatorsOption:
+			enforceTrustedOps = true
 		}
 		if opt.IsLoggingChange() {
 			reloadLogging = true
@@ -2454,6 +2631,9 @@ func (s *Server) applyOptions(ctx *reloadContext, opts []option) {
 	}
 	if reloadAuth {
 		s.reloadAuthorization(closeCallouts)
+	}
+	if enforceTrustedOps {
+		s.enforceTrustedOperatorsAfterReload()
 	}
 	if enforceAllowedAlgs {
 		s.enforceAllowedAlgorithmsAfterReload()
