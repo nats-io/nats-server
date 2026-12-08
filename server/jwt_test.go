@@ -9724,6 +9724,74 @@ func TestJWTPQ2AccountPrincipalStrictAndLiveEviction(t *testing.T) {
 	require_True(t, ncSK.IsConnected())
 }
 
+func TestJWTPQ2ColdSysBootstrapGuardrail(t *testing.T) {
+	sysKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	sysPub, _ := sysKP.PublicKey()
+
+	// 1. Classical Ed25519 operator (non-strict): cold SYS placeholder retains A_old in signingKeys.
+	opEd, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	opEdPub, _ := opEd.PublicKey()
+	ocEd := jwt.NewOperatorClaims(opEdPub)
+	ocEd.Name = "OP-ED"
+	ocEd.SystemAccount = sysPub
+	_, err := ocEd.Encode(opEd)
+	require_NoError(t, err)
+
+	dir1 := t.TempDir()
+	res1, err := NewDirAccResolver(dir1, 0, time.Minute, HardDelete)
+	require_NoError(t, err)
+	opts1 := DefaultOptions()
+	opts1.Port = -1
+	opts1.TrustedOperators = []*jwt.OperatorClaims{ocEd}
+	opts1.AccountResolver = res1
+	s1 := RunServer(opts1)
+	defer s1.Shutdown()
+
+	sysAcc1 := s1.SystemAccount()
+	require_True(t, sysAcc1 != nil)
+	_, ok := sysAcc1.hasIssuer(sysPub)
+	require_True(t, ok)
+
+	// 2. PQ operator (without SYS.jwt preloaded): cold SYS placeholder MUST leave signingKeys empty!
+	opPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opPQPub, _ := opPQ.PublicKey()
+	ocPQ := jwt.NewOperatorClaims(opPQPub)
+	ocPQ.Name = "OP-PQ"
+	ocPQ.SystemAccount = sysPub
+	_, err = ocPQ.Encode(opPQ)
+	require_NoError(t, err)
+
+	dir2 := t.TempDir()
+	res2, err := NewDirAccResolver(dir2, 0, time.Minute, HardDelete)
+	require_NoError(t, err)
+	opts2 := DefaultOptions()
+	opts2.Port = -1
+	opts2.TrustedOperators = []*jwt.OperatorClaims{ocPQ}
+	opts2.AccountResolver = res2
+	s2 := RunServer(opts2)
+	defer s2.Shutdown()
+
+	sysAcc2 := s2.SystemAccount()
+	require_True(t, sysAcc2 != nil)
+	_, ok = sysAcc2.hasIssuer(sysPub)
+	require_False(t, ok)
+
+	// Classical A_old user cannot connect against the cold PQ placeholder.
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	upub, _ := ukp.PublicKey()
+	useed, _ := ukp.Seed()
+	ujwt, err := jwt.NewUserClaims(upub).Encode(sysKP)
+	require_NoError(t, err)
+	creds, err := jwt.FormatUserConfig(ujwt, useed)
+	require_NoError(t, err)
+	cf := filepath.Join(t.TempDir(), "sys.creds")
+	require_NoError(t, os.WriteFile(cf, creds, 0600))
+	if nc, err := nats.Connect(s2.ClientURL(), nats.UserCredentials(cf), nats.NoReconnect()); err == nil {
+		nc.Close()
+		t.Fatalf("expected cold PQ SYS placeholder to reject legacy Ed25519 user")
+	}
+}
+
 func TestJWTPQ2DowngradeRatchetAndPQOnlyAllowedAlgs(t *testing.T) {
 	opPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	opPQPub, _ := opPQ.PublicKey()

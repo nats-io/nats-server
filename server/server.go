@@ -992,8 +992,13 @@ func NewServer(opts *Options) (*Server, error) {
 			if a == nil {
 				sac := NewAccount(opts.SystemAccount)
 				sac.Issuer = getSystemAccountIssuer(opts.TrustedOperators, opts.SystemAccount)
-				sac.signingKeys = map[string]jwt.Scope{}
-				sac.signingKeys[opts.SystemAccount] = nil
+				// Guardrail 3: keep classical-only Ed25519 operator cold SYS bootstrap
+				// backwards-compatible; for PQ operators, strict signing, or Ed25519
+				// disallowed, leave sac.signingKeys empty so cold placeholders never
+				// silently authorize A_old.
+				if s.allowColdSysBootstrapKey(opts) {
+					sac.signingKeys = map[string]jwt.Scope{opts.SystemAccount: nil}
+				}
 				s.registerAccountNoLock(sac)
 			}
 		}
@@ -1866,6 +1871,24 @@ func (s *Server) isJWTAlgorithmAllowed(alg string) bool {
 	}
 	_, ok := p.algSet[strings.ToLower(alg)]
 	return ok
+}
+
+// allowColdSysBootstrapKey implements Guardrail 3: keep classical-only Ed25519
+// cold-node SYS bootstrap backwards-compatible while leaving sac.signingKeys
+// empty for PQ operators, Operator.StrictSigningKeyUsage, or Ed25519 disallowed.
+func (s *Server) allowColdSysBootstrapKey(opts *Options) bool {
+	if opts == nil || nkeys.Algorithm(opts.SystemAccount) != nkeys.AlgEd25519 {
+		return false
+	}
+	if !s.isKeyAlgorithmAllowed(nkeys.AlgEd25519) {
+		return false
+	}
+	for _, op := range opts.TrustedOperators {
+		if op.StrictSigningKeyUsage || nkeys.Algorithm(op.Subject).IsPostQuantum() {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) resolveOperatorKeyLocked(issuerID string) (string, bool) {
