@@ -884,6 +884,12 @@ func NewServer(opts *Options) (*Server, error) {
 	if !s.processTrustedKeys() {
 		return nil, fmt.Errorf("Error processing trusted operator keys")
 	}
+	for _, rot := range opts.operatorRotationJWT {
+		if rot != _EMPTY_ {
+			s.Warnf("Operator loaded from rotation JWT; replace operator config with the standalone operator JWT")
+			break
+		}
+	}
 
 	// If we have solicited leafnodes but no clustering and no clustername.
 	// However we may need a stable clustername so use the server name.

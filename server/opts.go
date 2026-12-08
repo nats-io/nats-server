@@ -606,6 +606,7 @@ type Options struct {
 
 	// private fields for operator mode
 	operatorJWT            []string
+	operatorRotationJWT    []string
 	resolverPreloads       map[string]string
 	resolverPinnedAccounts map[string]struct{}
 
@@ -872,6 +873,12 @@ func (o *Options) Clone() *Options {
 	}
 	if len(o.AllowedAlgorithms) > 0 {
 		clone.AllowedAlgorithms = append([]string(nil), o.AllowedAlgorithms...)
+	}
+	if len(o.operatorJWT) > 0 {
+		clone.operatorJWT = append([]string(nil), o.operatorJWT...)
+	}
+	if len(o.operatorRotationJWT) > 0 {
+		clone.operatorRotationJWT = append([]string(nil), o.operatorRotationJWT...)
 	}
 	// FIXME(dlc) - clone leaf node stuff.
 	return clone
@@ -1576,14 +1583,17 @@ func (o *Options) processConfigFileLine(k string, v any, errors *[]error, warnin
 		}
 		// Assume for now these are file names, but they can also be the JWT itself inline.
 		o.TrustedOperators = make([]*jwt.OperatorClaims, 0, len(opFiles))
+		o.operatorJWT = make([]string, 0, len(opFiles))
+		o.operatorRotationJWT = make([]string, 0, len(opFiles))
 		for _, fname := range opFiles {
-			theJWT, opc, err := readOperatorJWT(fname)
+			theJWT, rotJWT, opc, err := readOperatorOrRotationJWT(fname)
 			if err != nil {
 				err := &configErr{tk, fmt.Sprintf("error parsing operator JWT: %v", err)}
 				*errors = append(*errors, err)
 				continue
 			}
 			o.operatorJWT = append(o.operatorJWT, theJWT)
+			o.operatorRotationJWT = append(o.operatorRotationJWT, rotJWT)
 			o.TrustedOperators = append(o.TrustedOperators, opc)
 		}
 		if len(o.TrustedOperators) == 1 {
