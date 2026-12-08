@@ -2287,6 +2287,7 @@ func TestJWTAccountURLResolverReturnDifferentOperator(t *testing.T) {
 	// Create Account, this account is the one returned by the resolver
 	akp, _ := nkeys.CreateAccount()
 	apub, _ := akp.PublicKey()
+	aid, _ := akp.ID()
 	nac := jwt.NewAccountClaims(apub)
 	ajwt, err := nac.Encode(op)
 	if err != nil {
@@ -2331,7 +2332,7 @@ func TestJWTAccountURLResolverReturnDifferentOperator(t *testing.T) {
 		t.Fatal("Expected connect to fail")
 	}
 	// Test if the server has the account in memory. (shouldn't)
-	if v, ok := sA.accounts.Load(apub); ok {
+	if v, ok := sA.accounts.Load(aid); ok {
 		t.Fatalf("Expected account to NOT be in memory: %v", v.(*Account))
 	}
 }

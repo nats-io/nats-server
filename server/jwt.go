@@ -28,6 +28,19 @@ import (
 // All JWTs once encoded start with this
 const jwtPrefix = "eyJ"
 
+// canonicalKeyID returns the canonical NKey ID for a full public key (56 chars for
+// Ed25519; 60/85/111 chars for ML-DSA-44/65/87), or returns pubOrID unchanged if it
+// is already an ID or invalid.
+func canonicalKeyID(pubOrID string) string {
+	if pubOrID == _EMPTY_ {
+		return _EMPTY_
+	}
+	if id, err := nkeys.IDFromPublicKey(pubOrID); err == nil {
+		return id
+	}
+	return pubOrID
+}
+
 // ReadOperatorJWT will read a jwt file for an operator claim. This can be a decorated file.
 func ReadOperatorJWT(jwtfile string) (*jwt.OperatorClaims, error) {
 	_, claim, err := readOperatorJWT(jwtfile)
@@ -105,10 +118,14 @@ func validateTrustedOperators(o *Options) error {
 		if op.SystemAccount == _EMPTY_ {
 			continue
 		}
-		if operatorSystemAccount != _EMPTY_ && op.SystemAccount != operatorSystemAccount {
+		opSysID := canonicalKeyID(op.SystemAccount)
+		if operatorSystemAccount != _EMPTY_ && opSysID != operatorSystemAccount {
 			return fmt.Errorf("system_account in operator JWTs must be identical")
 		}
-		operatorSystemAccount = op.SystemAccount
+		operatorSystemAccount = opSysID
+	}
+	if o.SystemAccount != _EMPTY_ {
+		o.SystemAccount = canonicalKeyID(o.SystemAccount)
 	}
 	if o.SystemAccount != _EMPTY_ && operatorSystemAccount != _EMPTY_ && o.SystemAccount != operatorSystemAccount {
 		return fmt.Errorf("system_account in config and operator JWT must be identical")
@@ -150,7 +167,11 @@ func validateTrustedOperators(o *Options) error {
 			o.TrustedKeys = make([]string, 0, 4)
 		}
 		if !opc.StrictSigningKeyUsage {
-			o.TrustedKeys = append(o.TrustedKeys, opc.Subject)
+			if pub := opc.SubjectPublicKey(); pub != _EMPTY_ {
+				o.TrustedKeys = append(o.TrustedKeys, pub)
+			} else {
+				o.TrustedKeys = append(o.TrustedKeys, opc.Subject)
+			}
 		}
 		o.TrustedKeys = append(o.TrustedKeys, opc.SigningKeys...)
 	}
@@ -164,7 +185,7 @@ func validateTrustedOperators(o *Options) error {
 	}
 	if len(o.resolverPinnedAccounts) > 0 {
 		for key := range o.resolverPinnedAccounts {
-			if !nkeys.IsValidPublicAccountKey(key) {
+			if !nkeys.IsValidAccountID(key) {
 				return fmt.Errorf("pinned account key %q is not a valid public account nkey", key)
 			}
 		}

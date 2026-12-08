@@ -5092,10 +5092,14 @@ func TestMonitorAccountzAccountIssuerUpdate(t *testing.T) {
 	require_NoError(t, err)
 	opk1, err := osk1.PublicKey()
 	require_NoError(t, err)
+	osk1ID, err := osk1.ID()
+	require_NoError(t, err)
 	// add a second signing key
 	osk2, err := nkeys.CreateOperator()
 	require_NoError(t, err)
 	opk2, err := osk2.PublicKey()
+	require_NoError(t, err)
+	osk2ID, err := osk2.ID()
 	require_NoError(t, err)
 	oc.SigningKeys.Add(opk1, opk2)
 	// set the system account
@@ -5152,7 +5156,7 @@ func TestMonitorAccountzAccountIssuerUpdate(t *testing.T) {
 	data := readBody(t, fmt.Sprintf("http://127.0.0.1:%d%s?acc=%s", s.MonitorAddr().Port, AccountzPath, apk))
 	var ci Accountz
 	require_NoError(t, json.Unmarshal(data, &ci))
-	require_Equal(t, ci.Account.IssuerKey, opk1)
+	require_Equal(t, ci.Account.IssuerKey, osk1ID)
 
 	// now update the account
 	aJWT, err = ac.Encode(osk2)
@@ -5176,7 +5180,7 @@ func TestMonitorAccountzAccountIssuerUpdate(t *testing.T) {
 
 	data = readBody(t, fmt.Sprintf("http://127.0.0.1:%d%s?acc=%s", s.MonitorAddr().Port, AccountzPath, apk))
 	require_NoError(t, json.Unmarshal(data, &ci))
-	require_Equal(t, ci.Account.IssuerKey, opk2)
+	require_Equal(t, ci.Account.IssuerKey, osk2ID)
 }
 
 func TestMonitorAuthorizedUsers(t *testing.T) {

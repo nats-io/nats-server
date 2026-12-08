@@ -398,7 +398,7 @@ func getSystemAccountIssuer(operators []*jwt.OperatorClaims, systemAccount strin
 	accountIssuer := func(op *jwt.OperatorClaims) string {
 		if op.StrictSigningKeyUsage {
 			if len(op.SigningKeys) > 0 {
-				return op.SigningKeys[0]
+				return canonicalKeyID(op.SigningKeys[0])
 			}
 			return _EMPTY_
 		}
@@ -1717,7 +1717,7 @@ func (s *Server) processTrustedKeys() bool {
 				continue
 			}
 			for _, key := range claim.SigningKeys {
-				s.strictSigningKeyUsage[key] = struct{}{}
+				s.strictSigningKeyUsage[canonicalKeyID(key)] = struct{}{}
 			}
 		}
 	}

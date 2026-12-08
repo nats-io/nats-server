@@ -282,14 +282,14 @@ func validateLeafNode(o *Options) error {
 			return fmt.Errorf("operator mode does not allow specifying users in leafnode config")
 		}
 		for _, r := range o.LeafNode.Remotes {
-			if !nkeys.IsValidPublicAccountKey(r.LocalAccount) {
+			if !nkeys.IsValidAccountID(r.LocalAccount) {
 				return fmt.Errorf(
 					"operator mode requires account nkeys in remotes. " +
 						"Please add an `account` key to each remote in your `leafnodes` section, to assign it to an account. " +
-						"Each account value should be a 56 character public key, starting with the letter 'A'")
+						"Each account value should be a valid account NKey ID starting with the letter 'A'")
 			}
 		}
-		if o.LeafNode.Port != 0 && o.LeafNode.Account != "" && !nkeys.IsValidPublicAccountKey(o.LeafNode.Account) {
+		if o.LeafNode.Port != 0 && o.LeafNode.Account != "" && !nkeys.IsValidAccountID(o.LeafNode.Account) {
 			return fmt.Errorf("operator mode and non account nkeys are incompatible")
 		}
 	}

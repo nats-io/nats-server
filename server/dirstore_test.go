@@ -41,25 +41,25 @@ func init() {
 
 	nkone, _ := nkeys.CreateAccount()
 	pub, _ := nkone.PublicKey()
-	one = pub
+	one, _ = nkone.ID()
 	ac := jwt.NewAccountClaims(pub)
 	jwt1, _ = ac.Encode(op)
 
 	nktwo, _ := nkeys.CreateAccount()
 	pub, _ = nktwo.PublicKey()
-	two = pub
+	two, _ = nktwo.ID()
 	ac = jwt.NewAccountClaims(pub)
 	jwt2, _ = ac.Encode(op)
 
 	nkthree, _ := nkeys.CreateAccount()
 	pub, _ = nkthree.PublicKey()
-	three = pub
+	three, _ = nkthree.ID()
 	ac = jwt.NewAccountClaims(pub)
 	jwt3, _ = ac.Encode(op)
 
 	nkfour, _ := nkeys.CreateAccount()
 	pub, _ = nkfour.PublicKey()
-	four = pub
+	four, _ = nkfour.ID()
 	ac = jwt.NewAccountClaims(pub)
 	jwt4, _ = ac.Encode(op)
 }
@@ -550,8 +550,8 @@ func TestLimit(t *testing.T) {
 		require_NotEqual(t, h, nh)
 		h = nh
 	}
-	// first account should be gone now accountKey.PublicKey()
-	key, _ := accountKey.PublicKey()
+	// first account should be gone now
+	key, _ := accountKey.ID()
 	_, err = os.Stat(fmt.Sprintf("%s/%s.jwt", dir, key))
 	require_True(t, os.IsNotExist(err))
 
@@ -572,13 +572,13 @@ func TestLimitNoEvict(t *testing.T) {
 
 	accountKey1, err := nkeys.CreateAccount()
 	require_NoError(t, err)
-	pKey1, err := accountKey1.PublicKey()
+	pKey1, err := accountKey1.ID()
 	require_NoError(t, err)
 	accountKey2, err := nkeys.CreateAccount()
 	require_NoError(t, err)
 	accountKey3, err := nkeys.CreateAccount()
 	require_NoError(t, err)
-	pKey3, err := accountKey3.PublicKey()
+	pKey3, err := accountKey3.ID()
 	require_NoError(t, err)
 
 	createTestAccount(t, dirStore, 100, accountKey1)
@@ -623,13 +623,13 @@ func TestLruLoad(t *testing.T) {
 
 	accountKey1, err := nkeys.CreateAccount()
 	require_NoError(t, err)
-	pKey1, err := accountKey1.PublicKey()
+	pKey1, err := accountKey1.ID()
 	require_NoError(t, err)
 	accountKey2, err := nkeys.CreateAccount()
 	require_NoError(t, err)
 	accountKey3, err := nkeys.CreateAccount()
 	require_NoError(t, err)
-	pKey3, err := accountKey3.PublicKey()
+	pKey3, err := accountKey3.ID()
 	require_NoError(t, err)
 
 	createTestAccount(t, dirStore, 10, accountKey1)
@@ -658,14 +658,14 @@ func TestLruVolume(t *testing.T) {
 
 	key, err := nkeys.CreateAccount()
 	require_NoError(t, err)
-	keys[0], err = key.PublicKey()
+	keys[0], err = key.ID()
 	require_NoError(t, err)
 	createTestAccount(t, dirStore, 10000, key) // not intended to expire
 	assertStoreSize(t, dirStore, 1)
 
 	key, err = nkeys.CreateAccount()
 	require_NoError(t, err)
-	keys[1], err = key.PublicKey()
+	keys[1], err = key.ID()
 	require_NoError(t, err)
 	createTestAccount(t, dirStore, 10000, key)
 	assertStoreSize(t, dirStore, 2)
@@ -673,7 +673,7 @@ func TestLruVolume(t *testing.T) {
 	for i := 2; i < replaceCnt; i++ {
 		k, err := nkeys.CreateAccount()
 		require_NoError(t, err)
-		keys[i], err = k.PublicKey()
+		keys[i], err = k.ID()
 		require_NoError(t, err)
 
 		createTestAccount(t, dirStore, 10000+rand.IntN(10000), k) // not intended to expire
@@ -698,13 +698,13 @@ func TestLru(t *testing.T) {
 
 	accountKey1, err := nkeys.CreateAccount()
 	require_NoError(t, err)
-	pKey1, err := accountKey1.PublicKey()
+	pKey1, err := accountKey1.ID()
 	require_NoError(t, err)
 	accountKey2, err := nkeys.CreateAccount()
 	require_NoError(t, err)
 	accountKey3, err := nkeys.CreateAccount()
 	require_NoError(t, err)
-	pKey3, err := accountKey3.PublicKey()
+	pKey3, err := accountKey3.ID()
 	require_NoError(t, err)
 
 	createTestAccount(t, dirStore, 1000, accountKey1)
@@ -750,7 +750,7 @@ func TestReload(t *testing.T) {
 		t.Helper()
 		accKey, err := nkeys.CreateAccount()
 		require_NoError(t, err)
-		pKey, err := accKey.PublicKey()
+		pKey, err := accKey.ID()
 		require_NoError(t, err)
 		pubKey, err := accKey.PublicKey()
 		require_NoError(t, err)
@@ -939,13 +939,15 @@ func TestRemove(t *testing.T) {
 			require_NoError(t, err)
 			pubKey, err := accountKey.PublicKey()
 			require_NoError(t, err)
+			accID, err := accountKey.ID()
+			require_NoError(t, err)
 			createTestAccount(t, dirStore, 0, accountKey)
 			require_OneJWT()
 			dirStore.delete(pubKey, time.Now().Unix(), nil)
 			if deleteType == NoDelete {
 				require_True(t, delPubKey == "")
 			} else {
-				require_True(t, delPubKey == pubKey)
+				require_Equal(t, delPubKey, accID)
 			}
 			f, err := filepath.Glob(dir + string(os.PathSeparator) + "/*.jwt")
 			require_NoError(t, err)
@@ -1076,7 +1078,7 @@ func TestDirStoreMergeKeepsDeleted(t *testing.T) {
 		}))
 	}
 	live := func(store *DirJWTStore, pubKey string) bool {
-		_, err := os.Stat(filepath.Join(store.directory, pubKey+fileExtension))
+		_, err := os.Stat(filepath.Join(store.directory, normalizeDirStoreKey(pubKey)+fileExtension))
 		return err == nil
 	}
 	a, b := newStore(), newStore()
@@ -1108,7 +1110,7 @@ func TestDirStoreMergeKeepsDeleted(t *testing.T) {
 	// b must apply the tombstone from a.
 	merge(a, b)
 	require_False(t, live(b, pubKey))
-	_, err = os.Stat(filepath.Join(b.directory, pubKey+fileExtension+deletedSuffix))
+	_, err = os.Stat(filepath.Join(b.directory, normalizeDirStoreKey(pubKey)+fileExtension+deletedSuffix))
 	require_NoError(t, err)
 
 	// A newer JWT creates the account again. JWTs are issued with second precision.
@@ -1145,6 +1147,6 @@ func TestDirStoreMergeKeepsDeleted(t *testing.T) {
 	createTestAccount(t, a, 0, fourthKey)
 	require_Error(t, a.delete(fourthPubKey, time.Now().Unix()-10, nil), errJWTReissued)
 	require_True(t, live(a, fourthPubKey))
-	_, err = os.Stat(filepath.Join(a.directory, fourthPubKey+fileExtension+deletedSuffix))
+	_, err = os.Stat(filepath.Join(a.directory, normalizeDirStoreKey(fourthPubKey)+fileExtension+deletedSuffix))
 	require_True(t, os.IsNotExist(err))
 }

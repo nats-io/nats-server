@@ -3612,7 +3612,8 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 	}
 	signersChanged := false
 	for k, scope := range ac.SigningKeys {
-		a.signingKeys[k] = scope
+		kid := canonicalKeyID(k)
+		a.signingKeys[kid] = scope
 	}
 	if !strict {
 		a.signingKeys[a.Name] = nil
@@ -4236,7 +4237,7 @@ func buildInternalNkeyUser(uc *jwt.UserClaims, acts map[string]struct{}, acc *Ac
 }
 
 func fetchAccount(res AccountResolver, name string) (string, error) {
-	if !nkeys.IsValidPublicAccountKey(name) {
+	if !nkeys.IsValidAccountID(name) {
 		return _EMPTY_, fmt.Errorf("will only fetch valid account keys")
 	}
 	return res.Fetch(copyString(name))
@@ -4456,7 +4457,7 @@ func handleDeleteRequest(store *DirJWTStore, s *Server, msg []byte, reply string
 		subj = gk.Subject
 		if store.deleteType == NoDelete {
 			err = fmt.Errorf("delete must be enabled in server config")
-		} else if subj != gk.Issuer {
+		} else if canonicalKeyID(subj) != gk.Issuer {
 			err = fmt.Errorf("not self signed")
 		} else if _, ok := store.operator[gk.Issuer]; !ok {
 			err = fmt.Errorf("not trusted")
@@ -4467,7 +4468,7 @@ func handleDeleteRequest(store *DirJWTStore, s *Server, msg []byte, reply string
 		} else {
 			for _, entry := range accIds {
 				if acc, ok := entry.(string); !ok ||
-					acc == _EMPTY_ || !nkeys.IsValidPublicAccountKey(acc) {
+					acc == _EMPTY_ || !nkeys.IsValidAccountID(acc) {
 					err = fmt.Errorf("malformed request")
 					break
 				} else if acc == sysAccName {
@@ -4499,18 +4500,22 @@ func handleDeleteRequest(store *DirJWTStore, s *Server, msg []byte, reply string
 	}
 }
 
-func getOperatorKeys(s *Server) (map[string]struct{}, error) {
-	keys := make(map[string]struct{})
+func getOperatorKeys(s *Server) (map[string]string, error) {
+	keys := make(map[string]string)
 	if opts := s.getOpts(); opts != nil {
 		for _, op := range opts.TrustedOperators {
 			// Encode strict signing key usage in the trusted key set. A strict
 			// operator's identity key is excluded, while all of its signing keys
 			// remain trusted. This supports operators with different strictness.
 			if !op.StrictSigningKeyUsage {
-				keys[op.Subject] = struct{}{}
+				pub := op.SubjectPublicKey()
+				if pub == _EMPTY_ {
+					pub = op.Subject
+				}
+				keys[op.Subject] = pub
 			}
 			for _, key := range op.SigningKeys {
-				keys[key] = struct{}{}
+				keys[canonicalKeyID(key)] = key
 			}
 		}
 	}

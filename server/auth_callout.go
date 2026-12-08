@@ -184,7 +184,7 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 		// Make sure correct issuer.
 		var issuer string
 		if opts.AuthCallout != nil {
-			issuer = opts.AuthCallout.Issuer
+			issuer = canonicalKeyID(opts.AuthCallout.Issuer)
 		} else {
 			// Operator mode is who we send the request on unless switching accounts.
 			issuer = acc.Name

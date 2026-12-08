@@ -92,7 +92,7 @@ type DirJWTStore struct {
 	shard      bool
 	readonly   bool
 	deleteType deleteType
-	operator   map[string]struct{}
+	operator   map[string]string
 	expiration *expirationTracker
 	changed    JWTChanged
 	deleted    JWTChanged
@@ -355,7 +355,8 @@ func (store *DirJWTStore) Merge(pack string) error {
 			continue
 		}
 		pubKey, tombstone := strings.CutPrefix(split[0], packTombstonePrefix)
-		if !nkeys.IsValidPublicAccountKey(pubKey) {
+		pubKey = normalizeDirStoreKey(pubKey)
+		if !nkeys.IsValidAccountID(pubKey) {
 			errs = append(errs, fmt.Errorf("key to merge is not a valid public account key"))
 			continue
 		}
@@ -416,11 +417,18 @@ func (store *DirJWTStore) Reload() error {
 	})
 }
 
-func (store *DirJWTStore) pathForKey(publicKey string) string {
-	if len(publicKey) < 2 {
-		return _EMPTY_
+func normalizeDirStoreKey(publicKey string) string {
+	if nkeys.IsValidID(publicKey) {
+		return publicKey
 	}
-	if !nkeys.IsValidPublicKey(publicKey) {
+	if id, err := nkeys.IDFromPublicKey(publicKey); err == nil {
+		return id
+	}
+	return publicKey
+}
+
+func (store *DirJWTStore) pathForKey(publicKey string) string {
+	if len(publicKey) < 2 || !nkeys.IsValidID(publicKey) {
 		return _EMPTY_
 	}
 	if strings.ContainsAny(publicKey, `/\.`) || filepath.Base(publicKey) != publicKey {
@@ -449,6 +457,7 @@ func (store *DirJWTStore) pathForKey(publicKey string) string {
 // Load checks the memory store and returns the matching JWT or an error
 // Assumes lock is NOT held
 func (store *DirJWTStore) load(publicKey string) (string, error) {
+	publicKey = normalizeDirStoreKey(publicKey)
 	store.Lock()
 	defer store.Unlock()
 	if path := store.pathForKey(publicKey); path == _EMPTY_ {
@@ -511,6 +520,7 @@ func (store *DirJWTStore) delete(publicKey string, deletedAt int64, deleted *jwt
 	} else if store.deleteType == NoDelete {
 		return fmt.Errorf("store is not set up to for delete")
 	}
+	publicKey = normalizeDirStoreKey(publicKey)
 	store.Lock()
 	defer store.Unlock()
 	name := store.pathForKey(publicKey)
@@ -599,6 +609,7 @@ func (store *DirJWTStore) save(publicKey string, theJWT string) error {
 	if store.readonly {
 		return fmt.Errorf("store is read-only")
 	}
+	publicKey = normalizeDirStoreKey(publicKey)
 	store.Lock()
 	path := store.pathForKey(publicKey)
 	if path == _EMPTY_ {
@@ -635,6 +646,7 @@ func (store *DirJWTStore) saveIfNewer(publicKey string, theJWT string) error {
 	if store.readonly {
 		return fmt.Errorf("store is read-only")
 	}
+	publicKey = normalizeDirStoreKey(publicKey)
 	path := store.pathForKey(publicKey)
 	if path == _EMPTY_ {
 		return fmt.Errorf("invalid public key")

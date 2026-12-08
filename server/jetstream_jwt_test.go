@@ -2297,7 +2297,7 @@ func TestJetStreamAccountResolverNoFetchIfNotMember(t *testing.T) {
 	sysClaim.Name = "SYS"
 	sysJwt := encodeClaim(t, sysClaim, spub)
 	kp, _ := nkeys.CreateAccount()
-	aPub, _ := kp.PublicKey()
+	aPub, _ := kp.ID()
 
 	templ := `
 	listen: 127.0.0.1:-1
