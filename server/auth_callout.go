@@ -107,6 +107,8 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 	s.mu.RUnlock()
 	respCh := make(chan string, 1)
 	var replied atomic.Bool
+	var raccIssuer string
+	var raccGen, targetGen uint64
 
 	decodeResponse := func(rc *client, rmsg []byte, acc *Account) (*jwt.UserClaims, error) {
 		account := acc.Name
@@ -119,7 +121,6 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 		}
 		// Strip trailing CRLF.
 		msg = msg[:len(msg)-LEN_CR_LF]
-		encrypted := false
 		// If we sent an encrypted request the response could be encrypted as well.
 		// we are expecting the input to be `eyJ` if it is a JWT
 		if xkp != nil && len(msg) > 0 && !bytes.HasPrefix(msg, []byte(jwtPrefix)) {
@@ -128,7 +129,6 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 			if err != nil {
 				return nil, fmt.Errorf("error decrypting auth callout response on account %q: %v", account, err)
 			}
-			encrypted = true
 		}
 
 		cr, err := jwt.DecodeAuthorizationResponseClaims(string(msg))
@@ -151,23 +151,22 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 			return nil, errors.New("auth callout violation: auth callout response is not for server")
 		}
 
-		// if response is encrypted none of this is needed
-		if !encrypted {
-			if isOperatorMode {
-				// The asserted issuer account, if any, must be the callout account.
-				if cr.IssuerAccount != _EMPTY_ && cr.IssuerAccount != account {
-					return nil, fmt.Errorf("auth callout response issuer account %q is not the callout account", cr.IssuerAccount)
-				}
-				// The actual signer must be the callout account or one of its signing keys.
-				if cr.Issuer != account {
-					if _, ok := acc.hasIssuer(cr.Issuer); !ok {
-						return nil, errors.New("auth callout signing key is unknown")
-					}
-				}
-			} else if opts.AuthCallout == nil || cr.Issuer != opts.AuthCallout.Issuer {
-				// The signer must be the configured issuer.
-				return nil, errors.New("auth callout signing key is unknown")
+		// Always verify outer response issuer authorization (even when encrypted),
+		// enforcing the unified 2-step rule in operator mode (Guardrail 1).
+		if isOperatorMode {
+			if (cr.IssuerAccount == _EMPTY_ && cr.Issuer != account) ||
+				(cr.IssuerAccount != _EMPTY_ && cr.IssuerAccount != account) {
+				return nil, fmt.Errorf("auth callout response issuer account %q is not the callout account", cr.IssuerAccount)
 			}
+			if scope, ok, gen := acc.hasIssuerWithGen(cr.Issuer); !ok || scope != nil {
+				return nil, errors.New("auth callout signing key is unknown")
+			} else {
+				raccIssuer = cr.Issuer
+				raccGen = gen
+			}
+		} else if opts.AuthCallout == nil || cr.Issuer != canonicalKeyID(opts.AuthCallout.Issuer) {
+			// The signer must be the configured issuer.
+			return nil, errors.New("auth callout signing key is unknown")
 		}
 
 		// check if had an error message from the auth account
@@ -259,11 +258,18 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 			return nil, fmt.Errorf("no valid account %q for auth callout response on account %q: %v", placement, account, err)
 		}
 		if isOperatorMode {
+			if (arc.IssuerAccount == _EMPTY_ && arc.Issuer != targetAcc.Name) ||
+				(arc.IssuerAccount != _EMPTY_ && arc.IssuerAccount != targetAcc.Name) {
+				return nil, fmt.Errorf("user JWT issuer account mismatch for %q", targetAcc.Name)
+			}
 			// this will validate the signing key that emitted the user, and if it is a signing
 			// key it assigns the permissions from the target account
-			if scope, ok := targetAcc.hasIssuer(arc.Issuer); !ok {
+			scope, ok, gen := targetAcc.hasIssuerWithGen(arc.Issuer)
+			if !ok {
 				return nil, fmt.Errorf("user JWT issuer %q is not known", arc.Issuer)
-			} else if scope != nil {
+			}
+			targetGen = gen
+			if scope != nil {
 				// this possibly has to be different because it could just be a plain issued by a non-scoped signing key
 				if err := scope.ValidateScopedSigner(arc); err != nil {
 					return nil, fmt.Errorf("user JWT is not valid: %v", err)
@@ -351,6 +357,13 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 			c.authViolation()
 			respCh <- fmt.Sprintf("Could not register auth callout user: %v", err)
 			return
+		}
+		if isOperatorMode {
+			if !racc.checkIssuerStillValid(raccIssuer, raccGen) || !targetAcc.checkIssuerStillValid(arc.Issuer, targetGen) {
+				c.authViolation()
+				respCh <- "Auth callout signing key is no longer valid"
+				return
+			}
 		}
 
 		c.mu.Lock()

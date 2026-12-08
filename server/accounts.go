@@ -97,6 +97,7 @@ type Account struct {
 	incomplete            bool
 	signingKeys           map[string]jwt.Scope
 	signingKeyPubs        map[string]string
+	signerGen             uint64
 	principalID           string
 	principalPub          string
 	strictSigningKeyUsage bool
@@ -1759,8 +1760,12 @@ func (a *Account) addServiceImportWithClaim(destination *Account, from, to strin
 	}
 
 	// First check to see if the account has authorized us to route to the "to" subject.
-	if !internal && !destination.checkServiceImportAuthorized(a, to, imClaim) {
-		return ErrServiceImportAuthorization
+	var signerGen uint64
+	if !internal {
+		signerGen = destination.getSignerGen()
+		if !destination.checkServiceImportAuthorized(a, to, imClaim) {
+			return ErrServiceImportAuthorization
+		}
 	}
 
 	// Check if this introduces a cycle before proceeding.
@@ -1774,9 +1779,18 @@ func (a *Account) addServiceImportWithClaim(destination *Account, from, to strin
 		return err
 	}
 
-	_, err := a.addServiceImport(destination, from, to, imClaim)
+	si, err := a.addServiceImport(destination, from, to, imClaim)
+	if err != nil {
+		return err
+	}
+	if !internal && imClaim != nil && imClaim.Token != _EMPTY_ && destination.getSignerGen() != signerGen {
+		if !destination.checkServiceImportAuthorized(a, to, imClaim) {
+			a.removeServiceImport(destination.Name, si.from)
+			return ErrServiceImportAuthorization
+		}
+	}
 
-	return err
+	return nil
 }
 
 const MaxAccountCycleSearchDepth = 1024
@@ -2839,6 +2853,7 @@ func (a *Account) addMappedStreamImportWithClaim(account *Account, from, to stri
 	}
 
 	// First check to see if the account has authorized export of the subject.
+	signerGen := account.getSignerGen()
 	if !account.checkStreamImportAuthorized(a, from, imClaim) {
 		return ErrStreamImportAuthorization
 	}
@@ -2882,8 +2897,22 @@ func (a *Account) addMappedStreamImportWithClaim(account *Account, from, to stri
 	if imClaim != nil {
 		allowTrace = imClaim.AllowTrace
 	}
-	a.imports.streams = append(a.imports.streams, &streamImport{account, from, to, tr, nil, imClaim, usePub, false, allowTrace})
+	si := &streamImport{account, from, to, tr, nil, imClaim, usePub, false, allowTrace}
+	a.imports.streams = append(a.imports.streams, si)
 	a.mu.Unlock()
+	if imClaim != nil && imClaim.Token != _EMPTY_ && account.getSignerGen() != signerGen {
+		if !account.checkStreamImportAuthorized(a, from, imClaim) {
+			a.mu.Lock()
+			for i, im := range a.imports.streams {
+				if im == si {
+					a.imports.streams = append(a.imports.streams[:i], a.imports.streams[i+1:]...)
+					break
+				}
+			}
+			a.mu.Unlock()
+			return ErrStreamImportAuthorization
+		}
+	}
 	return nil
 }
 
@@ -3168,6 +3197,9 @@ func (a *Account) checkActivation(importAcc *Account, claim *jwt.Import, ea *exp
 	// Create a quick clone so we can inline Token JWT.
 	clone := *claim
 
+	if importAcc == nil || clone.Account != a.Name {
+		return false
+	}
 	vr := jwt.CreateValidationResults()
 	clone.ValidateWithResolver(&jwt.AccountClaims{ClaimsData: jwt.ClaimsData{Subject: importAcc.Name}}, a.resolveKeyNoLock, vr)
 	if vr.IsBlocking(true) {
@@ -3184,6 +3216,9 @@ func (a *Account) checkActivation(importAcc *Account, claim *jwt.Import, ea *exp
 		return false
 	}
 	if !a.isIssuerClaimTrusted(act) {
+		return false
+	}
+	if act.Subject != importAcc.Name || act.ImportType != clone.Type {
 		return false
 	}
 	vr = jwt.CreateValidationResults()
@@ -3210,14 +3245,22 @@ func (a *Account) checkActivation(importAcc *Account, claim *jwt.Import, ea *exp
 	return !isRevoked(ea.actsRevoked, act.Subject, act.IssuedAt)
 }
 
-// Returns true if the activation claim is trusted. That is the issuer matches
-// the account or is an entry in the signing keys.
+// Returns true if the activation claim is trusted using the unified 2-step rule:
+//  1. Account match: (IssuerAccount == "" && Issuer == a.Name) || IssuerAccount == a.Name
+//  2. Active signer match: Issuer is an active unscoped signer (honoring opStrict || accStrict and PrincipalID)
+//
+// a.mu read lock must be held on entry.
 func (a *Account) isIssuerClaimTrusted(claims *jwt.ActivationClaims) bool {
-	// if no issuer account, issuer is the account
 	if claims.IssuerAccount == _EMPTY_ {
-		return true
+		if claims.Issuer != a.Name {
+			return false
+		}
+		if a.Issuer == _EMPTY_ && len(a.signingKeys) == 0 && a.principalPub == _EMPTY_ {
+			return true
+		}
+		scope, ok := a.hasIssuerNoLock(claims.Issuer)
+		return ok && scope == nil
 	}
-	// If the IssuerAccount is not us, then this is considered an error.
 	if a.Name != claims.IssuerAccount {
 		if a.srv != nil {
 			a.srv.Errorf("Invalid issuer account %q in activation claim (subject: %q - type: %q) for account %q",
@@ -3225,8 +3268,8 @@ func (a *Account) isIssuerClaimTrusted(claims *jwt.ActivationClaims) bool {
 		}
 		return false
 	}
-	_, ok := a.hasIssuerNoLock(claims.Issuer)
-	return ok
+	scope, ok := a.hasIssuerNoLock(claims.Issuer)
+	return ok && scope == nil
 }
 
 // Returns true if `a` and `b` stream imports are the same. Note that the
@@ -3464,6 +3507,31 @@ func (a *Account) hasIssuer(issuer string) (jwt.Scope, bool) {
 	scope, ok := a.hasIssuerNoLock(issuer)
 	a.mu.RUnlock()
 	return scope, ok
+}
+
+func (a *Account) hasIssuerWithGen(issuer string) (jwt.Scope, bool, uint64) {
+	a.mu.RLock()
+	scope, ok := a.hasIssuerNoLock(issuer)
+	gen := a.signerGen
+	a.mu.RUnlock()
+	return scope, ok, gen
+}
+
+func (a *Account) checkIssuerStillValid(issuer string, gen uint64) bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.signerGen == gen {
+		return true
+	}
+	_, ok := a.hasIssuerNoLock(issuer)
+	return ok
+}
+
+func (a *Account) getSignerGen() uint64 {
+	a.mu.RLock()
+	gen := a.signerGen
+	a.mu.RUnlock()
+	return gen
 }
 
 // hasIssuerNoLock is the unlocked version of hasIssuer
@@ -3723,6 +3791,9 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 			signersChanged = true
 			alteredScope[k] = struct{}{}
 		}
+	}
+	if signersChanged {
+		a.signerGen++
 	}
 	// collect mappings that need to be removed
 	// Mapping sources are stored with account scoped mapping functions resolved, compare against the same.
@@ -4198,7 +4269,9 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 		}
 	}
 
-	// Check if the signing keys changed, might have to evict
+	// Check if the signing keys or principal key changed; evict any live
+	// clients or leafnodes whose JWT issuer is no longer an active signer
+	// (including legacy A_old sessions with empty SigningKey/IssuerAccount).
 	if signersChanged {
 		for _, c := range clients {
 			c.mu.Lock()
@@ -4206,7 +4279,10 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 				c.mu.Unlock()
 				continue
 			}
-			sk := c.user.SigningKey
+			sk := c.user.jwtIssuer
+			if sk == _EMPTY_ {
+				sk = c.user.SigningKey
+			}
 			c.mu.Unlock()
 			if sk == _EMPTY_ {
 				continue
@@ -4321,7 +4397,15 @@ func buildPermissionsFromJwt(uc *jwt.Permissions) *Permissions {
 
 // Helper to build internal NKeyUser.
 func buildInternalNkeyUser(uc *jwt.UserClaims, acts map[string]struct{}, acc *Account) *NkeyUser {
-	nu := &NkeyUser{Nkey: uc.Subject, Account: acc, AllowedConnectionTypes: acts, Issued: uc.IssuedAt, limits: &uc.NatsLimits}
+	nu := &NkeyUser{
+		Nkey:                   uc.Subject,
+		Account:                acc,
+		AllowedConnectionTypes: acts,
+		Issued:                 uc.IssuedAt,
+		jwtIssuer:              uc.Issuer,
+		jwtIssuerAccount:       uc.IssuerAccount,
+		limits:                 &uc.NatsLimits,
+	}
 	if uc.IssuerAccount != _EMPTY_ {
 		nu.SigningKey = uc.Issuer
 	}

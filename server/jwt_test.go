@@ -9277,6 +9277,353 @@ func TestJWTPQOperatorAndUserAuthMatrix(t *testing.T) {
 	}
 }
 
+func TestJWTPQCrossAccountActivation(t *testing.T) {
+	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+	opEd, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	opEdPub, _ := opEd.PublicKey()
+
+	oc := jwt.NewOperatorClaims(opPub)
+	oc.Name = "OP-ACT"
+	oc.SigningKeys.Add(opEdPub)
+	_, err = oc.Encode(opKP)
+	require_NoError(t, err)
+
+	// Exporter migrated from classical A_old to PQ principal P1 while keeping sub = A_old immutable,
+	// with A_old temporarily retained in SigningKeys alongside PQ SK and a scoped SK.
+	expOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	expOldPub, _ := expOld.PublicKey()
+	expP1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	expP1Pub, _ := expP1.PublicKey()
+	expSK, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	expSKPub, _ := expSK.PublicKey()
+	expScopedSK, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	expScopedSKPub, _ := expScopedSK.PublicKey()
+
+	impKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	impPub, _ := impKP.PublicKey()
+	impID, _ := impKP.ID()
+
+	expAC := jwt.NewAccountClaims(expOldPub)
+	expAC.Name = "EXP"
+	expAC.PublicKey = expP1Pub
+	expAC.SigningKeys.Add(expSKPub, expOldPub)
+	us := jwt.NewUserScope()
+	us.Key = expScopedSKPub
+	us.Role = "scoped-only"
+	expAC.SigningKeys.AddScopedSigner(us)
+	expAC.Exports.Add(&jwt.Export{
+		Name:     "secret-stream",
+		Subject:  "secret.>",
+		Type:     jwt.Stream,
+		TokenReq: true,
+	})
+	expAC.Exports.Add(&jwt.Export{
+		Name:     "legacy-stream",
+		Subject:  "legacy.>",
+		Type:     jwt.Stream,
+		TokenReq: true,
+	})
+	expAC.Exports.Add(&jwt.Export{
+		Name:     "scoped-stream",
+		Subject:  "scoped.>",
+		Type:     jwt.Stream,
+		TokenReq: true,
+	})
+	expJWT, err := expAC.Encode(opKP)
+	require_NoError(t, err)
+
+	// PQ Activation token issued by unscoped expSK with IssuerAccount = expOldPub.
+	act := jwt.NewActivationClaims(impID)
+	act.IssuerAccount = expOldPub
+	act.ImportSubject = "secret.>"
+	act.ImportType = jwt.Stream
+	actJWT, err := act.Encode(expSK)
+	require_NoError(t, err)
+
+	// Legacy Ed25519 activation signed by A_old (IssuerAccount = "").
+	legacyAct := jwt.NewActivationClaims(impID)
+	legacyAct.ImportSubject = "legacy.>"
+	legacyAct.ImportType = jwt.Stream
+	legacyActJWT, err := legacyAct.Encode(expOld)
+	require_NoError(t, err)
+
+	// Activation signed by a scoped UserScope signing key MUST be rejected.
+	scopedAct := jwt.NewActivationClaims(impID)
+	scopedAct.IssuerAccount = expOldPub
+	scopedAct.ImportSubject = "scoped.>"
+	scopedAct.ImportType = jwt.Stream
+	scopedActJWT, err := scopedAct.Encode(expScopedSK)
+	require_NoError(t, err)
+
+	impAC := jwt.NewAccountClaims(impPub)
+	impAC.Name = "IMP"
+	impAC.Imports.Add(&jwt.Import{
+		Name:    "secret-import",
+		Subject: "secret.>",
+		Account: expOldPub,
+		Type:    jwt.Stream,
+		Token:   actJWT,
+	})
+	impAC.Imports.Add(&jwt.Import{
+		Name:    "legacy-import",
+		Subject: "legacy.>",
+		Account: expOldPub,
+		Type:    jwt.Stream,
+		Token:   legacyActJWT,
+	})
+	impAC.Imports.Add(&jwt.Import{
+		Name:    "scoped-import",
+		Subject: "scoped.>",
+		Account: expOldPub,
+		Type:    jwt.Stream,
+		Token:   scopedActJWT,
+	})
+	impJWT, err := impAC.Encode(opKP)
+	require_NoError(t, err)
+
+	mr := &MemAccResolver{}
+	require_NoError(t, mr.Store(expOldPub, expJWT))
+	require_NoError(t, mr.Store(impID, impJWT))
+
+	opts := DefaultOptions()
+	opts.Port = -1
+	opts.TrustedOperators = []*jwt.OperatorClaims{oc}
+	opts.AccountResolver = mr
+	s := RunServer(opts)
+	defer s.Shutdown()
+
+	makeCreds := func(accKP nkeys.KeyPair, accPub, issAcc string) string {
+		ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+		upub, _ := ukp.PublicKey()
+		useed, _ := ukp.Seed()
+		uc := jwt.NewUserClaims(upub)
+		uc.IssuerAccount = issAcc
+		ujwt, err := uc.Encode(accKP)
+		require_NoError(t, err)
+		creds, err := jwt.FormatUserConfigWithKey(ujwt, useed, accPub)
+		require_NoError(t, err)
+		f := filepath.Join(t.TempDir(), "u.creds")
+		require_NoError(t, os.WriteFile(f, creds, 0600))
+		return f
+	}
+
+	ncExp, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, makeCreds(expP1, expP1Pub, expOldPub)))
+	require_NoError(t, err)
+	defer ncExp.Close()
+
+	ncImp, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, makeCreds(impKP, impPub, "")))
+	require_NoError(t, err)
+	defer ncImp.Close()
+
+	sub, err := ncImp.SubscribeSync("secret.msg")
+	require_NoError(t, err)
+	subLegacy, err := ncImp.SubscribeSync("legacy.msg")
+	require_NoError(t, err)
+	subScoped, err := ncImp.SubscribeSync("scoped.msg")
+	require_NoError(t, err)
+	require_NoError(t, ncImp.Flush())
+
+	require_NoError(t, ncExp.Publish("secret.msg", []byte("pq-activated")))
+	msg, err := sub.NextMsg(2 * time.Second)
+	require_NoError(t, err)
+	require_Equal(t, string(msg.Data), "pq-activated")
+
+	require_NoError(t, ncExp.Publish("legacy.msg", []byte("before-rm-old")))
+	msg2, err := subLegacy.NextMsg(2 * time.Second)
+	require_NoError(t, err)
+	require_Equal(t, string(msg2.Data), "before-rm-old")
+
+	// Scoped signing key activation must never be honored.
+	require_NoError(t, ncExp.Publish("scoped.msg", []byte("must-not-deliver")))
+	require_NoError(t, ncExp.Flush())
+	if m, err := subScoped.NextMsg(150 * time.Millisecond); err == nil {
+		t.Fatalf("expected scoped signing key activation to be rejected, got %q", string(m.Data))
+	}
+
+	// Remove A_old from exporter SigningKeys and push updated JWT live:
+	// legacy-import must immediately stop delivering while PQ secret-import keeps working!
+	expAC.SigningKeys.Remove(expOldPub)
+	expJWT2, err := expAC.Encode(opKP)
+	require_NoError(t, err)
+	require_NoError(t, mr.Store(expOldPub, expJWT2))
+	acc, err := s.LookupAccount(expOldPub)
+	require_NoError(t, err)
+	require_NoError(t, s.updateAccountWithClaimJWT(acc, expJWT2))
+
+	checkFor(t, 3*time.Second, 100*time.Millisecond, func() error {
+		require_NoError(t, ncExp.Publish("legacy.msg", []byte("after-rm-old")))
+		require_NoError(t, ncExp.Flush())
+		if m, err := subLegacy.NextMsg(100 * time.Millisecond); err == nil {
+			return fmt.Errorf("legacy import still active after removing A_old: got %q", string(m.Data))
+		}
+		return nil
+	})
+	require_NoError(t, ncExp.Publish("secret.msg", []byte("still-active")))
+	msg3, err := sub.NextMsg(2 * time.Second)
+	require_NoError(t, err)
+	require_Equal(t, string(msg3.Data), "still-active")
+}
+
+func TestJWTPQ2AccountPrincipalStrictAndLiveEviction(t *testing.T) {
+	now := time.Now().UTC()
+	opEd, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	opEdPub, _ := opEd.PublicKey()
+	opPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opPQPub, _ := opPQ.PublicKey()
+	opPQID, _ := opPQ.ID()
+
+	oc := jwt.NewOperatorClaims(opPQPub)
+	oc.Name = "OP-PQ2"
+	oc.SigningKeys.Add(opEdPub)
+	_, err := oc.Encode(opPQ)
+	require_NoError(t, err)
+
+	accOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	accOldPub, _ := accOld.PublicKey()
+	accP1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accP1Pub, _ := accP1.PublicKey()
+	accP2, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA65)
+	accP2Pub, _ := accP2.PublicKey()
+	accSK, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accSKPub, _ := accSK.PublicKey()
+
+	// Start with classical account JWT signed by opEd.
+	origAC := jwt.NewAccountClaims(accOldPub)
+	origAC.Name = "TENANT"
+	origJWT, err := origAC.Encode(opEd)
+	require_NoError(t, err)
+
+	// Rotate A_old -> P1 via RotationClaims + ApplyAccountRotation with KeepPreviousSigningKey = true.
+	csr1 := jwt.NewAccountClaims(accOldPub)
+	csr1.PublicKey = accP1Pub
+	csr1JWT, err := csr1.Encode(accP1)
+	require_NoError(t, err)
+
+	rot1 := jwt.NewAccountRotationClaims(accOldPub)
+	rot1.Audience = opPQID
+	rot1.Prev = jwt.TokenDigest(origJWT)
+	rot1.AccountJWT = csr1JWT
+	rot1.KeepPreviousSigningKey = true
+	rot1.Expires = now.Add(10 * time.Minute).Unix()
+	rot1JWT, err := rot1.Encode(accOld)
+	require_NoError(t, err)
+
+	migratedAC, _, err := jwt.ApplyAccountRotation(origJWT, rot1JWT, oc, now)
+	require_NoError(t, err)
+	migratedAC.SigningKeys.Add(accSKPub)
+	migratedJWT, err := migratedAC.Encode(opPQ)
+	require_NoError(t, err)
+
+	mr := &MemAccResolver{}
+	require_NoError(t, mr.Store(accOldPub, migratedJWT))
+
+	opts := DefaultOptions()
+	opts.Port = -1
+	opts.TrustedOperators = []*jwt.OperatorClaims{oc}
+	opts.AccountResolver = mr
+	s := RunServer(opts)
+	defer s.Shutdown()
+
+	makeUser := func(alg nkeys.Alg, signer nkeys.KeyPair, signerPub, issAcc string) string {
+		ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, alg)
+		upub, _ := ukp.PublicKey()
+		useed, _ := ukp.Seed()
+		uc := jwt.NewUserClaims(upub)
+		uc.IssuerAccount = issAcc
+		ujwt, err := uc.Encode(signer)
+		require_NoError(t, err)
+		creds, err := jwt.FormatUserConfigWithKey(ujwt, useed, signerPub)
+		require_NoError(t, err)
+		f := filepath.Join(t.TempDir(), "u.creds")
+		require_NoError(t, os.WriteFile(f, creds, 0600))
+		return f
+	}
+
+	// 1. Legacy Ed25519 user (iss = A_old, issuer_account = "") connects while A_old is in SigningKeys.
+	ncLegacy, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, makeUser(nkeys.AlgEd25519, accOld, accOldPub, "")), nats.NoReconnect())
+	require_NoError(t, err)
+	defer ncLegacy.Close()
+
+	// 2. PQ user signed by P1 WITH issuer_account = A_old connects.
+	ncP1, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, makeUser(nkeys.AlgMLDSA44, accP1, accP1Pub, accOldPub)), nats.NoReconnect())
+	require_NoError(t, err)
+	defer ncP1.Close()
+
+	// 3. PQ user signed by P1 WITHOUT issuer_account MUST fail!
+	if ncBad, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, makeUser(nkeys.AlgMLDSA44, accP1, accP1Pub, "")), nats.NoReconnect()); err == nil {
+		ncBad.Close()
+		t.Fatalf("expected user signed by rotated principal without issuer_account to fail")
+	}
+
+	// 4. PQ user signed by PQ signing key SK with issuer_account = A_old connects.
+	ncSK, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, makeUser(nkeys.AlgMLDSA44, accSK, accSKPub, accOldPub)), nats.NoReconnect())
+	require_NoError(t, err)
+	defer ncSK.Close()
+
+	// 5. Remove A_old from SigningKeys -> live legacy client is immediately evicted!
+	migratedAC.SigningKeys.Remove(accOldPub)
+	noOldJWT, err := migratedAC.Encode(opPQ)
+	require_NoError(t, err)
+	require_NoError(t, mr.Store(accOldPub, noOldJWT))
+	acc, err := s.LookupAccount(accOldPub)
+	require_NoError(t, err)
+	require_NoError(t, s.updateAccountWithClaimJWT(acc, noOldJWT))
+
+	checkFor(t, 2*time.Second, 25*time.Millisecond, func() error {
+		if ncLegacy.IsConnected() {
+			return errors.New("legacy A_old client still connected after A_old removal")
+		}
+		return nil
+	})
+	require_True(t, ncP1.IsConnected())
+	require_True(t, ncSK.IsConnected())
+
+	// 6. Enable per-account StrictSigningKeyUsage -> live P1 client is immediately evicted, SK survives!
+	migratedAC.StrictSigningKeyUsage = true
+	strictJWT, err := migratedAC.Encode(opPQ)
+	require_NoError(t, err)
+	require_NoError(t, mr.Store(accOldPub, strictJWT))
+	require_NoError(t, s.updateAccountWithClaimJWT(acc, strictJWT))
+
+	checkFor(t, 2*time.Second, 25*time.Millisecond, func() error {
+		if ncP1.IsConnected() {
+			return errors.New("principal P1 client still connected after Account.StrictSigningKeyUsage enabled")
+		}
+		return nil
+	})
+	require_True(t, ncSK.IsConnected())
+	// New P1 connections are rejected under Account.StrictSigningKeyUsage.
+	if ncP1New, err := nats.Connect(s.ClientURL(), nats.UserCredentials(makeUser(nkeys.AlgMLDSA44, accP1, accP1Pub, accOldPub)), nats.NoReconnect()); err == nil {
+		ncP1New.Close()
+		t.Fatalf("expected new P1 user to be rejected under Account.StrictSigningKeyUsage")
+	}
+
+	// 7. PQ -> PQ rotation (P1 -> P2) via ApplyAccountRotation keeps sub = A_old immutable and SK connected.
+	csr2 := jwt.NewAccountClaims(accOldPub)
+	csr2.PublicKey = accP2Pub
+	csr2JWT, err := csr2.Encode(accP2)
+	require_NoError(t, err)
+	rot2 := jwt.NewAccountRotationClaims(accOldPub)
+	rot2.Audience = opPQID
+	rot2.Prev = jwt.TokenDigest(strictJWT)
+	rot2.AccountJWT = csr2JWT
+	rot2.Expires = now.Add(10 * time.Minute).Unix()
+	rot2JWT, err := rot2.Encode(accP1)
+	require_NoError(t, err)
+	rot2AC, _, err := jwt.ApplyAccountRotation(strictJWT, rot2JWT, oc, now)
+	require_NoError(t, err)
+	rot2FinalJWT, err := rot2AC.Encode(opPQ)
+	require_NoError(t, err)
+	require_NoError(t, mr.Store(accOldPub, rot2FinalJWT))
+	require_NoError(t, s.updateAccountWithClaimJWT(acc, rot2FinalJWT))
+	require_Equal(t, acc.Name, accOldPub)
+	require_Equal(t, acc.principalPublicKey(), accP2Pub)
+	require_True(t, ncSK.IsConnected())
+}
+
 func TestJWTPQ2ReviewerAuditRegressions(t *testing.T) {
 	// 1. Strict operator with zero signing keys is rejected (never turns off AuthRequired / operatorMode).
 	opEmpty, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)

@@ -70,6 +70,8 @@ type NkeyUser struct {
 	AllowedConnectionTypes map[string]struct{} `json:"connection_types,omitempty"`
 	ProxyRequired          bool                `json:"proxy_required,omitempty"`
 	defaultPerms           bool
+	jwtIssuer              string
+	jwtIssuerAccount       string
 	// Limits from the user JWT, set if built from one.
 	limits *jwt.NatsLimits
 }
@@ -1061,7 +1063,16 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options) (au
 		// Assign juc only after validation and proxy checks succeed so an invalid
 		// or expired sentinel does not fall through to deferred auth callout.
 		juc = verifiedJuc
-		if scope, ok := acc.hasIssuer(juc.Issuer); !ok {
+		// Enforce unified 2-step child-claim issuer rule:
+		// 1. Account match: (IssuerAccount == "" && Issuer == acc.Name) || IssuerAccount == acc.Name
+		// 2. Active signer match: acc.hasIssuer(juc.Issuer) (honors opStrict || accStrict and PrincipalID)
+		if (juc.IssuerAccount == _EMPTY_ && juc.Issuer != acc.Name) ||
+			(juc.IssuerAccount != _EMPTY_ && juc.IssuerAccount != acc.Name) {
+			c.Debugf("User JWT issuer account mismatch")
+			return false
+		}
+		scope, ok, signerGen := acc.hasIssuerWithGen(juc.Issuer)
+		if !ok {
 			c.Debugf("User JWT issuer is not known")
 			return false
 		} else if scope != nil {
@@ -1167,6 +1178,11 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options) (au
 
 		nkey = buildInternalNkeyUser(juc, allowedConnTypes, acc)
 		if err := c.RegisterNkeyUser(nkey); err != nil {
+			return false
+		}
+		// Recheck signer if active account signers changed while auth was in flight.
+		if !acc.checkIssuerStillValid(juc.Issuer, signerGen) {
+			c.Debugf("User JWT issuer is no longer valid")
 			return false
 		}
 
