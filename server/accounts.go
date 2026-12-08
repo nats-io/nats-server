@@ -4908,10 +4908,7 @@ func (dr *DirAccResolver) Start(s *Server) error {
 	defer dr.Unlock()
 	dr.Server = s
 	dr.operator = opKeys
-	dr.DirJWTStore.verify = func(claimJWT string) (*jwt.AccountClaims, error) {
-		ac, _, err := s.verifyAccountClaims(claimJWT)
-		return ac, err
-	}
+	dr.DirJWTStore.verify = s.verifyAccountClaimsForStore
 	dr.DirJWTStore.changed = func(pubKey string) {
 		if v, ok := s.accounts.Load(pubKey); ok {
 			if theJwt, err := dr.LoadAcc(pubKey); err != nil {
@@ -5262,10 +5259,7 @@ func (dr *CacheDirAccResolver) Start(s *Server) error {
 	defer dr.Unlock()
 	dr.Server = s
 	dr.operator = opKeys
-	dr.DirJWTStore.verify = func(claimJWT string) (*jwt.AccountClaims, error) {
-		ac, _, err := s.verifyAccountClaims(claimJWT)
-		return ac, err
-	}
+	dr.DirJWTStore.verify = s.verifyAccountClaimsForStore
 	dr.DirJWTStore.changed = func(pubKey string) {
 		if v, ok := s.accounts.Load(pubKey); !ok {
 		} else if theJwt, err := dr.LoadAcc(pubKey); err != nil {

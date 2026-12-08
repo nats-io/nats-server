@@ -8406,9 +8406,8 @@ func TestReloadPQAllowedAlgorithmsAndMaxConnectLine(t *testing.T) {
 		}
 	}
 	require_Error(t, readErr)
-	if ne, ok := readErr.(net.Error); ok && ne.Timeout() {
-		t.Fatalf("expected live Ed25519 connection to be closed on reload, got read timeout: %v", readErr)
-	}
+	ne, isNetErr := readErr.(net.Error)
+	require_False(t, isNetErr && ne.Timeout())
 
 	// Cached account signed by now-disallowed Ed25519 operator key is no longer trusted.
 	require_False(t, s.isTrustedIssuer(opEdPub))
@@ -8423,9 +8422,7 @@ func TestReloadPQAllowedAlgorithmsAndMaxConnectLine(t *testing.T) {
 	c3, _, l3 := pqConnectRaw(t, s, uPQJWT, uPQ)
 	require_True(t, c3 != nil)
 	c3.Close()
-	if !strings.HasPrefix(l3, "+OK") {
-		t.Fatalf("expected +OK for ML-DSA-44 user after reload, got: %q", l3)
-	}
+	require_True(t, strings.HasPrefix(l3, "+OK"))
 }
 
 func TestReloadPQAllowedAlgorithmsParentChainAndProxyKey(t *testing.T) {
@@ -8579,7 +8576,7 @@ func TestReloadPQAllowedAlgorithmsParentChainAndProxyKey(t *testing.T) {
 	require_NoError(t, os.WriteFile(conf2, renderConf2(`"ML-DSA-44"`), 0600))
 	require_NoError(t, s2.Reload())
 
-	for name, conn := range map[string]net.Conn{"mldsa65-account-sig": c1, "ed25519-proxy-key": c2} {
+	for _, conn := range map[string]net.Conn{"mldsa65-account-sig": c1, "ed25519-proxy-key": c2} {
 		conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 		buf := make([]byte, 256)
 		var rerr error
@@ -8590,9 +8587,8 @@ func TestReloadPQAllowedAlgorithmsParentChainAndProxyKey(t *testing.T) {
 			}
 		}
 		require_Error(t, rerr)
-		if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
-			t.Fatalf("expected %s connection to be closed on allowed_algorithms reload, got timeout", name)
-		}
+		ne, isNetErr := rerr.(net.Error)
+		require_False(t, isNetErr && ne.Timeout())
 	}
 }
 
@@ -8922,9 +8918,8 @@ func TestReloadPQ2AuditRegressions(t *testing.T) {
 	// Ed25519-activated stream import no longer delivers!
 	require_NoError(t, ncMig.Publish("ed.msg", []byte("after-tighten")))
 	require_NoError(t, ncMig.Flush())
-	if m2, err := subEd.NextMsg(150 * time.Millisecond); err == nil {
-		t.Fatalf("expected Ed25519-activated import to stop after PQ-only reload, got %q", string(m2.Data))
-	}
+	_, err = subEd.NextMsg(150 * time.Millisecond)
+	require_Error(t, err)
 
 	// Reload 3: DirAccResolver stays attached (Server != nil) across SIGHUP reload!
 	dirResDir := t.TempDir()
@@ -9152,16 +9147,9 @@ func TestReloadPQ2SanjayAuditRegressions(t *testing.T) {
 	require_NoError(t, s.Reload())
 
 	// All 4 valid PQ sessions (ncSvc, ncPQ, ncCallout, ncBearer) MUST stay connected!
-	for name, nc := range map[string]*nats.Conn{
-		"svc":     ncSvc,
-		"pq":      ncPQ,
-		"callout": ncCallout,
-		"bearer":  ncBearer,
-	} {
+	for _, nc := range []*nats.Conn{ncSvc, ncPQ, ncCallout, ncBearer} {
 		require_NoError(t, nc.Flush())
-		if !nc.IsConnected() {
-			t.Fatalf("expected %s connection to survive simultaneous operator/preload/allowed_algorithms reload", name)
-		}
+		require_True(t, nc.IsConnected())
 	}
 
 	// P0 #4: Switching resolver type (MEMORY -> FULL) on reload MUST fail with ErrConfigReloadNotSupported.

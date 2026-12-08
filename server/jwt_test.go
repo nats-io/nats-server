@@ -9381,9 +9381,8 @@ func TestJWTPQOperatorAndUserAuthMatrix(t *testing.T) {
 			cz, err := s.Connz(&ConnzOptions{User: _EMPTY_, State: ConnOpen, Username: true})
 			require_NoError(t, err)
 			for _, ci := range cz.Conns {
-				if ci.JWT == u3jwt || ci.JWT == uSBjwt {
-					t.Fatalf("bearer JWT was exposed in open Connz: %+v", ci)
-				}
+				require_NotEqual(t, ci.JWT, u3jwt)
+				require_NotEqual(t, ci.JWT, uSBjwt)
 			}
 			conn3.Close()
 			connSB.Close()
@@ -9704,9 +9703,8 @@ func TestJWTPQCrossAccountActivation(t *testing.T) {
 	// Scoped signing key activation must never be honored.
 	require_NoError(t, ncExp.Publish("scoped.msg", []byte("must-not-deliver")))
 	require_NoError(t, ncExp.Flush())
-	if m, err := subScoped.NextMsg(150 * time.Millisecond); err == nil {
-		t.Fatalf("expected scoped signing key activation to be rejected, got %q", string(m.Data))
-	}
+	_, err = subScoped.NextMsg(150 * time.Millisecond)
+	require_Error(t, err)
 
 	// Remove A_old from exporter SigningKeys and push updated JWT live:
 	// legacy-import must immediately stop delivering while PQ secret-import keeps working!
@@ -9818,10 +9816,11 @@ func TestJWTPQ2AccountPrincipalStrictAndLiveEviction(t *testing.T) {
 	defer ncP1.Close()
 
 	// 3. PQ user signed by P1 WITHOUT issuer_account MUST fail!
-	if ncBad, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, makeUser(nkeys.AlgMLDSA44, accP1, accP1Pub, "")), nats.NoReconnect()); err == nil {
+	ncBad, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, makeUser(nkeys.AlgMLDSA44, accP1, accP1Pub, "")), nats.NoReconnect())
+	if ncBad != nil {
 		ncBad.Close()
-		t.Fatalf("expected user signed by rotated principal without issuer_account to fail")
 	}
+	require_Error(t, err)
 
 	// 4. PQ user signed by PQ signing key SK with issuer_account = A_old connects.
 	ncSK, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, makeUser(nkeys.AlgMLDSA44, accSK, accSKPub, accOldPub)), nats.NoReconnect())
@@ -9861,10 +9860,11 @@ func TestJWTPQ2AccountPrincipalStrictAndLiveEviction(t *testing.T) {
 	})
 	require_True(t, ncSK.IsConnected())
 	// New P1 connections are rejected under Account.StrictSigningKeyUsage.
-	if ncP1New, err := nats.Connect(s.ClientURL(), nats.UserCredentials(makeUser(nkeys.AlgMLDSA44, accP1, accP1Pub, accOldPub)), nats.NoReconnect()); err == nil {
+	ncP1New, err := nats.Connect(s.ClientURL(), nats.UserCredentials(makeUser(nkeys.AlgMLDSA44, accP1, accP1Pub, accOldPub)), nats.NoReconnect())
+	if ncP1New != nil {
 		ncP1New.Close()
-		t.Fatalf("expected new P1 user to be rejected under Account.StrictSigningKeyUsage")
 	}
+	require_Error(t, err)
 
 	// 7. PQ -> PQ rotation (P1 -> P2) via ApplyAccountRotation keeps sub = A_old immutable and SK connected.
 	csr2 := jwt.NewAccountClaims(accOldPub)
@@ -9951,10 +9951,11 @@ func TestJWTPQ2ColdSysBootstrapGuardrail(t *testing.T) {
 	require_NoError(t, err)
 	cf := filepath.Join(t.TempDir(), "sys.creds")
 	require_NoError(t, os.WriteFile(cf, creds, 0600))
-	if nc, err := nats.Connect(s2.ClientURL(), nats.UserCredentials(cf), nats.NoReconnect()); err == nil {
+	nc, err := nats.Connect(s2.ClientURL(), nats.UserCredentials(cf), nats.NoReconnect())
+	if nc != nil {
 		nc.Close()
-		t.Fatalf("expected cold PQ SYS placeholder to reject legacy Ed25519 user")
 	}
+	require_Error(t, err)
 }
 
 func TestJWTPQ2DowngradeRatchetAndPQOnlyAllowedAlgs(t *testing.T) {
@@ -10018,10 +10019,11 @@ func TestJWTPQ2DowngradeRatchetAndPQOnlyAllowedAlgs(t *testing.T) {
 	require_NoError(t, err)
 	edFile := filepath.Join(t.TempDir(), "ed.creds")
 	require_NoError(t, os.WriteFile(edFile, edCreds, 0600))
-	if ncEd, err := nats.Connect(s.ClientURL(), nats.UserCredentials(edFile), nats.NoReconnect()); err == nil {
+	ncEd, err := nats.Connect(s.ClientURL(), nats.UserCredentials(edFile), nats.NoReconnect())
+	if ncEd != nil {
 		ncEd.Close()
-		t.Fatalf("expected Ed25519 user to be rejected on PQ-only server")
 	}
+	require_Error(t, err)
 
 	// Guardrail 4: Attempting to downgrade PublicKey != "" back to "" is rejected!
 	acDown := jwt.NewAccountClaims(accOldPub)
@@ -10359,9 +10361,7 @@ func TestJWTPQ2NonceDomainSeparation(t *testing.T) {
 	require_Contains(t, rawDialWithCtx(leafAddr, leafUJWT, "", leafUKP, "", nil, ""), "Authorization Violation")
 	require_Contains(t, rawDialWithCtx(leafAddr, leafUJWT, "", leafUKP, nkeys.ContextClientAuthNonceV1, nil, ""), "Authorization Violation")
 	leafOK := rawDialWithCtx(leafAddr, leafUJWT, "", leafUKP, nkeys.ContextLeafAuthNonceV1, nil, "")
-	if !strings.HasPrefix(leafOK, "PONG") && !strings.HasPrefix(leafOK, "+OK") && !strings.HasPrefix(leafOK, "INFO ") && !strings.HasPrefix(leafOK, "LS+") {
-		t.Fatalf("expected valid leafnode auth response, got %q", leafOK)
-	}
+	require_True(t, strings.HasPrefix(leafOK, "PONG") || strings.HasPrefix(leafOK, "+OK") || strings.HasPrefix(leafOK, "INFO ") || strings.HasPrefix(leafOK, "LS+"))
 
 	// Real outbound PQ leafnode server (server/leafnode.go signing with ContextLeafAuthNonceV1) connects cleanly!
 	remoteURL, err := url.Parse("nats-leaf://" + leafAddr)
@@ -10393,9 +10393,7 @@ func TestJWTPQ2NonceDomainSeparation(t *testing.T) {
 	require_Contains(t, rawDialWithCtx(nkLeafAddr, "", leafUPub, leafUKP, "", nil, ""), "Authorization Violation")
 	require_Contains(t, rawDialWithCtx(nkLeafAddr, "", leafUPub, leafUKP, nkeys.ContextClientAuthNonceV1, nil, ""), "Authorization Violation")
 	nkLeafOK := rawDialWithCtx(nkLeafAddr, "", leafUPub, leafUKP, nkeys.ContextLeafAuthNonceV1, nil, "")
-	if !strings.HasPrefix(nkLeafOK, "PONG") && !strings.HasPrefix(nkLeafOK, "+OK") && !strings.HasPrefix(nkLeafOK, "INFO ") && !strings.HasPrefix(nkLeafOK, "LS+") {
-		t.Fatalf("expected valid leafnode NKey auth response, got %q", nkLeafOK)
-	}
+	require_True(t, strings.HasPrefix(nkLeafOK, "PONG") || strings.HasPrefix(nkLeafOK, "+OK") || strings.HasPrefix(nkLeafOK, "INFO ") || strings.HasPrefix(nkLeafOK, "LS+"))
 
 	// Outbound leafnode with raw PQ seed (Nkey) connects cleanly to leaf listener NKey!
 	nkRemoteURL, err := url.Parse("nats-leaf://" + nkLeafAddr)
@@ -10513,4 +10511,91 @@ func TestJWTPQOperatorIdentityAndExpiryRenewal(t *testing.T) {
 		conn.Close()
 		require_True(t, strings.HasPrefix(line, "+OK"))
 	})
+}
+
+func TestJWTPQExpiredPreloadDoesNotAbortDirResolverStartup(t *testing.T) {
+	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+
+	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	sysPub, _ := sysKP.PublicKey()
+	sysID, _ := sysKP.ID()
+
+	oc := jwt.NewOperatorClaims(opPub)
+	oc.Name = "OP-EXP-PRELOAD"
+	oc.SystemAccount = sysID
+	_, err = oc.Encode(opKP)
+	require_NoError(t, err)
+
+	sysJWT, err := jwt.NewAccountClaims(sysPub).Encode(opKP)
+	require_NoError(t, err)
+
+	validKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	validPub, _ := validKP.PublicKey()
+	validID, _ := validKP.ID()
+	validJWT, err := jwt.NewAccountClaims(validPub).Encode(opKP)
+	require_NoError(t, err)
+
+	expKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	expPub, _ := expKP.PublicKey()
+	expID, _ := expKP.ID()
+	expAC := jwt.NewAccountClaims(expPub)
+	expAC.Name = "EXPIRED"
+	expAC.Expires = time.Now().Add(-time.Hour).Unix()
+	expJWT, err := expAC.Encode(opKP)
+	require_NoError(t, err)
+
+	uValidKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	uValidPub, _ := uValidKP.PublicKey()
+	uValidJWT, err := jwt.NewUserClaims(uValidPub).Encode(validKP)
+	require_NoError(t, err)
+
+	uExpKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	uExpPub, _ := uExpKP.PublicKey()
+	uExpJWT, err := jwt.NewUserClaims(uExpPub).Encode(expKP)
+	require_NoError(t, err)
+
+	for _, resolverType := range []string{"FULL", "CACHE"} {
+		t.Run(resolverType, func(t *testing.T) {
+			var res AccountResolver
+			var rerr error
+			if resolverType == "FULL" {
+				res, rerr = NewDirAccResolver(t.TempDir(), 0, time.Minute, HardDelete)
+			} else {
+				res, rerr = NewCacheDirAccResolver(t.TempDir(), 0, time.Minute)
+			}
+			require_NoError(t, rerr)
+
+			opts := DefaultOptions()
+			opts.Port = -1
+			opts.TrustedOperators = []*jwt.OperatorClaims{oc}
+			opts.AccountResolver = res
+			opts.resolverPreloads = map[string]string{
+				sysID:   sysJWT,
+				validID: validJWT,
+				expID:   expJWT,
+			}
+			s := RunServer(opts)
+			defer s.Shutdown()
+
+			// Valid tenant connects cleanly.
+			cValid, _, lineValid := pqConnectRaw(t, s, uValidJWT, uValidKP)
+			require_True(t, cValid != nil)
+			cValid.Close()
+			require_True(t, strings.HasPrefix(lineValid, "+OK"))
+
+			// Expired tenant is still rejected at authentication/lookup time.
+			cExp, _, lineExp := pqConnectRaw(t, s, uExpJWT, uExpKP)
+			if cExp != nil {
+				cExp.Close()
+			}
+			require_Contains(t, lineExp, "Authorization Violation")
+		})
+	}
 }

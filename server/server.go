@@ -1674,19 +1674,13 @@ func (s *Server) configureResolver() error {
 			case *DirAccResolver:
 				dar.Lock()
 				if dar.DirJWTStore.verify == nil {
-					dar.DirJWTStore.verify = func(claimJWT string) (*jwt.AccountClaims, error) {
-						ac, _, err := s.verifyAccountClaims(claimJWT)
-						return ac, err
-					}
+					dar.DirJWTStore.verify = s.verifyAccountClaimsForStore
 				}
 				dar.Unlock()
 			case *CacheDirAccResolver:
 				dar.Lock()
 				if dar.DirJWTStore.verify == nil {
-					dar.DirJWTStore.verify = func(claimJWT string) (*jwt.AccountClaims, error) {
-						ac, _, err := s.verifyAccountClaims(claimJWT)
-						return ac, err
-					}
+					dar.DirJWTStore.verify = s.verifyAccountClaimsForStore
 				}
 				dar.Unlock()
 			}
@@ -2764,6 +2758,27 @@ func (s *Server) verifyAccountClaims(claimJWT string) (*jwt.AccountClaims, strin
 		return nil, _EMPTY_, ErrAccountValidation
 	}
 	return accClaims, claimJWT, nil
+}
+
+// verifyAccountClaimsForStore verifies an account JWT's cryptographic signature,
+// trusted issuer, and non-time structural validity for resolver storage/preloading.
+// Validity window checks (exp/nbf) are intentionally deferred to verifyAccountClaims
+// at account lookup/load time so an expired tenant preload or synced store entry
+// cannot prevent server startup.
+func (s *Server) verifyAccountClaimsForStore(claimJWT string) (*jwt.AccountClaims, error) {
+	accClaims, err := s.decodeAccountClaims(claimJWT)
+	if err != nil {
+		return nil, err
+	}
+	if !s.isTrustedIssuer(accClaims.Issuer) {
+		return nil, ErrAccountValidation
+	}
+	vr := jwt.CreateValidationResults()
+	accClaims.Validate(vr)
+	if vr.IsBlocking(false) {
+		return nil, ErrAccountValidation
+	}
+	return accClaims, nil
 }
 
 // This will fetch an account from a resolver if defined.
