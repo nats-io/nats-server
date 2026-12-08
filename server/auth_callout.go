@@ -368,12 +368,14 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 
 		c.mu.Lock()
 		c.flags.set(authCallout)
+		// Clear sentinel pubKey unconditionally so allowed_algorithms reload does not
+		// mistake the sentinel's classical subject for an NKey-authenticated user.
+		c.pubKey = _EMPTY_
 		// See if the response wants to override the username.
 		if arc.Name != _EMPTY_ {
 			c.opts.Username = arc.Name
 			// Clear any others.
 			c.opts.Nkey = _EMPTY_
-			c.pubKey = _EMPTY_
 			c.opts.Token = _EMPTY_
 		}
 		// Carry the user's tags and name onto the client, as with regular JWT auth.

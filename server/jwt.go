@@ -41,6 +41,45 @@ func canonicalKeyID(pubOrID string) string {
 	return pubOrID
 }
 
+func validateAllowedAlgorithms(algs []string) error {
+	for _, alg := range algs {
+		if !jwt.IsAllowedAlgorithm(alg) {
+			return fmt.Errorf("unsupported algorithm %q in allowed_algorithms", alg)
+		}
+	}
+	return nil
+}
+
+func nkeyAlgForJWTAlg(alg string) (nkeys.Alg, bool) {
+	switch alg {
+	case jwt.AlgorithmMLDSA44:
+		return nkeys.AlgMLDSA44, true
+	case jwt.AlgorithmMLDSA65:
+		return nkeys.AlgMLDSA65, true
+	case jwt.AlgorithmMLDSA87:
+		return nkeys.AlgMLDSA87, true
+	}
+	switch strings.ToLower(alg) {
+	case jwt.AlgorithmNkey, jwt.AlgorithmNkeyOld:
+		return nkeys.AlgEd25519, true
+	default:
+		return nkeys.AlgUnknown, false
+	}
+}
+
+func allowedKeyAlgsFromList(algs []string) map[nkeys.Alg]struct{} {
+	if len(algs) == 0 {
+		algs = jwt.AllowedAlgorithms()
+	}
+	m := make(map[nkeys.Alg]struct{}, len(algs))
+	for _, a := range algs {
+		if ka, ok := nkeyAlgForJWTAlg(a); ok {
+			m[ka] = struct{}{}
+		}
+	}
+	return m
+}
+
 // ReadOperatorJWT will read a jwt file for an operator claim. This can be a decorated file.
 func ReadOperatorJWT(jwtfile string) (*jwt.OperatorClaims, error) {
 	_, claim, err := readOperatorJWT(jwtfile)
@@ -152,8 +191,30 @@ func validateTrustedOperators(o *Options) error {
 		}
 	}
 
+	allowedKeyAlgs := allowedKeyAlgsFromList(o.AllowedAlgorithms)
+	var allowedJWTAlgs map[string]struct{}
+	if len(o.AllowedAlgorithms) > 0 {
+		allowedJWTAlgs = make(map[string]struct{}, len(o.AllowedAlgorithms))
+		for _, a := range o.AllowedAlgorithms {
+			allowedJWTAlgs[strings.ToLower(a)] = struct{}{}
+		}
+	}
 	srvMajor, srvMinor, srvUpdate, _ := versionComponents(VERSION)
 	for _, opc := range o.TrustedOperators {
+		if _, ok := allowedKeyAlgs[nkeys.Algorithm(opc.Issuer)]; !ok {
+			return fmt.Errorf("operator %s uses disallowed algorithm %q", opc.Subject, nkeys.Algorithm(opc.Issuer))
+		}
+		if len(allowedJWTAlgs) > 0 {
+			if rawJWT := findOperatorRawJWT(o, opc.Subject); rawJWT != _EMPTY_ {
+				if ut, err := jwt.ParseUnverified(rawJWT); err == nil {
+					if alg := ut.Algorithm(); alg != _EMPTY_ {
+						if _, ok := allowedJWTAlgs[strings.ToLower(alg)]; !ok {
+							return fmt.Errorf("operator %s uses disallowed JWT algorithm %q", opc.Subject, alg)
+						}
+					}
+				}
+			}
+		}
 		if major, minor, update, err := jwt.ParseServerVersion(opc.AssertServerVersion); err != nil {
 			return fmt.Errorf("operator %s expects version %s got error instead: %s",
 				opc.Subject, opc.AssertServerVersion, err)

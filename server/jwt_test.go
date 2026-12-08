@@ -266,6 +266,7 @@ func TestJWTUserBadTrusted(t *testing.T) {
 	// Now place bad trusted key
 	s.mu.Lock()
 	s.trustedKeys = []string{"bad"}
+	s.trustedKeyMap = nil
 	s.mu.Unlock()
 
 	buildMemAccResolver(s)
@@ -9300,6 +9301,82 @@ func TestJWTPQOperatorAndUserAuthMatrix(t *testing.T) {
 	}
 }
 
+func TestJWTPQAllowedAlgorithmsEnforcement(t *testing.T) {
+	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPQPub, _ := opPQ.PublicKey()
+	opEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opEdPub, _ := opEd.PublicKey()
+
+	oc := jwt.NewOperatorClaims(opPQPub)
+	oc.Name = "OP-MIX"
+	oc.SigningKeys.Add(opEdPub)
+	_, err = oc.Encode(opPQ)
+	require_NoError(t, err)
+
+	accPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	accPQPub, _ := accPQ.PublicKey()
+	accPQID, _ := accPQ.ID()
+	accEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	accEdPub, _ := accEd.PublicKey()
+
+	acPQ := jwt.NewAccountClaims(accPQPub)
+	acPQ.SigningKeys.Add(accEdPub)
+	ajwtPQ, err := acPQ.Encode(opPQ)
+	require_NoError(t, err)
+
+	uPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	uPQPub, _ := uPQ.PublicKey()
+	uPQjwt, err := jwt.NewUserClaims(uPQPub).Encode(accPQ)
+	require_NoError(t, err)
+
+	uEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	uEdPub, _ := uEd.PublicKey()
+	uEdc := jwt.NewUserClaims(uEdPub)
+	uEdc.IssuerAccount = accPQID
+	uEdjwt, err := uEdc.Encode(accEd)
+	require_NoError(t, err)
+
+	mr := &MemAccResolver{}
+	require_NoError(t, mr.Store(accPQID, ajwtPQ))
+
+	opts := DefaultOptions()
+	opts.Port = -1
+	opts.TrustedOperators = []*jwt.OperatorClaims{oc}
+	opts.AccountResolver = mr
+	opts.AllowedAlgorithms = []string{jwt.AlgorithmMLDSA44, jwt.AlgorithmMLDSA65, jwt.AlgorithmMLDSA87}
+	s := RunServer(opts)
+	defer s.Shutdown()
+
+	connPQ, _, linePQ := pqConnectRaw(t, s, uPQjwt, uPQ)
+	require_True(t, connPQ != nil)
+	connPQ.Close()
+	require_True(t, strings.HasPrefix(linePQ, "+OK"))
+
+	connEd, _, lineEd := pqConnectRaw(t, s, uEdjwt, uEd)
+	if connEd != nil {
+		connEd.Close()
+	}
+	require_Contains(t, lineEd, "Authorization Violation")
+
+	// Verify distinct JOSE alg identifiers ("ed25519" vs "ed25519-nkey") are enforced for operators.
+	confDisallowedOp := createConfFile(t, []byte(fmt.Sprintf(`
+		listen: 127.0.0.1:-1
+		operator: %s
+		resolver: MEMORY
+		allowed_algorithms: ["ed25519-nkey"]
+	`, ojwt)))
+	defer removeFile(t, confDisallowedOp)
+	_, err = NewServer(LoadConfig(confDisallowedOp))
+	require_Error(t, err)
+	require_Contains(t, err.Error(), "disallowed JWT algorithm")
+}
+
 func TestJWTPQCrossAccountActivation(t *testing.T) {
 	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
@@ -9647,6 +9724,85 @@ func TestJWTPQ2AccountPrincipalStrictAndLiveEviction(t *testing.T) {
 	require_True(t, ncSK.IsConnected())
 }
 
+func TestJWTPQ2DowngradeRatchetAndPQOnlyAllowedAlgs(t *testing.T) {
+	opPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opPQPub, _ := opPQ.PublicKey()
+	oc := jwt.NewOperatorClaims(opPQPub)
+	oc.Name = "OP-PQONLY"
+	_, err := oc.Encode(opPQ)
+	require_NoError(t, err)
+
+	accOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	accOldPub, _ := accOld.PublicKey()
+	accP1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accP1Pub, _ := accP1.PublicKey()
+	accSK, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accSKPub, _ := accSK.PublicKey()
+
+	// Migrated account: sub = A_old (opaque ID), PublicKey = P1, SigningKeys still contains A_old + PQ SK.
+	ac := jwt.NewAccountClaims(accOldPub)
+	ac.Name = "MIG"
+	ac.PublicKey = accP1Pub
+	ac.SigningKeys.Add(accOldPub, accSKPub)
+	acJWT, err := ac.Encode(opPQ)
+	require_NoError(t, err)
+
+	mr := &MemAccResolver{}
+	require_NoError(t, mr.Store(accOldPub, acJWT))
+
+	// Server configured with PQ-only allowed_algorithms (Ed25519 disallowed).
+	opts := DefaultOptions()
+	opts.Port = -1
+	opts.TrustedOperators = []*jwt.OperatorClaims{oc}
+	opts.AccountResolver = mr
+	opts.AllowedAlgorithms = []string{jwt.AlgorithmMLDSA44, jwt.AlgorithmMLDSA65, jwt.AlgorithmMLDSA87}
+	s := RunServer(opts)
+	defer s.Shutdown()
+
+	// Guardrail 1: Migrated account JWT loads cleanly on PQ-only server; PQ user connects, Ed25519 user is rejected.
+	uPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	uPQPub, _ := uPQ.PublicKey()
+	uPQSeed, _ := uPQ.Seed()
+	ucPQ := jwt.NewUserClaims(uPQPub)
+	ucPQ.IssuerAccount = accOldPub
+	uPQJWT, err := ucPQ.Encode(accSK)
+	require_NoError(t, err)
+	pqCreds, err := jwt.FormatUserConfigWithKey(uPQJWT, uPQSeed, accSKPub)
+	require_NoError(t, err)
+	pqFile := filepath.Join(t.TempDir(), "pq.creds")
+	require_NoError(t, os.WriteFile(pqFile, pqCreds, 0600))
+
+	ncPQ, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, pqFile), nats.NoReconnect())
+	require_NoError(t, err)
+	defer ncPQ.Close()
+
+	uEd, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	uEdPub, _ := uEd.PublicKey()
+	uEdSeed, _ := uEd.Seed()
+	uEdJWT, err := jwt.NewUserClaims(uEdPub).Encode(accOld)
+	require_NoError(t, err)
+	edCreds, err := jwt.FormatUserConfig(uEdJWT, uEdSeed)
+	require_NoError(t, err)
+	edFile := filepath.Join(t.TempDir(), "ed.creds")
+	require_NoError(t, os.WriteFile(edFile, edCreds, 0600))
+	if ncEd, err := nats.Connect(s.ClientURL(), nats.UserCredentials(edFile), nats.NoReconnect()); err == nil {
+		ncEd.Close()
+		t.Fatalf("expected Ed25519 user to be rejected on PQ-only server")
+	}
+
+	// Guardrail 4: Attempting to downgrade PublicKey != "" back to "" is rejected!
+	acDown := jwt.NewAccountClaims(accOldPub)
+	acDown.Name = "MIG"
+	acDownJWT, err := acDown.Encode(opPQ)
+	require_NoError(t, err)
+
+	acc, err := s.LookupAccount(accOldPub)
+	require_NoError(t, err)
+	err = s.updateAccountWithClaimJWT(acc, acDownJWT)
+	require_Error(t, err, errAccountPublicKeyDowngrade)
+	require_Equal(t, acc.principalPublicKey(), accP1Pub)
+}
+
 func TestJWTPQ2ReviewerAuditRegressions(t *testing.T) {
 	// 1. Strict operator with zero signing keys is rejected (never turns off AuthRequired / operatorMode).
 	opEmpty, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
@@ -9708,6 +9864,32 @@ func TestJWTPQ2ReviewerAuditRegressions(t *testing.T) {
 	otherAC.Name = "OTHER"
 	sDom.UpdateAccountClaims(accLoaded, otherAC)
 	require_Equal(t, accLoaded.principalPublicKey(), pqAccPub)
+
+	// 4. Leaf listener with configured NKey enforces allowed_algorithms (rejects classical leaf NKey on PQ-only server).
+	leafEd, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	leafEdPub, _ := leafEd.PublicKey()
+	leafEdSeed, _ := leafEd.Seed()
+	optsLeaf := DefaultOptions()
+	optsLeaf.Port = -1
+	optsLeaf.LeafNode.Host = "127.0.0.1"
+	optsLeaf.LeafNode.Port = -1
+	optsLeaf.LeafNode.Nkey = leafEdPub
+	optsLeaf.AllowedAlgorithms = []string{jwt.AlgorithmMLDSA44}
+	sHub := RunServer(optsLeaf)
+	defer sHub.Shutdown()
+
+	hubURL := fmt.Sprintf("nats-leaf://127.0.0.1:%d", sHub.opts.LeafNode.Port)
+	seedFile := filepath.Join(t.TempDir(), "leaf.seed")
+	require_NoError(t, os.WriteFile(seedFile, leafEdSeed, 0600))
+	remoteURL, err := url.Parse(hubURL)
+	require_NoError(t, err)
+	optsRemote := DefaultOptions()
+	optsRemote.Port = -1
+	optsRemote.LeafNode.Remotes = []*RemoteLeafOpts{{URLs: []*url.URL{remoteURL}, Credentials: seedFile}}
+	sLeaf := RunServer(optsRemote)
+	defer sLeaf.Shutdown()
+	time.Sleep(250 * time.Millisecond)
+	require_Equal(t, sHub.NumLeafNodes(), 0)
 
 	// 5. Activation expiry invalidates narrower stream imports (foo.bar under foo.>)
 	// and renamed service imports (local.svc -> svc.api under svc.>).

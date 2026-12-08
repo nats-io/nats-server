@@ -14,6 +14,7 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/tls"
 	"encoding/base64"
@@ -8305,5 +8306,292 @@ func testConfigReloadAddsAccountServiceImport(t *testing.T, sysLine string) {
 	defer ncP.Close()
 	if _, err := ncP.Request("svc.other", []byte("hello"), time.Second); err != nil {
 		t.Fatalf("Service import between two accounts added by the same reload is not working: %v", err)
+	}
+}
+
+func TestReloadPQAllowedAlgorithmsAndMaxConnectLine(t *testing.T) {
+	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPQPub, _ := opPQ.PublicKey()
+	opEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opEdPub, _ := opEd.PublicKey()
+
+	oc := jwt.NewOperatorClaims(opPQPub)
+	oc.Name = "OP-RELOAD"
+	oc.SigningKeys.Add(opEdPub)
+	opJWT, err := oc.Encode(opPQ)
+	require_NoError(t, err)
+
+	accPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	accPQPub, _ := accPQ.PublicKey()
+	accPQID, _ := accPQ.ID()
+	accEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	accEdPub, _ := accEd.PublicKey()
+
+	ac := jwt.NewAccountClaims(accPQPub)
+	ac.SigningKeys.Add(accEdPub)
+	ajwt, err := ac.Encode(opPQ)
+	require_NoError(t, err)
+
+	// Separate account signed by Ed25519 operator signing key (to verify cached account is rejected after reload).
+	accOpEd, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	accOpEdPub, _ := accOpEd.PublicKey()
+	ajwtOpEd, err := jwt.NewAccountClaims(accOpEdPub).Encode(opEd)
+	require_NoError(t, err)
+
+	uEd, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	uEdPub, _ := uEd.PublicKey()
+	uEdC := jwt.NewUserClaims(uEdPub)
+	uEdC.IssuerAccount = accPQID
+	uEdJWT, err := uEdC.Encode(accEd)
+	require_NoError(t, err)
+
+	uOpEd, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	uOpEdPub, _ := uOpEd.PublicKey()
+	uOpEdJWT, err := jwt.NewUserClaims(uOpEdPub).Encode(accOpEd)
+	require_NoError(t, err)
+
+	uPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	uPQPub, _ := uPQ.PublicKey()
+	uPQJWT, err := jwt.NewUserClaims(uPQPub).Encode(accPQ)
+	require_NoError(t, err)
+
+	renderConf := func(algs string, maxConnLine int) []byte {
+		return []byte(fmt.Sprintf(`
+			listen: 127.0.0.1:-1
+			max_connect_line: %d
+			allowed_algorithms: [%s]
+			operator: %s
+			resolver: MEM
+			resolver_preload: {
+				%s: %s
+				%s: %s
+			}
+		`, maxConnLine, algs, opJWT, accPQID, ajwt, accOpEdPub, ajwtOpEd))
+	}
+
+	conf := createConfFile(t, renderConf(`"ML-DSA-44", "ed25519-nkey"`, 32768))
+	defer removeFile(t, conf)
+	s, opts := RunServerWithConfig(conf)
+	defer s.Shutdown()
+	require_Equal(t, opts.MaxConnectLine, int32(32768))
+
+	// Before reload: keep a live Ed25519 connection open AND populate cached accOpEd.
+	cLiveEd, _, l1 := pqConnectRaw(t, s, uEdJWT, uEd)
+	require_True(t, cLiveEd != nil)
+	defer cLiveEd.Close()
+	require_True(t, strings.HasPrefix(l1, "+OK"))
+
+	cCached, _, lCached := pqConnectRaw(t, s, uOpEdJWT, uOpEd)
+	require_True(t, cCached != nil)
+	cCached.Close()
+	require_True(t, strings.HasPrefix(lCached, "+OK"))
+
+	// Hot reload to ML-DSA-44 only + 128KB max_connect_line.
+	require_NoError(t, os.WriteFile(conf, renderConf(`"ML-DSA-44"`, 131072), 0600))
+	require_NoError(t, s.Reload())
+	require_Equal(t, s.getOpts().MaxConnectLine, int32(131072))
+
+	// Live Ed25519 connection must be evicted by reload (either direct close or -ERR then close).
+	cLiveEd.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 256)
+	var readErr error
+	for {
+		_, readErr = cLiveEd.Read(buf)
+		if readErr != nil {
+			break
+		}
+	}
+	require_Error(t, readErr)
+	if ne, ok := readErr.(net.Error); ok && ne.Timeout() {
+		t.Fatalf("expected live Ed25519 connection to be closed on reload, got read timeout: %v", readErr)
+	}
+
+	// Cached account signed by now-disallowed Ed25519 operator key is no longer trusted.
+	require_False(t, s.isTrustedIssuer(opEdPub))
+
+	// After reload: Ed25519 rejected, ML-DSA-44 allowed.
+	c2, _, l2 := pqConnectRaw(t, s, uEdJWT, uEd)
+	if c2 != nil {
+		c2.Close()
+	}
+	require_Contains(t, l2, "Authorization Violation")
+
+	c3, _, l3 := pqConnectRaw(t, s, uPQJWT, uPQ)
+	require_True(t, c3 != nil)
+	c3.Close()
+	if !strings.HasPrefix(l3, "+OK") {
+		t.Fatalf("expected +OK for ML-DSA-44 user after reload, got: %q", l3)
+	}
+}
+
+func TestReloadPQAllowedAlgorithmsParentChainAndProxyKey(t *testing.T) {
+	// 1. Classical Ed25519 operator: tightening allowed_algorithms to ML-DSA-44 only
+	// must fail Reload() because the parent operator JWT/key is Ed25519!
+	opEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opEdPub, _ := opEd.PublicKey()
+
+	oc := jwt.NewOperatorClaims(opEdPub)
+	oc.Name = "OP-PARENT-ED"
+	ojwt, err := oc.Encode(opEd)
+	require_NoError(t, err)
+
+	accEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	accEdPub, _ := accEd.PublicKey()
+	ac := jwt.NewAccountClaims(accEdPub)
+	ac.Name = "ACC-ED"
+	ajwt, err := ac.Encode(opEd)
+	require_NoError(t, err)
+
+	uEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	uEdPub, _ := uEd.PublicKey()
+	uEdJWT, err := jwt.NewUserClaims(uEdPub).Encode(accEd)
+	require_NoError(t, err)
+
+	renderParentConf := func(algs string) []byte {
+		return fmt.Appendf(nil, `
+			port: -1
+			allowed_algorithms: [%s]
+			operator: %s
+			resolver: MEMORY
+			resolver_preload: {
+				%s: %s
+			}
+		`, algs, ojwt, accEdPub, ajwt)
+	}
+
+	conf := createConfFile(t, renderParentConf(`"ML-DSA-44", "ed25519-nkey"`))
+	defer removeFile(t, conf)
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	cLive, _, line := pqConnectRaw(t, s, uEdJWT, uEd)
+	require_True(t, cLive != nil)
+	defer cLive.Close()
+	require_True(t, strings.HasPrefix(line, "+OK"))
+
+	// Tightening allowed_algorithms to ML-DSA-44 only must fail Reload() while the
+	// operator itself is still Ed25519 (rejecting disallowed parent operator JWT).
+	require_NoError(t, os.WriteFile(conf, renderParentConf(`"ML-DSA-44"`), 0600))
+	require_Error(t, s.Reload())
+	s.Shutdown()
+
+	// 2. ML-DSA-44 operator with an ML-DSA-65 signing key + Ed25519 proxy key:
+	// - Live ML-DSA-44 user on ML-DSA-44 account signed by ML-DSA-65 operator SK -> evicted on reload!
+	// - Live ML-DSA-44 user on ML-DSA-44 account connected via Ed25519 proxy key -> evicted on reload!
+	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPQPub, _ := opPQ.PublicKey()
+	opSK65, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA65)
+	require_NoError(t, err)
+	opSK65Pub, _ := opSK65.PublicKey()
+
+	ocPQ := jwt.NewOperatorClaims(opPQPub)
+	ocPQ.Name = "OP-PQ"
+	ocPQ.SigningKeys.Add(opSK65Pub)
+	ojwtPQ, err := ocPQ.Encode(opPQ)
+	require_NoError(t, err)
+
+	// Account 1: ML-DSA-44 account signed by ML-DSA-65 operator SK (only parent account JWT alg is disallowed on reload).
+	acc1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	acc1Pub, _ := acc1.PublicKey()
+	acc1ID, _ := acc1.ID()
+	ajwt1, err := jwt.NewAccountClaims(acc1Pub).Encode(opSK65)
+	require_NoError(t, err)
+	u1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	u1Pub, _ := u1.PublicKey()
+	u1JWT, err := jwt.NewUserClaims(u1Pub).Encode(acc1)
+	require_NoError(t, err)
+
+	// Account 2: ML-DSA-44 account signed by ML-DSA-44 operator key, connected via Ed25519 proxyKey.
+	acc2, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	acc2Pub, _ := acc2.PublicKey()
+	acc2ID, _ := acc2.ID()
+	ajwt2, err := jwt.NewAccountClaims(acc2Pub).Encode(opPQ)
+	require_NoError(t, err)
+	u2, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	u2Pub, _ := u2.PublicKey()
+	uc2 := jwt.NewUserClaims(u2Pub)
+	uc2.ProxyRequired = true
+	u2JWT, err := uc2.Encode(acc2)
+	require_NoError(t, err)
+
+	proxyKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	proxyPub, _ := proxyKP.PublicKey()
+
+	renderConf2 := func(algs string) []byte {
+		return fmt.Appendf(nil, `
+			port: -1
+			allowed_algorithms: [%s]
+			operator: %s
+			proxies: {
+				trusted: [{key: %q}]
+			}
+			resolver: MEMORY
+			resolver_preload: {
+				%s: %s
+				%s: %s
+			}
+		`, algs, ojwtPQ, proxyPub, acc1ID, ajwt1, acc2ID, ajwt2)
+	}
+
+	conf2 := createConfFile(t, renderConf2(`"ML-DSA-44", "ML-DSA-65", "ed25519-nkey"`))
+	defer removeFile(t, conf2)
+	s2, _ := RunServerWithConfig(conf2)
+	defer s2.Shutdown()
+
+	// Connect u1 (ML-DSA-44 user under ML-DSA-65-signed account).
+	c1, _, l1 := pqConnectRaw(t, s2, u1JWT, u1)
+	require_True(t, c1 != nil)
+	defer c1.Close()
+	require_True(t, strings.HasPrefix(l1, "+OK"))
+
+	// Connect u2 (ML-DSA-44 user under ML-DSA-44 account, via Ed25519 proxy key).
+	c2, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", s2.Addr().(*net.TCPAddr).Port), 2*time.Second)
+	require_NoError(t, err)
+	defer c2.Close()
+	br2 := bufio.NewReader(c2)
+	infoLine, err := br2.ReadString('\n')
+	require_NoError(t, err)
+	var info2 struct {
+		Nonce string `json:"nonce"`
+	}
+	require_NoError(t, json.Unmarshal([]byte(strings.TrimPrefix(strings.TrimSpace(infoLine), "INFO ")), &info2))
+	u2Sig, err := signAuthNonce(u2, []byte(info2.Nonce), nkeys.ContextClientAuthNonceV1)
+	require_NoError(t, err)
+	proxySig, err := signAuthNonce(proxyKP, []byte(info2.Nonce), nkeys.ContextProxyAuthNonceV1)
+	require_NoError(t, err)
+	_, err = fmt.Fprintf(c2, "CONNECT {\"jwt\":%q,\"sig\":%q,\"proxy_sig\":%q,\"verbose\":true}\r\nPING\r\n",
+		u2JWT, base64.RawURLEncoding.EncodeToString(u2Sig), base64.RawURLEncoding.EncodeToString(proxySig))
+	require_NoError(t, err)
+	l2, err := br2.ReadString('\n')
+	require_NoError(t, err)
+	require_True(t, strings.HasPrefix(l2, "+OK"))
+
+	// Reload to ML-DSA-44 only: BOTH c1 (ML-DSA-65 parent account sig) and c2 (Ed25519 proxyKey) must be closed!
+	require_NoError(t, os.WriteFile(conf2, renderConf2(`"ML-DSA-44"`), 0600))
+	require_NoError(t, s2.Reload())
+
+	for name, conn := range map[string]net.Conn{"mldsa65-account-sig": c1, "ed25519-proxy-key": c2} {
+		conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 256)
+		var rerr error
+		for {
+			_, rerr = conn.Read(buf)
+			if rerr != nil {
+				break
+			}
+		}
+		require_Error(t, rerr)
+		if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
+			t.Fatalf("expected %s connection to be closed on allowed_algorithms reload, got timeout", name)
+		}
 	}
 }

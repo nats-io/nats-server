@@ -286,11 +286,14 @@ type Server struct {
 	ldmCh chan bool
 
 	// Trusted public operator keys.
-	trustedKeys []string
+	trustedKeys   []string
+	trustedKeyMap map[string][]trustedOperatorKey
 	// Lock-free indicator of operator mode (true iff trustedKeys != nil).
 	operatorMode atomic.Bool
 	// map of trusted keys to operator setting StrictSigningKeyUsage
 	strictSigningKeyUsage map[string]struct{}
+	// Allowed JOSE/NKey algorithms policy (lock-free atomic snapshot).
+	allowedPolicy atomic.Pointer[allowedAlgsPolicy]
 
 	// We use this to minimize mem copies for requests to monitoring
 	// endpoint /varz (when it comes from http).
@@ -840,6 +843,9 @@ func NewServer(opts *Options) (*Server, error) {
 		s.connRateCounter = newRateCounter(opts.tlsConfigOpts.RateLimit)
 	}
 
+	// Initialize allowed algorithms policy.
+	s.setAllowedAlgorithmsLocked(opts.AllowedAlgorithms)
+
 	// Trusted root operator keys.
 	if !s.processTrustedKeys() {
 		return nil, fmt.Errorf("Error processing trusted operator keys")
@@ -1214,6 +1220,9 @@ func validateOptions(o *Options) error {
 	}
 	if o.ServerName != _EMPTY_ && strings.Contains(o.ServerName, " ") {
 		return errors.New("server name cannot contain spaces")
+	}
+	if err := validateAllowedAlgorithms(o.AllowedAlgorithms); err != nil {
+		return err
 	}
 	// Check that the trust configuration is correct.
 	if err := validateTrustedOperators(o); err != nil {
@@ -1616,7 +1625,7 @@ func (s *Server) configureResolver() error {
 				}
 				dar.Unlock()
 			}
-			entries, err := validateResolverPreloads(opts.resolverPreloads, s.resolveOperatorKey, nil, s.Warnf)
+			entries, err := validateResolverPreloads(opts.resolverPreloads, s.resolveOperatorKey, s.verifyOptions(), s.Warnf)
 			if err != nil {
 				return err
 			}
@@ -1660,6 +1669,12 @@ func validateResolverPreloads(
 			return nil, fmt.Errorf("preload account error for %q: jwt subject %q does not match preload key", k, ut.Subject())
 		}
 		if _, err := ut.Verify(resolveKey, verifyOpts...); err != nil {
+			if errors.Is(err, jwt.ErrAlgorithmNotAllowed) {
+				if warnf != nil {
+					warnf("Preloaded account [%s] rejected by allowed_algorithms: %v", k, err)
+				}
+				continue
+			}
 			if errors.Is(err, jwt.ErrUnknownIssuer) {
 				if warnf != nil {
 					warnf("Skipping preloaded account [%s]: issuer %q is not trusted", k, ut.Issuer())
@@ -1684,15 +1699,22 @@ func validateResolverPreloadsForOpts(opts *Options) error {
 	if opts.AccountResolver != nil && opts.AccountResolver.IsReadOnly() {
 		return fmt.Errorf("resolver preloads only available for writeable resolver types MEM/DIR/CACHE_DIR")
 	}
+	allowedKeyAlgs := allowedKeyAlgsFromList(opts.AllowedAlgorithms)
+	var verifyOpts []jwt.VerifyOption
+	if len(opts.AllowedAlgorithms) > 0 {
+		verifyOpts = []jwt.VerifyOption{jwt.WithAllowedAlgorithms(opts.AllowedAlgorithms...)}
+	}
 	resolveKey := func(issuerID string) (string, bool) {
 		for _, tk := range opts.TrustedKeys {
 			if canonicalKeyID(tk) == issuerID {
-				return tk, true
+				if _, ok := allowedKeyAlgs[nkeys.Algorithm(tk)]; ok {
+					return tk, true
+				}
 			}
 		}
 		return _EMPTY_, false
 	}
-	_, err := validateResolverPreloads(opts.resolverPreloads, resolveKey, nil, nil)
+	_, err := validateResolverPreloads(opts.resolverPreloads, resolveKey, verifyOpts, nil)
 	return err
 }
 
@@ -1714,6 +1736,7 @@ func (s *Server) checkResolvePreloads() {
 		}
 		return _EMPTY_, false
 	}
+	verifyOpts := s.verifyOptions()
 	for k, v := range opts.resolverPreloads {
 		ut, err := jwt.ParseUnverified(v)
 		if err != nil || ut.Type() != jwt.AccountClaim {
@@ -1721,7 +1744,7 @@ func (s *Server) checkResolvePreloads() {
 			continue
 		}
 		var claims *jwt.AccountClaims
-		if verified, err := ut.Verify(resolveFromOpts); err == nil {
+		if verified, err := ut.Verify(resolveFromOpts, verifyOpts...); err == nil {
 			claims, _ = verified.(*jwt.AccountClaims)
 		} else if errors.Is(err, jwt.ErrUnknownIssuer) {
 			claims, _ = ut.UnverifiedClaims().(*jwt.AccountClaims)
@@ -1790,13 +1813,84 @@ func (s *Server) ActivePeers() (peers []string) {
 	return peers
 }
 
+type trustedOperatorKey struct {
+	pubKey    string
+	opSubjAlg nkeys.Alg
+	opJWTAlg  string
+}
+
+type allowedAlgsPolicy struct {
+	algs    []string
+	algSet  map[string]struct{}
+	keyAlgs map[nkeys.Alg]struct{}
+}
+
+func (s *Server) setAllowedAlgorithmsLocked(algs []string) {
+	var copied []string
+	var algSet map[string]struct{}
+	if len(algs) > 0 {
+		copied = append([]string(nil), algs...)
+		algSet = make(map[string]struct{}, len(algs))
+		for _, a := range algs {
+			algSet[strings.ToLower(a)] = struct{}{}
+		}
+	}
+	s.allowedPolicy.Store(&allowedAlgsPolicy{
+		algs:    copied,
+		algSet:  algSet,
+		keyAlgs: allowedKeyAlgsFromList(copied),
+	})
+}
+
+func (s *Server) verifyOptions() []jwt.VerifyOption {
+	p := s.allowedPolicy.Load()
+	if p == nil || len(p.algs) == 0 {
+		return nil
+	}
+	return []jwt.VerifyOption{jwt.WithAllowedAlgorithms(p.algs...)}
+}
+
+func (s *Server) isKeyAlgorithmAllowed(alg nkeys.Alg) bool {
+	p := s.allowedPolicy.Load()
+	if p == nil {
+		return true
+	}
+	_, ok := p.keyAlgs[alg]
+	return ok
+}
+
+func (s *Server) isJWTAlgorithmAllowed(alg string) bool {
+	p := s.allowedPolicy.Load()
+	if p == nil || len(p.algSet) == 0 {
+		return true
+	}
+	_, ok := p.algSet[strings.ToLower(alg)]
+	return ok
+}
+
 func (s *Server) resolveOperatorKeyLocked(issuerID string) (string, bool) {
 	if issuerID == _EMPTY_ {
 		return _EMPTY_, false
 	}
-	for _, tk := range s.trustedKeys {
-		if canonicalKeyID(tk) == issuerID {
-			return tk, true
+	if entries, ok := s.trustedKeyMap[issuerID]; ok && len(entries) > 0 {
+		for i := range entries {
+			e := &entries[i]
+			if !s.isKeyAlgorithmAllowed(nkeys.Algorithm(e.pubKey)) {
+				continue
+			}
+			if e.opSubjAlg != nkeys.AlgUnknown && !s.isKeyAlgorithmAllowed(e.opSubjAlg) {
+				continue
+			}
+			if e.opJWTAlg != _EMPTY_ && !s.isJWTAlgorithmAllowed(e.opJWTAlg) {
+				continue
+			}
+			return e.pubKey, true
+		}
+	} else {
+		for _, tk := range s.trustedKeys {
+			if canonicalKeyID(tk) == issuerID && s.isKeyAlgorithmAllowed(nkeys.Algorithm(tk)) {
+				return tk, true
+			}
 		}
 	}
 	return _EMPTY_, false
@@ -1806,6 +1900,21 @@ func (s *Server) resolveOperatorKey(issuerID string) (string, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.resolveOperatorKeyLocked(issuerID)
+}
+
+func (s *Server) addTrustedKeyEntryLocked(pubKey string, opSubjAlg nkeys.Alg, opJWTAlg string) {
+	if pubKey == _EMPTY_ {
+		return
+	}
+	id := canonicalKeyID(pubKey)
+	if s.trustedKeyMap == nil {
+		s.trustedKeyMap = make(map[string][]trustedOperatorKey)
+	}
+	s.trustedKeyMap[id] = append(s.trustedKeyMap[id], trustedOperatorKey{
+		pubKey:    pubKey,
+		opSubjAlg: opSubjAlg,
+		opJWTAlg:  opJWTAlg,
+	})
 }
 
 func (s *Server) isStrictSigningKeyOperator(issuer string) bool {
@@ -1839,6 +1948,7 @@ func (s *Server) isTrustedIssuer(issuer string) bool {
 // options-based trusted nkeys. Returns success.
 func (s *Server) processTrustedKeys() bool {
 	s.strictSigningKeyUsage = map[string]struct{}{}
+	s.trustedKeyMap = nil
 	opts := s.getOpts()
 	if trustedKeys != _EMPTY_ && !s.initStampedTrustedKeys() {
 		return false
@@ -1851,12 +1961,32 @@ func (s *Server) processTrustedKeys() bool {
 		// Keep s.trustedKeys non-nil in operator mode even if opts.TrustedKeys is empty.
 		s.trustedKeys = make([]string, len(opts.TrustedKeys))
 		copy(s.trustedKeys, opts.TrustedKeys)
-		for _, claim := range opts.TrustedOperators {
-			if !claim.StrictSigningKeyUsage {
-				continue
+		if len(opts.TrustedOperators) > 0 {
+			for _, claim := range opts.TrustedOperators {
+				opSubjAlg := nkeys.Algorithm(claim.Subject)
+				var opJWTAlg string
+				if rawJWT := findOperatorRawJWT(opts, claim.Subject); rawJWT != _EMPTY_ {
+					if ut, err := jwt.ParseUnverified(rawJWT); err == nil {
+						opJWTAlg = ut.Algorithm()
+					}
+				}
+				if !claim.StrictSigningKeyUsage {
+					pub := claim.SubjectPublicKey()
+					if pub == _EMPTY_ {
+						pub = claim.Subject
+					}
+					s.addTrustedKeyEntryLocked(pub, opSubjAlg, opJWTAlg)
+				}
+				for _, key := range claim.SigningKeys {
+					s.addTrustedKeyEntryLocked(key, opSubjAlg, opJWTAlg)
+					if claim.StrictSigningKeyUsage {
+						s.strictSigningKeyUsage[canonicalKeyID(key)] = struct{}{}
+					}
+				}
 			}
-			for _, key := range claim.SigningKeys {
-				s.strictSigningKeyUsage[canonicalKeyID(key)] = struct{}{}
+		} else {
+			for _, key := range s.trustedKeys {
+				s.addTrustedKeyEntryLocked(key, nkeys.AlgUnknown, _EMPTY_)
 			}
 		}
 	}
@@ -1893,6 +2023,9 @@ func (s *Server) initStampedTrustedKeys() bool {
 		return false
 	}
 	s.trustedKeys = tks
+	for _, key := range s.trustedKeys {
+		s.addTrustedKeyEntryLocked(key, nkeys.AlgUnknown, _EMPTY_)
+	}
 	return true
 }
 
@@ -2414,8 +2547,9 @@ func (s *Server) fetchAccountClaims(name string) (*jwt.AccountClaims, string, er
 }
 
 // decodeAccountClaims decodes and cryptographically verifies an account JWT
-// using the server's trusted operator keys.
+// using the server's trusted operator keys and allowed_algorithms policy.
 func (s *Server) decodeAccountClaims(claimJWT string) (*jwt.AccountClaims, error) {
+	opts := s.verifyOptions()
 	var (
 		claims jwt.Claims
 		err    error
@@ -2424,9 +2558,9 @@ func (s *Server) decodeAccountClaims(claimJWT string) (*jwt.AccountClaims, error
 	hasTrusted := s.trustedKeys != nil
 	s.mu.RUnlock()
 	if hasTrusted {
-		claims, err = jwt.DecodeWithResolver(claimJWT, s.resolveOperatorKey)
+		claims, err = jwt.DecodeWithResolver(claimJWT, s.resolveOperatorKey, opts...)
 	} else {
-		claims, err = jwt.DecodeWithOptions(claimJWT)
+		claims, err = jwt.DecodeWithOptions(claimJWT, opts...)
 	}
 	if err != nil {
 		return nil, err

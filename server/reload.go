@@ -29,6 +29,7 @@ import (
 	"github.com/klauspost/compress/s2"
 
 	"github.com/nats-io/jwt/v2"
+	"github.com/nats-io/nkeys"
 	"github.com/nats-io/nuid"
 )
 
@@ -687,6 +688,179 @@ func (m *maxConnectLineOption) Apply(server *Server) {
 		atomic.StoreInt32(&c.mccl, mccl)
 	}
 	server.Noticef("Reloaded: max_connect_line = %d", mccl)
+}
+
+type allowedAlgorithmsOption struct {
+	noopOption
+	newValue []string
+}
+
+func (a *allowedAlgorithmsOption) Apply(server *Server) {
+	server.mu.Lock()
+	server.setAllowedAlgorithmsLocked(a.newValue)
+	server.mu.Unlock()
+	server.Noticef("Reloaded: allowed_algorithms = %v", a.newValue)
+}
+
+// enforceAllowedAlgorithmsAfterReload runs after trusted operators and
+// reloadAuthorization have settled so simultaneous SIGHUP updates to operator,
+// resolver_preload, and allowed_algorithms do not falsely evict valid sessions.
+func (s *Server) enforceAllowedAlgorithmsAfterReload() {
+	s.mu.Lock()
+	conns := make([]*client, 0, len(s.clients)+len(s.leafs))
+	for _, c := range s.clients {
+		conns = append(conns, c)
+	}
+	for _, c := range s.leafs {
+		conns = append(conns, c)
+	}
+	s.mu.Unlock()
+
+	for _, c := range conns {
+		c.mu.Lock()
+		var jwtAlg, pubKey, proxyKey string
+		var isBearer bool
+		if c.user != nil {
+			jwtAlg = c.user.jwtAlg
+			isBearer = c.user.bearerToken
+		}
+		isAuthCallout := c.flags.isSet(authCallout)
+		if !isAuthCallout && !isBearer {
+			if c.pubKey != _EMPTY_ {
+				pubKey = c.pubKey
+			} else if c.opts.Nkey != _EMPTY_ {
+				pubKey = c.opts.Nkey
+			}
+		}
+		proxyKey = c.proxyKey
+		acc := c.acc
+		c.mu.Unlock()
+
+		disallowed := false
+		if jwtAlg != _EMPTY_ && !s.isJWTAlgorithmAllowed(jwtAlg) {
+			disallowed = true
+		}
+		if !disallowed && pubKey != _EMPTY_ {
+			if alg := nkeys.Algorithm(pubKey); alg != nkeys.AlgUnknown && !s.isKeyAlgorithmAllowed(alg) {
+				disallowed = true
+			}
+		}
+		if !disallowed && proxyKey != _EMPTY_ {
+			if alg := nkeys.Algorithm(proxyKey); alg != nkeys.AlgUnknown && !s.isKeyAlgorithmAllowed(alg) {
+				disallowed = true
+			}
+		}
+		if !disallowed && acc != nil {
+			acc.mu.RLock()
+			aIssuer := acc.Issuer
+			claimAlg := acc.claimAlg
+			claimJWT := acc.claimJWT
+			acc.mu.RUnlock()
+			if aIssuer != _EMPTY_ && !s.isTrustedIssuer(aIssuer) {
+				disallowed = true
+			}
+			if !disallowed {
+				if claimAlg == _EMPTY_ && claimJWT != _EMPTY_ {
+					if ut, err := jwt.ParseUnverified(claimJWT); err == nil {
+						claimAlg = ut.Algorithm()
+					}
+				}
+				if claimAlg != _EMPTY_ && !s.isJWTAlgorithmAllowed(claimAlg) {
+					disallowed = true
+				}
+			}
+		}
+		if disallowed {
+			c.Debugf("Closing connection using disallowed algorithm after reload")
+			c.closeConnection(AuthenticationViolation)
+		}
+	}
+
+	// Revalidate all token-protected stream and service imports against the updated
+	// allowed_algorithms policy so disallowed activations stop forwarding immediately.
+	s.revalidateAllTokenImports()
+}
+
+func (s *Server) revalidateAllTokenImports() {
+	// Collect unique exporter accounts first, then acquire each exporter's cmu
+	// outside s.mu (matching locksordering.txt: Account.cmu -> Server -> Account.mu)
+	// so revalidation never observes an exporter's exports map mid-rebuild.
+	exporters := map[*Account]struct{}{}
+	s.accounts.Range(func(_, v any) bool {
+		acc := v.(*Account)
+		acc.mu.RLock()
+		for _, im := range acc.imports.streams {
+			if im != nil && im.claim != nil && im.claim.Token != _EMPTY_ && im.acc != nil && im.acc != acc {
+				exporters[im.acc] = struct{}{}
+			}
+		}
+		for _, sis := range acc.imports.services {
+			for _, si := range sis {
+				if si != nil && si.claim != nil && si.claim.Token != _EMPTY_ && si.acc != nil && si.acc != acc {
+					exporters[si.acc] = struct{}{}
+				}
+			}
+		}
+		acc.mu.RUnlock()
+		return true
+	})
+
+	clients := map[*client]struct{}{}
+	awcsti := map[string]struct{}{}
+
+	for expAcc := range exporters {
+		expAcc.cmu.Lock()
+		s.mu.Lock()
+		s.accounts.Range(func(_, v any) bool {
+			acc := v.(*Account)
+			if acc == expAcc {
+				return true
+			}
+			acc.mu.Lock()
+			for _, im := range acc.imports.streams {
+				if im != nil && im.claim != nil && im.claim.Token != _EMPTY_ && im.acc == expAcc {
+					valid := expAcc.checkStreamImportAuthorized(acc, im.from, im.claim)
+					if im.invalid != !valid {
+						im.invalid = !valid
+						awcsti[acc.Name] = struct{}{}
+						for c := range acc.clients {
+							clients[c] = struct{}{}
+						}
+					}
+				}
+			}
+			for _, sis := range acc.imports.services {
+				for _, si := range sis {
+					if si != nil && si.claim != nil && si.claim.Token != _EMPTY_ && si.acc == expAcc {
+						si.invalid = !expAcc.checkServiceImportAuthorized(acc, si.to, si.claim)
+					}
+				}
+			}
+			acc.mu.Unlock()
+			return true
+		})
+		s.mu.Unlock()
+		expAcc.cmu.Unlock()
+	}
+
+	for c := range clients {
+		c.processSubsOnConfigReload(awcsti)
+	}
+}
+
+func findOperatorRawJWT(opts *Options, subject string) string {
+	if opts == nil || subject == _EMPTY_ {
+		return _EMPTY_
+	}
+	for _, raw := range opts.operatorJWT {
+		if raw == _EMPTY_ {
+			continue
+		}
+		if ut, err := jwt.ParseUnverified(raw); err == nil && ut.Subject() == subject {
+			return raw
+		}
+	}
+	return _EMPTY_
 }
 
 // maxPayloadOption implements the option interface for the `max_payload`
@@ -1922,6 +2096,8 @@ func diffOptions(s *Server, oldOpts, newOpts *Options) ([]option, error) {
 			diffOpts = append(diffOpts, &maxControlLineOption{newValue: newValue.(int32)})
 		case "maxconnectline":
 			diffOpts = append(diffOpts, &maxConnectLineOption{newValue: newValue.(int32)})
+		case "allowedalgorithms":
+			diffOpts = append(diffOpts, &allowedAlgorithmsOption{newValue: newValue.([]string)})
 		case "maxpayload":
 			diffOpts = append(diffOpts, &maxPayloadOption{newValue: newValue.(int32)})
 		case "pinginterval":
@@ -2234,10 +2410,15 @@ func (s *Server) applyOptions(ctx *reloadContext, opts []option) {
 		reloadJetstream    = false
 		jsEnabled          = false
 		isStatszChange     = false
+		enforceAllowedAlgs = false
 		co                 *clusterOption
 	)
 	for _, opt := range opts {
 		opt.Apply(s)
+		switch opt.(type) {
+		case *allowedAlgorithmsOption:
+			enforceAllowedAlgs = true
+		}
 		if opt.IsLoggingChange() {
 			reloadLogging = true
 		}
@@ -2273,6 +2454,9 @@ func (s *Server) applyOptions(ctx *reloadContext, opts []option) {
 	}
 	if reloadAuth {
 		s.reloadAuthorization(closeCallouts)
+	}
+	if enforceAllowedAlgs {
+		s.enforceAllowedAlgorithmsAfterReload()
 	}
 	if reloadClusterPerms {
 		s.reloadClusterPermissions(ctx.oldClusterPerms)

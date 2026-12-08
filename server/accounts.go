@@ -63,6 +63,7 @@ type Account struct {
 	Nkey         string
 	Issuer       string
 	claimJWT     string
+	claimAlg     string
 	updated      time.Time
 	mu           sync.RWMutex
 	smu          sync.Mutex // serializes route interest updates
@@ -3197,17 +3198,22 @@ func (a *Account) checkActivation(importAcc *Account, claim *jwt.Import, ea *exp
 	// Create a quick clone so we can inline Token JWT.
 	clone := *claim
 
+	var verifyOpts []jwt.VerifyOption
+	if a.srv != nil {
+		verifyOpts = a.srv.verifyOptions()
+	}
+
 	if importAcc == nil || clone.Account != a.Name {
 		return false
 	}
 	vr := jwt.CreateValidationResults()
-	clone.ValidateWithResolver(&jwt.AccountClaims{ClaimsData: jwt.ClaimsData{Subject: importAcc.Name}}, a.resolveKeyNoLock, vr)
+	clone.ValidateWithResolver(&jwt.AccountClaims{ClaimsData: jwt.ClaimsData{Subject: importAcc.Name}}, a.resolveKeyNoLock, vr, verifyOpts...)
 	if vr.IsBlocking(true) {
 		return false
 	}
 
 	// Verify activation token cryptographically using the exporting account's keys.
-	claims, err := jwt.DecodeWithResolver(clone.Token, a.resolveKeyNoLock)
+	claims, err := jwt.DecodeWithResolver(clone.Token, a.resolveKeyNoLock, verifyOpts...)
 	if err != nil {
 		return false
 	}
@@ -3657,7 +3663,7 @@ func (a *Account) isAllowedAcount(acc string) bool {
 
 // updateAccountClaimsWithRefresh will update an existing account with new claims.
 // If refreshImportingAccounts is true it will also update incomplete dependent accounts.
-// When rawClaimJWT is non-empty, Issuer and claimJWT are committed atomically
+// When rawClaimJWT is non-empty, Issuer, claimJWT, and claimAlg are committed atomically
 // under the serialized claim-update lock only if the update passes all checks.
 // This will replace any exports or imports previously defined.
 // Lock MUST NOT be held upon entry.
@@ -3690,6 +3696,12 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 		accIssuer = ac.Issuer
 	}
 	opStrict := s.isStrictSigningKeyOperator(accIssuer)
+	var claimAlg string
+	if rawClaimJWT != _EMPTY_ {
+		if ut, err := jwt.ParseUnverified(rawClaimJWT); err == nil {
+			claimAlg = ut.Algorithm()
+		}
+	}
 
 	s.Debugf("Updating account claims: %s/%s", a.Name, ac.Name)
 	a.checkExpiration(ac.Claims())
@@ -3697,6 +3709,9 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 	a.mu.Lock()
 	if ac.Issuer != _EMPTY_ {
 		a.Issuer = ac.Issuer
+	}
+	if rawClaimJWT != _EMPTY_ {
+		a.claimAlg = claimAlg
 	}
 	// Clone to update, only select certain fields.
 	old := &Account{
@@ -4635,7 +4650,7 @@ func handleDeleteRequest(store *DirJWTStore, s *Server, msg []byte, reply string
 	}
 	// Only operator and operator signing key are allowed to delete
 	var gk *jwt.GenericClaims
-	claims, err := jwt.DecodeWithResolver(string(msg), s.resolveOperatorKey)
+	claims, err := jwt.DecodeWithResolver(string(msg), s.resolveOperatorKey, s.verifyOptions()...)
 	if err != nil {
 		if errors.Is(err, jwt.ErrUnknownIssuer) {
 			if ut, perr := jwt.ParseGenericUnverified(string(msg)); perr == nil {

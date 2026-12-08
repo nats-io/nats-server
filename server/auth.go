@@ -73,6 +73,7 @@ type NkeyUser struct {
 	bearerToken            bool
 	jwtIssuer              string
 	jwtIssuerAccount       string
+	jwtAlg                 string
 	// Limits from the user JWT, set if built from one.
 	limits *jwt.NatsLimits
 }
@@ -1037,12 +1038,23 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options) (au
 		}
 		acc.mu.RLock()
 		aissuer := acc.Issuer
+		accClaimAlg := acc.claimAlg
+		accClaimJWT := acc.claimJWT
 		acc.mu.RUnlock()
 		if !s.isTrustedIssuer(aissuer) {
 			c.Debugf("Account JWT not signed by trusted operator")
 			return false
 		}
-		verified, err := ut.Verify(acc.resolveKey)
+		if accClaimAlg == _EMPTY_ && accClaimJWT != _EMPTY_ {
+			if accUT, err := jwt.ParseUnverified(accClaimJWT); err == nil {
+				accClaimAlg = accUT.Algorithm()
+			}
+		}
+		if accClaimAlg != _EMPTY_ && !s.isJWTAlgorithmAllowed(accClaimAlg) {
+			c.Debugf("Account JWT uses disallowed algorithm %q", accClaimAlg)
+			return false
+		}
+		verified, err := ut.Verify(acc.resolveKey, s.verifyOptions()...)
 		if err != nil {
 			c.Debugf("User JWT not valid: %v", err)
 			return false
@@ -1153,6 +1165,10 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options) (au
 			if userPub == _EMPTY_ {
 				userPub = juc.Subject
 			}
+			if !s.isKeyAlgorithmAllowed(nkeys.Algorithm(userPub)) {
+				c.Debugf("User nkey algorithm %s not allowed", nkeys.Algorithm(userPub))
+				return false
+			}
 			pub, err := nkeys.FromPublicKey(userPub)
 			if err != nil {
 				c.Debugf("User nkey not valid: %v", err)
@@ -1178,6 +1194,7 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options) (au
 		}
 
 		nkey = buildInternalNkeyUser(juc, allowedConnTypes, acc)
+		nkey.jwtAlg = ut.Algorithm()
 		if err := c.RegisterNkeyUser(nkey); err != nil {
 			return false
 		}
@@ -1249,6 +1266,10 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options) (au
 					c.Debugf("Signature not valid base64")
 					return false
 				}
+			}
+			if !s.isKeyAlgorithmAllowed(nkeys.Algorithm(c.opts.Nkey)) {
+				c.Debugf("User nkey algorithm %s not allowed", nkeys.Algorithm(c.opts.Nkey))
+				return false
 			}
 			pub, err := nkeys.FromPublicKey(c.opts.Nkey)
 			if err != nil {
@@ -1352,6 +1373,9 @@ func (s *Server) proxyCheck(c *client, opts *Options) (bool, bool) {
 	keys := slices.Clone(s.proxiesKeyPairs)
 	s.mu.RUnlock()
 	for _, kp := range keys {
+		if !s.isKeyAlgorithmAllowed(kp.Algorithm()) {
+			continue
+		}
 		// We stop at the first that is valid.
 		if err := verifyAuthNonce(kp, c.nonce, sig, nkeys.ContextProxyAuthNonceV1); err == nil {
 			pub, _ := kp.PublicKey()
@@ -1692,6 +1716,10 @@ func (s *Server) isLeafNodeAuthorized(c *client) bool {
 				c.Debugf("Signature not valid base64")
 				return false
 			}
+		}
+		if !s.isKeyAlgorithmAllowed(nkeys.Algorithm(c.opts.Nkey)) {
+			c.Debugf("Leaf user nkey algorithm %s not allowed", nkeys.Algorithm(c.opts.Nkey))
+			return false
 		}
 		pub, err := nkeys.FromPublicKey(c.opts.Nkey)
 		if err != nil {

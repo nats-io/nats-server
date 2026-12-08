@@ -470,6 +470,7 @@ type Options struct {
 	AuthTimeout                float64       `json:"auth_timeout"`
 	MaxControlLine             int32         `json:"max_control_line"`
 	MaxConnectLine             int32         `json:"max_connect_line,omitempty"`
+	AllowedAlgorithms          []string      `json:"allowed_algorithms,omitempty"`
 	MaxPayload                 int32         `json:"max_payload"`
 	MaxPending                 int64         `json:"max_pending"`
 	NoFastProducerStall        bool          `json:"-"`
@@ -868,6 +869,9 @@ func (o *Options) Clone() *Options {
 		for i, g := range o.Gateway.Gateways {
 			clone.Gateway.Gateways[i] = g.clone()
 		}
+	}
+	if len(o.AllowedAlgorithms) > 0 {
+		clone.AllowedAlgorithms = append([]string(nil), o.AllowedAlgorithms...)
 	}
 	// FIXME(dlc) - clone leaf node stuff.
 	return clone
@@ -1393,6 +1397,21 @@ func (o *Options) processConfigFileLine(k string, v any, errors *[]error, warnin
 			return
 		}
 		o.MaxConnectLine = int32(v.(int64))
+	case "allowed_algorithms":
+		algs, err := parseStringArray("allowed_algorithms", tk, &lt, v, errors)
+		if err != nil {
+			return
+		}
+		if len(algs) == 0 {
+			*errors = append(*errors, &configErr{tk, "allowed_algorithms cannot be empty"})
+			return
+		}
+		for _, alg := range algs {
+			if !jwt.IsAllowedAlgorithm(alg) {
+				*errors = append(*errors, &configErr{tk, fmt.Sprintf("unsupported algorithm %q in allowed_algorithms", alg)})
+			}
+		}
+		o.AllowedAlgorithms = algs
 	case "max_payload":
 		if v.(int64) > 1<<31-1 {
 			err := &configErr{tk, fmt.Sprintf("%s value is too big", k)}
