@@ -8925,6 +8925,34 @@ func TestReloadPQ2AuditRegressions(t *testing.T) {
 	if m2, err := subEd.NextMsg(150 * time.Millisecond); err == nil {
 		t.Fatalf("expected Ed25519-activated import to stop after PQ-only reload, got %q", string(m2.Data))
 	}
+
+	// Reload 3: DirAccResolver stays attached (Server != nil) across SIGHUP reload!
+	dirResDir := t.TempDir()
+	dirConf := filepath.Join(confDir, "dir.conf")
+	dirOpFile := filepath.Join(confDir, "dirop.jwt")
+	require_NoError(t, os.WriteFile(dirOpFile, []byte(op1JWT), 0600))
+	renderDir := func() string {
+		return fmt.Sprintf(`
+			port: -1
+			operator: %q
+			system_account: %q
+			resolver: {
+				type: full
+				dir: %q
+			}
+			resolver_preload: {
+				%s: %s
+			}
+		`, dirOpFile, sysID, dirResDir, sysID, sysJWT)
+	}
+	require_NoError(t, os.WriteFile(dirConf, []byte(renderDir()), 0600))
+	sDir, _ := RunServerWithConfig(dirConf)
+	defer sDir.Shutdown()
+	require_NoError(t, os.WriteFile(dirOpFile, []byte(op1StrictJWT), 0600))
+	require_NoError(t, sDir.Reload())
+	dr, ok := sDir.AccountResolver().(*DirAccResolver)
+	require_True(t, ok && dr.Server == sDir && dr.DirJWTStore.verify != nil)
+	require_True(t, sDir.getOpts().AccountResolver == sDir.AccountResolver())
 }
 
 func TestReloadPQ2SanjayAuditRegressions(t *testing.T) {
@@ -9135,6 +9163,45 @@ func TestReloadPQ2SanjayAuditRegressions(t *testing.T) {
 			t.Fatalf("expected %s connection to survive simultaneous operator/preload/allowed_algorithms reload", name)
 		}
 	}
+
+	// P0 #4: Switching resolver type (MEMORY -> FULL) on reload MUST fail with ErrConfigReloadNotSupported.
+	badResConf := fmt.Sprintf(`
+		port: -1
+		operator: %q
+		system_account: %q
+		resolver: {
+			type: full
+			dir: %q
+		}
+	`, opFile, sysID, t.TempDir())
+	require_NoError(t, os.WriteFile(confFile, []byte(badResConf), 0600))
+	err = s.Reload()
+	require_Error(t, err, ErrConfigReloadNotSupported)
+
+	// P0 #4b: Changing DirAccResolver directory on reload MUST fail with ErrConfigReloadNotSupported.
+	d1, d2 := t.TempDir(), t.TempDir()
+	dConf := filepath.Join(confDir, "dir2.conf")
+	writeDirConf := func(dir string) {
+		cfg := fmt.Sprintf(`
+			port: -1
+			operator: %q
+			system_account: %q
+			resolver: {
+				type: full
+				dir: %q
+			}
+			resolver_preload: {
+				%s: %s
+			}
+		`, opFile, sysID, dir, sysID, sysJWT)
+		require_NoError(t, os.WriteFile(dConf, []byte(cfg), 0600))
+	}
+	writeDirConf(d1)
+	sDir, _ := RunServerWithConfig(dConf)
+	defer sDir.Shutdown()
+	writeDirConf(d2)
+	err = sDir.Reload()
+	require_Error(t, err, ErrConfigReloadNotSupported)
 
 	// P1 #8: Programmatic ReloadOptions tampering with rotated operator claims MUST fail.
 	ocOld := jwt.NewOperatorClaims(opOldPub)

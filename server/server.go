@@ -1629,11 +1629,31 @@ func (s *Server) configureAccounts(reloading bool) (map[string]struct{}, error) 
 // Lock is held on entry, but may be released/reacquired during this call.
 func (s *Server) configureResolver() error {
 	opts := s.getOpts()
-	s.accResolver = opts.AccountResolver
-	if opts.AccountResolver != nil {
+	// On config reload, preserve an already-started DirAccResolver/CacheDirAccResolver
+	// pointing to the same directory so its server pointer, verifier, and callbacks
+	// stay attached (closing the unstarted duplicate parsed from the config file).
+	keepExistingDirResolver := false
+	if s.accResolver != nil && opts.AccountResolver != nil && s.accResolver != opts.AccountResolver {
+		switch cur := s.accResolver.(type) {
+		case *DirAccResolver:
+			if next, ok := opts.AccountResolver.(*DirAccResolver); ok && cur.Server != nil && cur.directory == next.directory {
+				next.Close()
+				keepExistingDirResolver = true
+			}
+		case *CacheDirAccResolver:
+			if next, ok := opts.AccountResolver.(*CacheDirAccResolver); ok && cur.Server != nil && cur.directory == next.directory {
+				next.Close()
+				keepExistingDirResolver = true
+			}
+		}
+	}
+	if !keepExistingDirResolver {
+		s.accResolver = opts.AccountResolver
+	}
+	if s.accResolver != nil {
 		// For URL resolver, set the TLSConfig if specified.
 		if opts.AccountResolverTLSConfig != nil {
-			if ar, ok := opts.AccountResolver.(*URLAccResolver); ok {
+			if ar, ok := s.accResolver.(*URLAccResolver); ok {
 				if t, ok := ar.c.Transport.(*http.Transport); ok {
 					t.CloseIdleConnections()
 					t.TLSClientConfig = opts.AccountResolverTLSConfig.Clone()

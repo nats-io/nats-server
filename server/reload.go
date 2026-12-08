@@ -1915,7 +1915,13 @@ func (s *Server) Reload() error {
 		// TODO: Dump previous good config to a .bak file?
 		return err
 	}
-	return s.ReloadOptions(newOpts)
+	if err := s.ReloadOptions(newOpts); err != nil {
+		if newOpts.AccountResolver != nil {
+			newOpts.AccountResolver.Close()
+		}
+		return err
+	}
+	return nil
 }
 
 // waitForStartup blocks until Start() has finished. It returns
@@ -2096,6 +2102,24 @@ func (s *Server) reloadOptions(curOpts, newOpts *Options) error {
 	// Create a context that is used to pass special info that we may need
 	// while applying the new options.
 	ctx := reloadContext{oldClusterPerms: curOpts.Cluster.Permissions}
+	// Preserve an already-started DirAccResolver/CacheDirAccResolver before publishing
+	// newOpts so s.getOpts().AccountResolver never references a closed/unstarted copy.
+	s.mu.Lock()
+	if s.accResolver != nil && newOpts.AccountResolver != nil && s.accResolver != newOpts.AccountResolver {
+		switch cur := s.accResolver.(type) {
+		case *DirAccResolver:
+			if next, ok := newOpts.AccountResolver.(*DirAccResolver); ok && cur.Server != nil && cur.directory == next.directory {
+				next.Close()
+				newOpts.AccountResolver = cur
+			}
+		case *CacheDirAccResolver:
+			if next, ok := newOpts.AccountResolver.(*CacheDirAccResolver); ok && cur.Server != nil && cur.directory == next.directory {
+				next.Close()
+				newOpts.AccountResolver = cur
+			}
+		}
+	}
+	s.mu.Unlock()
 	s.setOpts(newOpts)
 	s.applyOptions(&ctx, changed)
 	return nil
@@ -2212,10 +2236,20 @@ func diffOptions(s *Server, oldOpts, newOpts *Options) ([]option, error) {
 			return nil, err
 		}
 
-		// accounts and users (referencing accounts) will always differ as accounts
-		// contain internal state, say locks etc..., so we don't bother here.
-		// This also avoids races with atomic stats counters
-		if optName != "accounts" && optName != "users" {
+		// accounts, users (referencing accounts), and accountresolver contain
+		// internal state (locks, atomic counters, background goroutines), so
+		// avoid reflect.DeepEqual on them to prevent data races.
+		if optName == "accountresolver" {
+			if oldValue == nil && newValue == nil {
+				continue
+			}
+			if oldValue != nil && newValue != nil {
+				ov, nv := reflect.ValueOf(oldValue), reflect.ValueOf(newValue)
+				if ov.Type() == nv.Type() && ov.Kind() == reflect.Pointer && ov.Pointer() == nv.Pointer() {
+					continue
+				}
+			}
+		} else if optName != "accounts" && optName != "users" {
 			if changed := !reflect.DeepEqual(oldValue, newValue); !changed {
 				// Check to make sure we are running JetStream if we think we should be.
 				if optName == "jetstream" && newValue.(bool) {
@@ -2348,10 +2382,14 @@ func diffOptions(s *Server, oldOpts, newOpts *Options) ([]option, error) {
 		case "accounts":
 			diffOpts = append(diffOpts, &accountsOption{})
 		case "resolver", "accountresolver", "accountsresolver":
-			// We can't move from no resolver to one. So check for that.
+			// We can't move from no resolver to one, switch resolver types, or mutate
+			// immutable directory-resolver configuration on reload.
 			if (oldValue == nil && newValue != nil) ||
 				(oldValue != nil && newValue == nil) {
 				return nil, fmt.Errorf("%w for moving to or from an account resolver", ErrConfigReloadNotSupported)
+			}
+			if err := validateAccountResolverReload(oldValue, newValue); err != nil {
+				return nil, err
 			}
 			diffOpts = append(diffOpts, &accountsOption{})
 		case "accountresolvertlsconfig":
@@ -2630,6 +2668,45 @@ func copyRemoteGWConfigsWithoutTLSConfig(current []*RemoteGatewayOpts) []*Remote
 	return rgws
 }
 
+func validateAccountResolverReload(oldValue, newValue any) error {
+	if oldValue == nil || newValue == nil {
+		return nil
+	}
+	if reflect.TypeOf(oldValue) != reflect.TypeOf(newValue) {
+		return fmt.Errorf("%w for changing account resolver type", ErrConfigReloadNotSupported)
+	}
+	sameDirStore := func(a, b *DirJWTStore) bool {
+		if a == nil || b == nil {
+			return a == b
+		}
+		if a.directory != b.directory || a.deleteType != b.deleteType || a.readonly != b.readonly || a.shard != b.shard {
+			return false
+		}
+		var aLim, bLim int64
+		var aTTL, bTTL time.Duration
+		if a.expiration != nil {
+			aLim, aTTL = a.expiration.limit, a.expiration.ttl
+		}
+		if b.expiration != nil {
+			bLim, bTTL = b.expiration.limit, b.expiration.ttl
+		}
+		return aLim == bLim && aTTL == bTTL
+	}
+	switch cur := oldValue.(type) {
+	case *DirAccResolver:
+		next := newValue.(*DirAccResolver)
+		if !sameDirStore(cur.DirJWTStore, next.DirJWTStore) || cur.syncInterval != next.syncInterval {
+			return fmt.Errorf("%w for changing directory account resolver configuration", ErrConfigReloadNotSupported)
+		}
+	case *CacheDirAccResolver:
+		next := newValue.(*CacheDirAccResolver)
+		if !sameDirStore(cur.DirJWTStore, next.DirJWTStore) || cur.ttl != next.ttl {
+			return fmt.Errorf("%w for changing cache directory account resolver configuration", ErrConfigReloadNotSupported)
+		}
+	}
+	return nil
+}
+
 func (s *Server) applyOptions(ctx *reloadContext, opts []option) {
 	var (
 		reloadLogging      = false
@@ -2850,8 +2927,11 @@ func (s *Server) reloadAuthorization(closeCallouts bool) {
 		// Double check any JetStream configs.
 		checkJetStream = s.getJetStream() != nil
 	} else if opts.AccountResolver != nil {
-		s.configureResolver()
-		if _, ok := s.accResolver.(*MemAccResolver); ok {
+		prevResolver := s.accResolver
+		if err := s.configureResolver(); err != nil {
+			s.accResolver = prevResolver
+			s.Errorf("Reloaded: failed to configure account resolver: %v", err)
+		} else if _, ok := s.accResolver.(*MemAccResolver); ok {
 			// Check preloads so we can issue warnings etc if needed.
 			s.checkResolvePreloads()
 			// With a memory resolver we want to do something similar to configured accounts.
