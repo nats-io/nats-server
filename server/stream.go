@@ -6174,9 +6174,11 @@ func (mset *stream) queueInbound(ib *ipQueue[*inMsg], subj, rply string, hdr, ms
 	im.subj, im.rply, im.hdr, im.msg, im.si, im.mt = subj, rply, hdr, msg, si, mt
 	if _, err := ib.push(im); err != nil {
 		im.returnToPool()
-		streamName := mset.getCfgName()
+		mset.cfgMu.RLock()
+		streamName, noAck := mset.cfg.Name, mset.cfg.NoAck
+		mset.cfgMu.RUnlock()
 		mset.srv.RateLimitWarnf("Dropping messages due to excessive stream ingest rate on '%s' > '%s': %s", mset.acc.Name, streamName, err)
-		if rply != _EMPTY_ {
+		if rply != _EMPTY_ && !noAck {
 			hdr := []byte("NATS/1.0 429 Too Many Requests\r\n\r\n")
 			b, _ := json.Marshal(&JSPubAckResponse{PubAck: &PubAck{Stream: streamName}, Error: NewJSStreamTooManyRequestsError()})
 			mset.outq.send(newJSPubMsg(rply, _EMPTY_, _EMPTY_, hdr, b, nil, 0))
