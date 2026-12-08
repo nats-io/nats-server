@@ -9263,7 +9263,30 @@ func TestJWTPQOperatorAndUserAuthMatrix(t *testing.T) {
 			conn3, _, line3 := pqConnectRaw(t, s, u3jwt, nil)
 			require_True(t, conn3 != nil)
 			require_True(t, strings.HasPrefix(line3, "+OK"))
+
+			// Scoped-template bearer JWT (raw JWT has BearerToken=false) must also be redacted in Connz.
+			uSBKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, alg)
+			require_NoError(t, err)
+			uSBPub, _ := uSBKP.PublicKey()
+			uSBc := jwt.NewUserClaims(uSBPub)
+			uSBc.IssuerAccount = accID
+			uSBc.SetScoped(true)
+			uSBjwt, err := uSBc.Encode(scopedBearerSK)
+			require_NoError(t, err)
+
+			connSB, _, lineSB := pqConnectRaw(t, s, uSBjwt, nil)
+			require_True(t, connSB != nil)
+			require_True(t, strings.HasPrefix(lineSB, "+OK"))
+
+			cz, err := s.Connz(&ConnzOptions{User: _EMPTY_, State: ConnOpen, Username: true})
+			require_NoError(t, err)
+			for _, ci := range cz.Conns {
+				if ci.JWT == u3jwt || ci.JWT == uSBjwt {
+					t.Fatalf("bearer JWT was exposed in open Connz: %+v", ci)
+				}
+			}
 			conn3.Close()
+			connSB.Close()
 
 			// Wrong nonce signature rejected.
 			wrongKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, alg)

@@ -4214,14 +4214,17 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 		oldMpay := atomic.LoadInt32(&c.mpay)
 		c.applyAccountLimits()
 		mpayChanged := oldMpay != atomic.LoadInt32(&c.mpay)
-		// if we have an nkey user we are a callout user - save
-		// the issuedAt, and nkey user id to honor revocations
+		// Capture cached JWT/callout user metadata to enforce revocations & DisallowBearer
+		// in O(1) without re-verifying signatures per connected client.
 		var nkeyUserID string
 		var issuedAt int64
+		var isBearer bool
 		if c.user != nil {
 			issuedAt = c.user.Issued
 			nkeyUserID = c.user.Nkey
+			isBearer = c.user.bearerToken
 		}
+		isAuthCallout := c.flags.isSet(authCallout)
 		theJWT := c.opts.JWT
 		if mpayChanged {
 			c.sendAsyncInfo(info)
@@ -4230,30 +4233,12 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 		if defaultPermsChanged && c.updateDefaultPermissions(defaultPerms) && defaultPerms != nil {
 			c.processSubsOnConfigReload(nil)
 		}
-		// Check for being revoked here. We use ac one to avoid the account lock.
-		if (ac.Revocations != nil || ac.Limits.DisallowBearer) && theJWT != _EMPTY_ {
-			if juc, err := jwt.DecodeUserClaims(theJWT); err != nil {
-				c.Debugf("User JWT not valid: %v", err)
-				c.authViolation()
-				continue
-			} else if juc.BearerToken && ac.Limits.DisallowBearer {
-				c.Debugf("Bearer User JWT not allowed")
-				c.authViolation()
-				continue
-			} else if ok := ac.IsClaimRevoked(juc); ok {
-				c.sendErrAndDebug("User Authentication Revoked")
-				c.closeConnection(Revocation)
-				continue
-			}
+		if ac.Limits.DisallowBearer && isBearer && !isAuthCallout {
+			c.Debugf("Bearer User JWT not allowed")
+			c.authViolation()
+			continue
 		}
-
-		// if we extracted nkeyUserID and issuedAt we are a callout type
-		// calloutIAT should only be set if we are in callout scenario as
-		// the user JWT is _NOT_ associated with the client for callouts,
-		// so we rely on the calloutIAT to know when the JWT was issued
-		// revocations simply state that JWT issued before or by that date
-		// are not valid
-		if ac.Revocations != nil && nkeyUserID != _EMPTY_ && issuedAt > 0 {
+		if ac.Revocations != nil && nkeyUserID != _EMPTY_ && (issuedAt > 0 || theJWT != _EMPTY_) {
 			seconds, ok := ac.Revocations[jwt.All]
 			if ok && seconds >= issuedAt {
 				c.sendErrAndDebug("User Authentication Revoked")
@@ -4402,6 +4387,7 @@ func buildInternalNkeyUser(uc *jwt.UserClaims, acts map[string]struct{}, acc *Ac
 		Account:                acc,
 		AllowedConnectionTypes: acts,
 		Issued:                 uc.IssuedAt,
+		bearerToken:            uc.BearerToken,
 		jwtIssuer:              uc.Issuer,
 		jwtIssuerAccount:       uc.IssuerAccount,
 		limits:                 &uc.NatsLimits,

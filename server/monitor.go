@@ -474,7 +474,11 @@ func (s *Server) Connz(opts *ConnzOptions) (*Connz, error) {
 			if name := client.acc.GetName(); name != globalAccountName {
 				ci.Account = name
 			}
-			ci.JWT = client.opts.JWT
+			if client.user != nil && client.user.bearerToken {
+				ci.JWT = _EMPTY_
+			} else {
+				ci.JWT = client.opts.JWT
+			}
 			ci.IssuerKey = issuerForClient(client)
 			ci.Tags = client.tags
 			ci.NameTag = client.acc.getNameTag()

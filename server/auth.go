@@ -70,6 +70,7 @@ type NkeyUser struct {
 	AllowedConnectionTypes map[string]struct{} `json:"connection_types,omitempty"`
 	ProxyRequired          bool                `json:"proxy_required,omitempty"`
 	defaultPerms           bool
+	bearerToken            bool
 	jwtIssuer              string
 	jwtIssuerAccount       string
 	// Limits from the user JWT, set if built from one.
