@@ -87,7 +87,7 @@ func createClient(t *testing.T, s *Server, akp nkeys.KeyPair) (*testAsyncClient,
 
 func createClientWithIssuer(t *testing.T, s *Server, akp nkeys.KeyPair, optIssuerAccount string) (*testAsyncClient, *bufio.Reader, string) {
 	t.Helper()
-	nkp, _ := nkeys.CreateUser()
+	nkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 	pub, _ := nkp.PublicKey()
 	nuc := jwt.NewUserClaims(pub)
 	if optIssuerAccount != "" {
@@ -112,7 +112,7 @@ func createClientWithIssuer(t *testing.T, s *Server, akp nkeys.KeyPair, optIssue
 func setupJWTTestWithClaims(t *testing.T, nac *jwt.AccountClaims, nuc *jwt.UserClaims, expected string) (*Server, nkeys.KeyPair, *testAsyncClient, *bufio.Reader) {
 	t.Helper()
 
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	apub, _ := akp.PublicKey()
 	if nac == nil {
 		nac = jwt.NewAccountClaims(apub)
@@ -124,7 +124,7 @@ func setupJWTTestWithClaims(t *testing.T, nac *jwt.AccountClaims, nuc *jwt.UserC
 		t.Fatalf("Error generating account JWT: %v", err)
 	}
 
-	nkp, _ := nkeys.CreateUser()
+	nkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 	pub, _ := nkp.PublicKey()
 	if nuc == nil {
 		nuc = jwt.NewUserClaims(pub)
@@ -219,7 +219,7 @@ func TestJWTUser(t *testing.T) {
 	okp, _ := nkeys.FromSeed(oSeed)
 
 	// Create an account that will be expired.
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	apub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(apub)
 	ajwt, err := nac.Encode(okp)
@@ -271,7 +271,7 @@ func TestJWTUserBadTrusted(t *testing.T) {
 	okp, _ := nkeys.FromSeed(oSeed)
 
 	// Create an account that will be expired.
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	apub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(apub)
 	ajwt, err := nac.Encode(okp)
@@ -667,7 +667,7 @@ func TestJWTAccountRenewFromResolver(t *testing.T) {
 
 	okp, _ := nkeys.FromSeed(oSeed)
 
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	apub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(apub)
 	nac.IssuedAt = time.Now().Add(-10 * time.Second).Unix()
@@ -732,7 +732,7 @@ func TestJWTAccountBasicImportExport(t *testing.T) {
 	okp, _ := nkeys.FromSeed(oSeed)
 
 	// Create accounts and imports/exports.
-	fooKP, _ := nkeys.CreateAccount()
+	fooKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	fooPub, _ := fooKP.PublicKey()
 	fooAC := jwt.NewAccountClaims(fooPub)
 
@@ -774,7 +774,7 @@ func TestJWTAccountBasicImportExport(t *testing.T) {
 		t.Fatalf("Expected the service export to require tokens")
 	}
 
-	barKP, _ := nkeys.CreateAccount()
+	barKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	barPub, _ := barKP.PublicKey()
 	barAC := jwt.NewAccountClaims(barPub)
 
@@ -896,7 +896,7 @@ func TestJWTAccountExportWithResponseType(t *testing.T) {
 	okp, _ := nkeys.FromSeed(oSeed)
 
 	// Create accounts and imports/exports.
-	fooKP, _ := nkeys.CreateAccount()
+	fooKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	fooPub, _ := fooKP.PublicKey()
 	fooAC := jwt.NewAccountClaims(fooPub)
 
@@ -1006,7 +1006,7 @@ func TestJWTAccountImportExportUpdates(t *testing.T) {
 	okp, _ := nkeys.FromSeed(oSeed)
 
 	// Create accounts and imports/exports.
-	fooKP, _ := nkeys.CreateAccount()
+	fooKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	fooPub, _ := fooKP.PublicKey()
 	fooAC := jwt.NewAccountClaims(fooPub)
 	streamExport := &jwt.Export{Subject: "foo", Type: jwt.Stream}
@@ -1018,7 +1018,7 @@ func TestJWTAccountImportExportUpdates(t *testing.T) {
 	}
 	addAccountToMemResolver(s, fooPub, fooJWT)
 
-	barKP, _ := nkeys.CreateAccount()
+	barKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	barPub, _ := barKP.PublicKey()
 	barAC := jwt.NewAccountClaims(barPub)
 	streamImport := &jwt.Import{Account: fooPub, Subject: "foo", To: "import", Type: jwt.Stream}
@@ -1107,7 +1107,7 @@ func TestJWTAccountImportActivationExpires(t *testing.T) {
 	okp, _ := nkeys.FromSeed(oSeed)
 
 	// Create accounts and imports/exports.
-	fooKP, _ := nkeys.CreateAccount()
+	fooKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	fooPub, _ := fooKP.PublicKey()
 	fooAC := jwt.NewAccountClaims(fooPub)
 	streamExport := &jwt.Export{Subject: "foo", Type: jwt.Stream, TokenReq: true}
@@ -1124,7 +1124,7 @@ func TestJWTAccountImportActivationExpires(t *testing.T) {
 		t.Fatalf("Expected to retrieve the account")
 	}
 
-	barKP, _ := nkeys.CreateAccount()
+	barKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	barPub, _ := barKP.PublicKey()
 	barAC := jwt.NewAccountClaims(barPub)
 	streamImport := &jwt.Import{Account: fooPub, Subject: "foo", To: "import.", Type: jwt.Stream}
@@ -1263,7 +1263,7 @@ func TestJWTAccountLimitsSubsButServerOverrides(t *testing.T) {
 	okp, _ := nkeys.FromSeed(oSeed)
 
 	// Create accounts and imports/exports.
-	fooKP, _ := nkeys.CreateAccount()
+	fooKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	fooPub, _ := fooKP.PublicKey()
 	fooAC := jwt.NewAccountClaims(fooPub)
 	fooAC.Limits.Subs = 10
@@ -1358,7 +1358,7 @@ func TestJWTAccountLimitsMaxPayloadButServerOverrides(t *testing.T) {
 	okp, _ := nkeys.FromSeed(oSeed)
 
 	// Create accounts and imports/exports.
-	fooKP, _ := nkeys.CreateAccount()
+	fooKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	fooPub, _ := fooKP.PublicKey()
 	fooAC := jwt.NewAccountClaims(fooPub)
 	fooAC.Limits.Payload = 8
@@ -1426,7 +1426,7 @@ func TestJWTAccountServiceImportAuthSwitch(t *testing.T) {
 	okp, _ := nkeys.FromSeed(oSeed)
 
 	// Create accounts and imports/exports.
-	fooKP, _ := nkeys.CreateAccount()
+	fooKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	fooPub, _ := fooKP.PublicKey()
 	fooAC := jwt.NewAccountClaims(fooPub)
 	serviceExport := &jwt.Export{Subject: "ngs.usage.*", Type: jwt.Service}
@@ -1437,7 +1437,7 @@ func TestJWTAccountServiceImportAuthSwitch(t *testing.T) {
 	}
 	addAccountToMemResolver(s, fooPub, fooJWT)
 
-	barKP, _ := nkeys.CreateAccount()
+	barKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	barPub, _ := barKP.PublicKey()
 	barAC := jwt.NewAccountClaims(barPub)
 	serviceImport := &jwt.Import{Account: fooPub, Subject: "ngs.usage", To: "ngs.usage.DEREK", Type: jwt.Service}
@@ -1513,7 +1513,7 @@ func TestJWTAccountServiceImportExpires(t *testing.T) {
 	okp, _ := nkeys.FromSeed(oSeed)
 
 	// Create accounts and imports/exports.
-	fooKP, _ := nkeys.CreateAccount()
+	fooKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	fooPub, _ := fooKP.PublicKey()
 	fooAC := jwt.NewAccountClaims(fooPub)
 	serviceExport := &jwt.Export{Subject: "foo", Type: jwt.Service}
@@ -1525,7 +1525,7 @@ func TestJWTAccountServiceImportExpires(t *testing.T) {
 	}
 	addAccountToMemResolver(s, fooPub, fooJWT)
 
-	barKP, _ := nkeys.CreateAccount()
+	barKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	barPub, _ := barKP.PublicKey()
 	barAC := jwt.NewAccountClaims(barPub)
 	serviceImport := &jwt.Import{Account: fooPub, Subject: "foo", Type: jwt.Service}
@@ -1639,7 +1639,7 @@ func TestJWTAccountURLResolver(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			kp, _ := nkeys.FromSeed(oSeed)
-			akp, _ := nkeys.CreateAccount()
+			akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 			apub, _ := akp.PublicKey()
 			nac := jwt.NewAccountClaims(apub)
 			ajwt, err := nac.Encode(kp)
@@ -1699,7 +1699,7 @@ func TestJWTAccountURLResolver(t *testing.T) {
 
 func TestJWTAccountURLResolverTimeout(t *testing.T) {
 	kp, _ := nkeys.FromSeed(oSeed)
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	apub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(apub)
 	ajwt, err := nac.Encode(kp)
@@ -1742,7 +1742,7 @@ func TestJWTAccountURLResolverTimeout(t *testing.T) {
 
 func TestJWTAccountURLResolverNoFetchOnReload(t *testing.T) {
 	kp, _ := nkeys.FromSeed(oSeed)
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	apub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(apub)
 	ajwt, err := nac.Encode(kp)
@@ -1808,7 +1808,7 @@ func TestJWTAccountURLResolverFetchFailureInServer1(t *testing.T) {
 	const subj = "test"
 	const crossAccSubj = "test"
 	// Create Exporting Account
-	expkp, _ := nkeys.CreateAccount()
+	expkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	exppub, _ := expkp.PublicKey()
 	expac := jwt.NewAccountClaims(exppub)
 	expac.Exports.Add(&jwt.Export{
@@ -1820,7 +1820,7 @@ func TestJWTAccountURLResolverFetchFailureInServer1(t *testing.T) {
 		t.Fatalf("Error generating account JWT: %v", err)
 	}
 	// Create importing Account
-	impkp, _ := nkeys.CreateAccount()
+	impkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	imppub, _ := impkp.PublicKey()
 	impac := jwt.NewAccountClaims(imppub)
 	impac.Imports.Add(&jwt.Import{
@@ -1897,7 +1897,7 @@ func TestJWTAccountURLResolverFetchFailurePushReorder(t *testing.T) {
 	const subj = "test"
 	const crossAccSubj = "test"
 	// Create System Account
-	syskp, _ := nkeys.CreateAccount()
+	syskp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	syspub, _ := syskp.PublicKey()
 	sysAc := jwt.NewAccountClaims(syspub)
 	sysjwt, err := sysAc.Encode(oKp)
@@ -1905,7 +1905,7 @@ func TestJWTAccountURLResolverFetchFailurePushReorder(t *testing.T) {
 		t.Fatalf("Error generating account JWT: %v", err)
 	}
 	// Create Exporting Account
-	expkp, _ := nkeys.CreateAccount()
+	expkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	exppub, _ := expkp.PublicKey()
 	expac := jwt.NewAccountClaims(exppub)
 	expjwt1, err := expac.Encode(oKp)
@@ -1921,7 +1921,7 @@ func TestJWTAccountURLResolverFetchFailurePushReorder(t *testing.T) {
 		t.Fatalf("Error generating account JWT: %v", err)
 	}
 	// Create importing Account
-	impkp, _ := nkeys.CreateAccount()
+	impkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	imppub, _ := impkp.PublicKey()
 	impac := jwt.NewAccountClaims(imppub)
 	impac.Imports.Add(&jwt.Import{
@@ -2008,12 +2008,12 @@ func (l *captureDebugLogger) Debugf(format string, v ...any) {
 
 func TestJWTAccountURLResolverPermanentFetchFailure(t *testing.T) {
 	const crossAccSubj = "test"
-	expkp, _ := nkeys.CreateAccount()
+	expkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	exppub, _ := expkp.PublicKey()
-	impkp, _ := nkeys.CreateAccount()
+	impkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	imppub, _ := impkp.PublicKey()
 	// Create System Account
-	syskp, _ := nkeys.CreateAccount()
+	syskp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	syspub, _ := syskp.PublicKey()
 	sysAc := jwt.NewAccountClaims(syspub)
 	sysjwt, err := sysAc.Encode(oKp)
@@ -2111,7 +2111,7 @@ func TestJWTAccountURLResolverFetchFailureInCluster(t *testing.T) {
 	const subj = ">"
 	const crossAccSubj = "test"
 	// Create Exporting Account
-	expkp, _ := nkeys.CreateAccount()
+	expkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	exppub, _ := expkp.PublicKey()
 	expac := jwt.NewAccountClaims(exppub)
 	expac.Exports.Add(&jwt.Export{
@@ -2123,7 +2123,7 @@ func TestJWTAccountURLResolverFetchFailureInCluster(t *testing.T) {
 		t.Fatalf("Error generating account JWT: %v", err)
 	}
 	// Create importing Account
-	impkp, _ := nkeys.CreateAccount()
+	impkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	imppub, _ := impkp.PublicKey()
 	impac := jwt.NewAccountClaims(imppub)
 	impac.Imports.Add(&jwt.Import{
@@ -2140,7 +2140,7 @@ func TestJWTAccountURLResolverFetchFailureInCluster(t *testing.T) {
 		t.Fatalf("Error generating account JWT: %v", err)
 	}
 	// Create User
-	nkp, _ := nkeys.CreateUser()
+	nkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	uSeed, _ := nkp.Seed()
 	upub, _ := nkp.PublicKey()
 	nuc := newJWTTestUserClaims()
@@ -2357,11 +2357,11 @@ func TestJWTUserSigningKey(t *testing.T) {
 	okp, _ := nkeys.FromSeed(oSeed)
 
 	// Create an account
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	apub, _ := akp.PublicKey()
 
 	// Create a signing key for the account
-	askp, _ := nkeys.CreateAccount()
+	askp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	aspub, _ := askp.PublicKey()
 
 	nac := jwt.NewAccountClaims(apub)
@@ -2441,13 +2441,13 @@ func TestJWTAccountImportSignerRemoved(t *testing.T) {
 	okp, _ := nkeys.FromSeed(oSeed)
 
 	// Exporter keys
-	srvKP, _ := nkeys.CreateAccount()
+	srvKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	srvPK, _ := srvKP.PublicKey()
-	srvSignerKP, _ := nkeys.CreateAccount()
+	srvSignerKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	srvSignerPK, _ := srvSignerKP.PublicKey()
 
 	// Importer keys
-	clientKP, _ := nkeys.CreateAccount()
+	clientKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	clientPK, _ := clientKP.PublicKey()
 
 	createSrvJwt := func(signingKeys ...string) (string, *jwt.AccountClaims) {
@@ -2573,13 +2573,13 @@ func TestJWTAccountImportSignerDeadlock(t *testing.T) {
 	okp, _ := nkeys.FromSeed(oSeed)
 
 	// Exporter keys
-	srvKP, _ := nkeys.CreateAccount()
+	srvKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	srvPK, _ := srvKP.PublicKey()
-	srvSignerKP, _ := nkeys.CreateAccount()
+	srvSignerKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	srvSignerPK, _ := srvSignerKP.PublicKey()
 
 	// Importer keys
-	clientKP, _ := nkeys.CreateAccount()
+	clientKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	clientPK, _ := clientKP.PublicKey()
 
 	createSrvJwt := func(signingKeys ...string) (string, *jwt.AccountClaims) {
@@ -2664,13 +2664,13 @@ func TestJWTAccountImportWrongIssuerAccount(t *testing.T) {
 	okp, _ := nkeys.FromSeed(oSeed)
 
 	// Exporter keys
-	srvKP, _ := nkeys.CreateAccount()
+	srvKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	srvPK, _ := srvKP.PublicKey()
-	srvSignerKP, _ := nkeys.CreateAccount()
+	srvSignerKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	srvSignerPK, _ := srvSignerKP.PublicKey()
 
 	// Importer keys
-	clientKP, _ := nkeys.CreateAccount()
+	clientKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	clientPK, _ := clientKP.PublicKey()
 
 	createSrvJwt := func(signingKeys ...string) (string, *jwt.AccountClaims) {
@@ -2772,11 +2772,11 @@ func TestJWTUserRevoked(t *testing.T) {
 	okp, _ := nkeys.FromSeed(oSeed)
 
 	// Create a new user that we will make sure has been revoked.
-	nkp, _ := nkeys.CreateUser()
+	nkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	pub, _ := nkp.PublicKey()
 	nuc := jwt.NewUserClaims(pub)
 
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	apub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(apub)
 	// Revoke the user right away.
@@ -2829,7 +2829,7 @@ func TestJWTImportTokenRevokedAfter(t *testing.T) {
 	okp, _ := nkeys.FromSeed(oSeed)
 
 	// Create accounts and imports/exports.
-	fooKP, _ := nkeys.CreateAccount()
+	fooKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	fooPub, _ := fooKP.PublicKey()
 	fooAC := jwt.NewAccountClaims(fooPub)
 
@@ -2844,7 +2844,7 @@ func TestJWTImportTokenRevokedAfter(t *testing.T) {
 
 	addAccountToMemResolver(s, fooPub, fooJWT)
 
-	barKP, _ := nkeys.CreateAccount()
+	barKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	barPub, _ := barKP.PublicKey()
 	barAC := jwt.NewAccountClaims(barPub)
 	simport := &jwt.Import{Account: fooPub, Subject: "foo.private", Type: jwt.Stream}
@@ -2900,7 +2900,7 @@ func TestJWTImportTokenRevokedBefore(t *testing.T) {
 	okp, _ := nkeys.FromSeed(oSeed)
 
 	// Create accounts and imports/exports.
-	fooKP, _ := nkeys.CreateAccount()
+	fooKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	fooPub, _ := fooKP.PublicKey()
 	fooAC := jwt.NewAccountClaims(fooPub)
 
@@ -2910,7 +2910,7 @@ func TestJWTImportTokenRevokedBefore(t *testing.T) {
 	fooAC.Exports.Add(export)
 
 	// Import account
-	barKP, _ := nkeys.CreateAccount()
+	barKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	barPub, _ := barKP.PublicKey()
 	barAC := jwt.NewAccountClaims(barPub)
 	simport := &jwt.Import{Account: fooPub, Subject: "foo.private", Type: jwt.Stream}
@@ -2966,11 +2966,11 @@ func TestJWTCircularAccountServiceImport(t *testing.T) {
 	okp, _ := nkeys.FromSeed(oSeed)
 
 	// Create accounts
-	fooKP, _ := nkeys.CreateAccount()
+	fooKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	fooPub, _ := fooKP.PublicKey()
 	fooAC := jwt.NewAccountClaims(fooPub)
 
-	barKP, _ := nkeys.CreateAccount()
+	barKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	barPub, _ := barKP.PublicKey()
 	barAC := jwt.NewAccountClaims(barPub)
 
@@ -3022,7 +3022,7 @@ func TestJWTAccountLimitsMaxConnsAfterExpired(t *testing.T) {
 	okp, _ := nkeys.FromSeed(oSeed)
 
 	// Create accounts and imports/exports.
-	fooKP, _ := nkeys.CreateAccount()
+	fooKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	fooPub, _ := fooKP.PublicKey()
 	fooAC := jwt.NewAccountClaims(fooPub)
 	fooAC.Limits.Conn = 10
@@ -3094,7 +3094,7 @@ func TestJWTAccountLimitsMaxConnsAfterExpired(t *testing.T) {
 
 func TestJWTBearerToken(t *testing.T) {
 	okp, _ := nkeys.FromSeed(oSeed)
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	apub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(apub)
 	ajwt, err := nac.Encode(okp)
@@ -3102,7 +3102,7 @@ func TestJWTBearerToken(t *testing.T) {
 		t.Fatalf("Error generating account JWT: %v", err)
 	}
 
-	nkp, _ := nkeys.CreateUser()
+	nkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	pub, _ := nkp.PublicKey()
 	nuc := newJWTTestUserClaims()
 	nuc.Subject = pub
@@ -3140,7 +3140,7 @@ func TestJWTBearerToken(t *testing.T) {
 
 func TestJWTBearerWithIssuerSameAsAccountToken(t *testing.T) {
 	okp, _ := nkeys.FromSeed(oSeed)
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	apub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(apub)
 	ajwt, err := nac.Encode(okp)
@@ -3148,7 +3148,7 @@ func TestJWTBearerWithIssuerSameAsAccountToken(t *testing.T) {
 		t.Fatalf("Error generating account JWT: %v", err)
 	}
 
-	nkp, _ := nkeys.CreateUser()
+	nkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	pub, _ := nkp.PublicKey()
 	nuc := newJWTTestUserClaims()
 	// we are setting the issuer account here to trigger verification
@@ -3190,7 +3190,7 @@ func TestJWTBearerWithIssuerSameAsAccountToken(t *testing.T) {
 
 func TestJWTBearerWithBadIssuerToken(t *testing.T) {
 	okp, _ := nkeys.FromSeed(oSeed)
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	apub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(apub)
 	ajwt, err := nac.Encode(okp)
@@ -3198,10 +3198,10 @@ func TestJWTBearerWithBadIssuerToken(t *testing.T) {
 		t.Fatalf("Error generating account JWT: %v", err)
 	}
 
-	nkp, _ := nkeys.CreateUser()
+	nkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	pub, _ := nkp.PublicKey()
 	nuc := newJWTTestUserClaims()
-	bakp, _ := nkeys.CreateAccount()
+	bakp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	bapub, _ := bakp.PublicKey()
 	nuc.IssuerAccount = bapub
 	nuc.Subject = pub
@@ -3258,7 +3258,7 @@ func TestJWTExpiredUserCredentialsRenewal(t *testing.T) {
 	}
 
 	okp, _ := nkeys.FromSeed(oSeed)
-	akp, err := nkeys.CreateAccount()
+	akp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	if err != nil {
 		t.Fatalf("Error generating account")
 	}
@@ -3281,7 +3281,7 @@ func TestJWTExpiredUserCredentialsRenewal(t *testing.T) {
 	buildMemAccResolver(s)
 	addAccountToMemResolver(s, aPub, aJwt)
 
-	nkp, _ := nkeys.CreateUser()
+	nkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	pub, _ := nkp.PublicKey()
 	uSeed, _ := nkp.Seed()
 	nuc := newJWTTestUserClaims()
@@ -3485,7 +3485,7 @@ func TestJWTAccountNATSResolverFetch(t *testing.T) {
 	}
 	createAccountAndUser := func(limit bool, done chan struct{}, pubKey, jwt1, jwt2, creds *string) {
 		t.Helper()
-		kp, _ := nkeys.CreateAccount()
+		kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 		*pubKey, _ = kp.PublicKey()
 		claim := jwt.NewAccountClaims(*pubKey)
 		if limit {
@@ -3502,7 +3502,7 @@ func TestJWTAccountNATSResolverFetch(t *testing.T) {
 		}
 		*jwt2, err = claim.Encode(oKp)
 		require_NoError(t, err)
-		ukp, _ := nkeys.CreateUser()
+		ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 		seed, _ := ukp.Seed()
 		upub, _ := ukp.PublicKey()
 		uclaim := newJWTTestUserClaims()
@@ -3726,7 +3726,7 @@ func TestJWTAccountNATSResolverCrossClusterFetch(t *testing.T) {
 	}
 	createAccountAndUser := func(done chan struct{}, pubKey, jwt1, jwt2, creds *string) {
 		t.Helper()
-		kp, _ := nkeys.CreateAccount()
+		kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 		*pubKey, _ = kp.PublicKey()
 		claim := jwt.NewAccountClaims(*pubKey)
 		var err error
@@ -3738,7 +3738,7 @@ func TestJWTAccountNATSResolverCrossClusterFetch(t *testing.T) {
 		claim.Tags.Add("tag")
 		*jwt2, err = claim.Encode(oKp)
 		require_NoError(t, err)
-		ukp, _ := nkeys.CreateUser()
+		ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 		seed, _ := ukp.Seed()
 		upub, _ := ukp.PublicKey()
 		uclaim := newJWTTestUserClaims()
@@ -4016,11 +4016,10 @@ func newTimeRange(start time.Time, dur time.Duration) jwt.TimeRange {
 
 func createUserWithLimit(t *testing.T, accKp nkeys.KeyPair, expiration time.Time, limits func(*jwt.UserPermissionLimits)) string {
 	t.Helper()
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, accKp.Algorithm())
 	seed, _ := ukp.Seed()
 	upub, _ := ukp.PublicKey()
-	uclaim := newJWTTestUserClaims()
-	uclaim.Subject = upub
+	uclaim := jwt.NewUserClaims(upub)
 	if limits != nil {
 		limits(&uclaim.UserPermissionLimits)
 	}
@@ -4041,7 +4040,7 @@ func TestJWTUserLimits(t *testing.T) {
 	inTwoHours := time.Now().Add(2 * time.Hour)
 	doNotExpire := time.Now().AddDate(1, 0, 0)
 	// create account
-	kp, _ := nkeys.CreateAccount()
+	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	aPub, _ := kp.PublicKey()
 	claim := jwt.NewAccountClaims(aPub)
 	aJwt, err := claim.Encode(oKp)
@@ -4107,7 +4106,7 @@ func TestJWTTimeExpiration(t *testing.T) {
 	validRange := 500 * time.Millisecond
 	doNotExpire := time.Now().AddDate(1, 0, 0)
 	// create account
-	kp, _ := nkeys.CreateAccount()
+	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	aPub, _ := kp.PublicKey()
 	claim := jwt.NewAccountClaims(aPub)
 	aJwt, err := claim.Encode(oKp)
@@ -4333,7 +4332,7 @@ func TestJWTValidateTimesAt(t *testing.T) {
 }
 
 func NewJwtAccountClaim(name string) (nkeys.KeyPair, string, *jwt.AccountClaims) {
-	sysKp, _ := nkeys.CreateAccount()
+	sysKp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	sysPub, _ := sysKp.PublicKey()
 	claim := jwt.NewAccountClaims(sysPub)
 	claim.Name = name
@@ -4544,7 +4543,7 @@ func TestJWTSysImportOverwriteToken(t *testing.T) {
 func TestJWTLimits(t *testing.T) {
 	doNotExpire := time.Now().AddDate(1, 0, 0)
 	// create account
-	kp, _ := nkeys.CreateAccount()
+	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	aPub, _ := kp.PublicKey()
 	claim := jwt.NewAccountClaims(aPub)
 	aJwt, err := claim.Encode(oKp)
@@ -4596,9 +4595,9 @@ func TestJWTLimits(t *testing.T) {
 }
 
 func TestJWTTemplates(t *testing.T) {
-	kp, _ := nkeys.CreateAccount()
+	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	aPub, _ := kp.PublicKey()
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	upub, _ := ukp.PublicKey()
 	uclaim := newJWTTestUserClaims()
 	uclaim.Name = "myname"
@@ -4647,9 +4646,9 @@ func TestJWTTemplates(t *testing.T) {
 }
 
 func TestJWTInLineTemplates(t *testing.T) {
-	kp, _ := nkeys.CreateAccount()
+	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	aPub, _ := kp.PublicKey()
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	upub, _ := ukp.PublicKey()
 	uclaim := newJWTTestUserClaims()
 	uclaim.Name = "myname"
@@ -4677,9 +4676,9 @@ func TestJWTInLineTemplates(t *testing.T) {
 }
 
 func TestJWTTemplateGoodTagAfterBadTag(t *testing.T) {
-	kp, _ := nkeys.CreateAccount()
+	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	aPub, _ := kp.PublicKey()
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	upub, _ := ukp.PublicKey()
 	uclaim := newJWTTestUserClaims()
 	uclaim.Name = "myname"
@@ -4698,7 +4697,7 @@ func TestJWTTemplateGoodTagAfterBadTag(t *testing.T) {
 }
 
 func TestJWTLimitsTemplate(t *testing.T) {
-	kp, _ := nkeys.CreateAccount()
+	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	aPub, _ := kp.PublicKey()
 	claim := jwt.NewAccountClaims(aPub)
 	aSignScopedKp, aSignScopedPub := createKey(t)
@@ -4723,7 +4722,7 @@ func TestJWTLimitsTemplate(t *testing.T) {
 	errChan := make(chan struct{})
 	defer close(errChan)
 
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	seed, _ := ukp.Seed()
 	upub, _ := ukp.PublicKey()
 	uclaim := newJWTTestUserClaims()
@@ -4764,7 +4763,7 @@ func TestJWTLimitsTemplate(t *testing.T) {
 }
 
 func TestJWTScopedSigningKeyTemplateProxyRequired(t *testing.T) {
-	kp, _ := nkeys.CreateAccount()
+	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	aPub, _ := kp.PublicKey()
 	claim := jwt.NewAccountClaims(aPub)
 	aSignScopedKp, aSignScopedPub := createKey(t)
@@ -4789,11 +4788,10 @@ func TestJWTScopedSigningKeyTemplateProxyRequired(t *testing.T) {
 	s.SetLogger(l, true, false)
 
 	// The user JWT itself doesn't require a proxy, only the scoped template does.
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	seed, _ := ukp.Seed()
 	upub, _ := ukp.PublicKey()
-	uclaim := newJWTTestUserClaims()
-	uclaim.Subject = upub
+	uclaim := jwt.NewUserClaims(upub)
 	uclaim.SetScoped(true)
 	uclaim.IssuerAccount = aPub
 	require_False(t, uclaim.ProxyRequired)
@@ -4819,7 +4817,7 @@ func TestJWTNoOperatorMode(t *testing.T) {
 			}
 			sA := RunServer(opts)
 			defer sA.Shutdown()
-			kp, _ := nkeys.CreateAccount()
+			kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 			creds := createUserWithLimit(t, kp, time.Now().Add(time.Hour), nil)
 			url := sA.ClientURL()
 			if login {
@@ -4845,14 +4843,14 @@ func TestJWTUserRevocation(t *testing.T) {
 	test := func(all bool) {
 		createAccountAndUser := func(done chan struct{}, pubKey, jwt1, jwt2, creds1, creds2 *string) {
 			t.Helper()
-			kp, _ := nkeys.CreateAccount()
+			kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 			*pubKey, _ = kp.PublicKey()
 			claim := jwt.NewAccountClaims(*pubKey)
 			var err error
 			*jwt1, err = claim.Encode(oKp)
 			require_NoError(t, err)
 
-			ukp, _ := nkeys.CreateUser()
+			ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 			seed, _ := ukp.Seed()
 			upub, _ := ukp.PublicKey()
 			uclaim := newJWTTestUserClaims()
@@ -5103,13 +5101,13 @@ func TestJWTActivationRevocation(t *testing.T) {
 func TestJWTAccountFetchTimeout(t *testing.T) {
 	createAccountAndUser := func(pubKey, jwt1, creds1 *string) {
 		t.Helper()
-		kp, _ := nkeys.CreateAccount()
+		kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 		*pubKey, _ = kp.PublicKey()
 		claim := jwt.NewAccountClaims(*pubKey)
 		var err error
 		*jwt1, err = claim.Encode(oKp)
 		require_NoError(t, err)
-		ukp, _ := nkeys.CreateUser()
+		ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 		seed, _ := ukp.Seed()
 		upub, _ := ukp.PublicKey()
 		uclaim := newJWTTestUserClaims()
@@ -5269,7 +5267,7 @@ func TestJWTAccountOps(t *testing.T) {
 
 func createKey(t *testing.T) (nkeys.KeyPair, string) {
 	t.Helper()
-	kp, _ := nkeys.CreateAccount()
+	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	syspub, _ := kp.PublicKey()
 	return kp, syspub
 }
@@ -5283,11 +5281,10 @@ func encodeClaim(t *testing.T, claim *jwt.AccountClaims, _ string) string {
 
 // returns user creds
 func newUserEx(t *testing.T, accKp nkeys.KeyPair, scoped bool, issuerAccount string) string {
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, accKp.Algorithm())
 	seed, _ := ukp.Seed()
 	upub, _ := ukp.PublicKey()
-	uclaim := newJWTTestUserClaims()
-	uclaim.Subject = upub
+	uclaim := jwt.NewUserClaims(upub)
 	uclaim.SetScoped(scoped)
 	if issuerAccount != _EMPTY_ {
 		uclaim.IssuerAccount = issuerAccount
@@ -6064,7 +6061,7 @@ func TestJWTQueuePermissions(t *testing.T) {
 	aExpClaim := jwt.NewAccountClaims(aExpPub)
 	aExpJwt := encodeClaim(t, aExpClaim, aExpPub)
 	newUser := func(t *testing.T, permType string) string {
-		ukp, _ := nkeys.CreateUser()
+		ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 		seed, _ := ukp.Seed()
 		upub, _ := ukp.PublicKey()
 		uclaim := newJWTTestUserClaims()
@@ -6506,7 +6503,7 @@ func TestJWTAccountProtectedImport(t *testing.T) {
 		} `
 	setupAccounts := func(pass bool) (nkeys.KeyPair, string, string, string, nkeys.KeyPair, string, string, string, string) {
 		// Create accounts and imports/exports.
-		exportKP, _ := nkeys.CreateAccount()
+		exportKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 		exportPub, _ := exportKP.PublicKey()
 		exportAC := jwt.NewAccountClaims(exportPub)
 		exportAC.Exports.Add(&jwt.Export{Subject: "service.*", Type: jwt.Service, AccountTokenPosition: 2})
@@ -6520,7 +6517,7 @@ func TestJWTAccountProtectedImport(t *testing.T) {
 		exportJWTNoPos, err := exportAC.Encode(oKp)
 		require_NoError(t, err)
 
-		importKP, _ := nkeys.CreateAccount()
+		importKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 		importPub, _ := importKP.PublicKey()
 		importAc := jwt.NewAccountClaims(importPub)
 		srvcSub, strmSub := "service.foo", "stream.foo"
@@ -6613,7 +6610,7 @@ func TestJWTAccountProtectedImport(t *testing.T) {
 		exportKp, exportPub, exportJWTOn, exportJWTOff, importKp, _, importJWT, srvcSub, strmSub := setupAccounts(false)
 		dirSrv := t.TempDir()
 		// set up system account. Relying bootstrapping system account to not create JWT
-		sysAcc, err := nkeys.CreateAccount()
+		sysAcc, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 		require_NoError(t, err)
 		sysPub, err := sysAcc.PublicKey()
 		require_NoError(t, err)
@@ -7221,7 +7218,7 @@ func TestJWTServerOperatorModeNoAuthRequired(t *testing.T) {
 	accJwt, err := accClaim.Encode(oKp)
 	require_NoError(t, err)
 
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	seed, _ := ukp.Seed()
 	upub, _ := ukp.PublicKey()
 	nuc := jwt.NewUserClaims(upub)
@@ -7328,7 +7325,7 @@ func TestJWTAccountNATSResolverWrongCreds(t *testing.T) {
 	}
 	createAccountAndUser := func(pubKey, jwt1, jwt2, creds *string) {
 		t.Helper()
-		kp, _ := nkeys.CreateAccount()
+		kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 		*pubKey, _ = kp.PublicKey()
 		claim := jwt.NewAccountClaims(*pubKey)
 		var err error
@@ -7336,7 +7333,7 @@ func TestJWTAccountNATSResolverWrongCreds(t *testing.T) {
 		require_NoError(t, err)
 		*jwt2, err = claim.Encode(oKp)
 		require_NoError(t, err)
-		ukp, _ := nkeys.CreateUser()
+		ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 		seed, _ := ukp.Seed()
 		upub, _ := ukp.PublicKey()
 		uclaim := newJWTTestUserClaims()
@@ -7906,7 +7903,7 @@ func TestDefaultSentinelUser(t *testing.T) {
 	require_NoError(t, err)
 
 	aKP, aPub, aAC := NewJwtAccountClaim("A")
-	aScopedKP, err := nkeys.CreateAccount()
+	aScopedKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	aScopedPK, err := aScopedKP.PublicKey()
 	require_NoError(t, err)
@@ -7947,7 +7944,7 @@ func TestDefaultSentinelUser(t *testing.T) {
 	ns.Shutdown()
 
 	// test that user can connect
-	uKP, err := nkeys.CreateUser()
+	uKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	uPub, err := uKP.PublicKey()
 	require_NoError(t, err)
@@ -8044,7 +8041,7 @@ func TestJWTUpdateAccountClaimsStreamAndServiceImportDeadlock(t *testing.T) {
 			var accs []*Acc
 			numAccounts := 10
 			for i := 0; i < numAccounts; i++ {
-				aKp, err := nkeys.CreateAccount()
+				aKp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 				require_NoError(t, err)
 				aPub, err := aKp.PublicKey()
 				require_NoError(t, err)
@@ -8346,12 +8343,12 @@ func TestJWTUserLimitsOverflowInt32SubPub(t *testing.T) {
 		// Without clamping in the scoped signing key path (client.go
 		// userScope.Template.Limits), int32 truncation of values >
 		// MaxInt32 would wrap to negative and reject all subs/publishes.
-		akp, _ := nkeys.CreateAccount()
+		akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 		apub, _ := akp.PublicKey()
 		nac := jwt.NewAccountClaims(apub)
 
 		// Create a scoped signing key with overflow limits.
-		skp, _ := nkeys.CreateAccount()
+		skp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 		spub, _ := skp.PublicKey()
 		scope := jwt.NewUserScope()
 		scope.Key = spub
@@ -8365,7 +8362,7 @@ func TestJWTUserLimitsOverflowInt32SubPub(t *testing.T) {
 		// Create user signed by the scoped signing key.
 		// SetScoped(true) clears UserPermissionLimits so the
 		// scope template is used instead of user claims.
-		ukp, _ := nkeys.CreateUser()
+		ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 		upub, _ := ukp.PublicKey()
 		nuc := jwt.NewUserClaims(upub)
 		nuc.IssuerAccount = apub
@@ -8584,7 +8581,7 @@ func TestJWTAccountMaxConnsStillReportedAsAccountLimit(t *testing.T) {
 
 	okp, _ := nkeys.FromSeed(oSeed)
 
-	fooKP, _ := nkeys.CreateAccount()
+	fooKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	fooPub, _ := fooKP.PublicKey()
 	fooAC := jwt.NewAccountClaims(fooPub)
 	fooAC.Limits.Conn = 1
@@ -8724,7 +8721,7 @@ func TestJWTAccountLimitsMaxPayloadAsyncInfo(t *testing.T) {
 
 	okp, _ := nkeys.FromSeed(oSeed)
 
-	fooKP, _ := nkeys.CreateAccount()
+	fooKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	fooPub, _ := fooKP.PublicKey()
 	fooAC := jwt.NewAccountClaims(fooPub)
 	fooAC.Limits.Payload = 100
@@ -8733,7 +8730,7 @@ func TestJWTAccountLimitsMaxPayloadAsyncInfo(t *testing.T) {
 	addAccountToMemResolver(s, fooPub, fooJWT)
 
 	connectClient := func(nuc *jwt.UserClaims, proto int) (*testAsyncClient, *bufio.Reader) {
-		nkp, _ := nkeys.CreateUser()
+		nkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 		pub, _ := nkp.PublicKey()
 		if nuc == nil {
 			nuc = jwt.NewUserClaims(pub)
@@ -8878,7 +8875,7 @@ func TestReloadMaxPayloadAccountLimitsAndAsyncInfo(t *testing.T) {
 	okp, _ := nkeys.FromSeed(oSeed)
 
 	// Account Foo: Has account payload limit 500
-	fooKP, _ := nkeys.CreateAccount()
+	fooKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	fooPub, _ := fooKP.PublicKey()
 	fooAC := jwt.NewAccountClaims(fooPub)
 	fooAC.Limits.Payload = 500
@@ -8887,7 +8884,7 @@ func TestReloadMaxPayloadAccountLimitsAndAsyncInfo(t *testing.T) {
 	addAccountToMemResolver(s, fooPub, fooJWT)
 
 	// Account Bar: No account payload limit
-	barKP, _ := nkeys.CreateAccount()
+	barKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	barPub, _ := barKP.PublicKey()
 	barAC := jwt.NewAccountClaims(barPub)
 	barAC.Limits.Payload = jwt.NoLimit
@@ -8896,7 +8893,7 @@ func TestReloadMaxPayloadAccountLimitsAndAsyncInfo(t *testing.T) {
 	addAccountToMemResolver(s, barPub, barJWT)
 
 	connectClient := func(akp nkeys.KeyPair, apub string) (*testAsyncClient, *bufio.Reader) {
-		nkp, _ := nkeys.CreateUser()
+		nkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 		pub, _ := nkp.PublicKey()
 		nuc := jwt.NewUserClaims(pub)
 		uJWT, err := nuc.Encode(akp)
@@ -9019,7 +9016,7 @@ func TestApplyAccountLimitsDoesNotDisconnectAtExactSubsLimit(t *testing.T) {
 
 	okp, _ := nkeys.FromSeed(oSeed)
 
-	fooKP, _ := nkeys.CreateAccount()
+	fooKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	fooPub, _ := fooKP.PublicKey()
 	fooAC := jwt.NewAccountClaims(fooPub)
 	fooAC.Limits.Subs = 1
@@ -9027,7 +9024,7 @@ func TestApplyAccountLimitsDoesNotDisconnectAtExactSubsLimit(t *testing.T) {
 	require_NoError(t, err)
 	addAccountToMemResolver(s, fooPub, fooJWT)
 
-	nkp, _ := nkeys.CreateUser()
+	nkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	pub, _ := nkp.PublicKey()
 	nuc := jwt.NewUserClaims(pub)
 	uJWT, err := nuc.Encode(fooKP)

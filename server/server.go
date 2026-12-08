@@ -748,14 +748,14 @@ func NewServer(opts *Options) (*Server, error) {
 	verify := (tlsReq && opts.TLSConfig.ClientAuth == tls.RequireAndVerifyClientCert)
 
 	// Create our server's nkey identity.
-	kp, _ := nkeys.CreateServer()
+	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteServer, nkeys.AlgEd25519)
 	pub, _ := kp.PublicKey()
 
 	// Create an xkey for encrypting messages from this server.
 	var xkp nkeys.KeyPair
 	var xpub string
 	if !fips140.Enabled() {
-		xkp, _ = nkeys.CreateCurveKeys()
+		xkp, _ = nkeys.CreatePairWithAlg(nkeys.PrefixByteCurve, nkeys.AlgX25519)
 		xpub, _ = xkp.PublicKey()
 	}
 

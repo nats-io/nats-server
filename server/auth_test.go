@@ -726,7 +726,7 @@ func TestAuthProxyRequired(t *testing.T) {
 	s.SetLogger(l, true, false)
 
 	_, akp := createAccount(s)
-	kp, err := nkeys.CreateUser()
+	kp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 	require_NoError(t, err)
 	pub, err := kp.PublicKey()
 	require_NoError(t, err)
@@ -764,7 +764,7 @@ func TestAuthProxyRequired(t *testing.T) {
 	drainLog()
 
 	// Try with creds file.
-	kp, err = nkeys.CreateUser()
+	kp, err = nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 	require_NoError(t, err)
 	useed, err := kp.Seed()
 	require_NoError(t, err)

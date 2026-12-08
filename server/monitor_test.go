@@ -4284,7 +4284,7 @@ func TestMonitorLeafz(t *testing.T) {
 	createAcc := func(t *testing.T) (*Account, string) {
 		t.Helper()
 		acc, akp := createAccount(sb)
-		kp, _ := nkeys.CreateUser()
+		kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 		pub, _ := kp.PublicKey()
 		nuc := jwt.NewUserClaims(pub)
 		ujwt, err := nuc.Encode(akp)
@@ -4852,7 +4852,7 @@ func runMonitorServerWithOperator(t *testing.T, sysName, accName string) ([]*Ser
 func createUser(t *testing.T, accKp nkeys.KeyPair) (string, string) {
 	t.Helper()
 
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, accKp.Algorithm())
 	seed, _ := ukp.Seed()
 	upub, _ := ukp.PublicKey()
 	uclaim := newJWTTestUserClaims()
@@ -5132,7 +5132,7 @@ func TestMonitorAccountzAccountIssuerUpdate(t *testing.T) {
 	// create an user for account A, or we don't see
 	// the account in accountsz
 	createUser := func() (string, string) {
-		ukp, _ := nkeys.CreateUser()
+		ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 		seed, _ := ukp.Seed()
 		upub, _ := ukp.PublicKey()
 		uclaim := newJWTTestUserClaims()
@@ -5244,7 +5244,7 @@ func TestMonitorAuthorizedUsers(t *testing.T) {
 	s = RunServer(opts)
 	defer s.Shutdown()
 
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	apub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(apub)
 	ajwt, err := nac.Encode(oKp)
@@ -5252,7 +5252,7 @@ func TestMonitorAuthorizedUsers(t *testing.T) {
 		t.Fatalf("Error generating account JWT: %v", err)
 	}
 
-	nkp, _ := nkeys.CreateUser()
+	nkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 	upub, _ := nkp.PublicKey()
 	nuc := jwt.NewUserClaims(upub)
 	jwt, err := nuc.Encode(akp)
@@ -5282,13 +5282,13 @@ func testMonitorConnzJWTVisibility(t *testing.T, bearer bool) {
 	s := RunServer(opts)
 	defer s.Shutdown()
 
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	apub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(apub)
 	ajwt, err := nac.Encode(oKp)
 	require_NoError(t, err)
 
-	nkp, _ := nkeys.CreateUser()
+	nkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 	upub, _ := nkp.PublicKey()
 	nuc := jwt.NewUserClaims(upub)
 	nuc.BearerToken = bearer
@@ -6533,7 +6533,7 @@ func TestMonitorConnzIncludesLeafnodes(t *testing.T) {
 	createAcc := func(t *testing.T) (*Account, string) {
 		t.Helper()
 		acc, akp := createAccount(sb)
-		kp, _ := nkeys.CreateUser()
+		kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 		pub, _ := kp.PublicKey()
 		nuc := jwt.NewUserClaims(pub)
 		ujwt, err := nuc.Encode(akp)

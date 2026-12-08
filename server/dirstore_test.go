@@ -416,9 +416,9 @@ func TestDirStoreMergeTieBreak(t *testing.T) {
 		claim.Tags.Add("other")
 		jwt2, err = claim.Encode(accKey)
 		require_NoError(t, err)
-		c1, err := jwt.DecodeGeneric(jwt1)
+		c1, err := jwt.DecodeGenericWithKey(jwt1, pubKey)
 		require_NoError(t, err)
-		c2, err := jwt.DecodeGeneric(jwt2)
+		c2, err := jwt.DecodeGenericWithKey(jwt2, pubKey)
 		require_NoError(t, err)
 		if c1.IssuedAt == c2.IssuedAt {
 			break

@@ -91,7 +91,7 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 
 	// Create a keypair for the user. We will expect this public user to be in the signed response.
 	// This prevents replay attacks.
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	pub, _ := ukp.PublicKey()
 
 	// Shutdown() stops eventing before it closes the listeners, so a client can

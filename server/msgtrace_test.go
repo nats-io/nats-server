@@ -6228,11 +6228,11 @@ func TestMsgTraceTriggeredByExternalHeader(t *testing.T) {
 
 func TestMsgTraceAccountTraceDestJWTUpdate(t *testing.T) {
 	// create system account
-	sysKp, _ := nkeys.CreateAccount()
+	sysKp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	sysPub, _ := sysKp.PublicKey()
 	sysCreds := newUser(t, sysKp)
 	// create account A
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	aPub, _ := akp.PublicKey()
 	claim := jwt.NewAccountClaims(aPub)
 	aJwt, err := claim.Encode(oKp)
@@ -6302,11 +6302,11 @@ func TestMsgTraceAccountTraceDestJWTUpdate(t *testing.T) {
 
 func TestMsgTraceServiceJWTUpdate(t *testing.T) {
 	// create system account
-	sysKp, _ := nkeys.CreateAccount()
+	sysKp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	sysPub, _ := sysKp.PublicKey()
 	sysCreds := newUser(t, sysKp)
 	// create account A
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	aPub, _ := akp.PublicKey()
 	aClaim := jwt.NewAccountClaims(aPub)
 	serviceExport := &jwt.Export{Subject: "req", Type: jwt.Service}
@@ -6314,7 +6314,7 @@ func TestMsgTraceServiceJWTUpdate(t *testing.T) {
 	aJwt, err := aClaim.Encode(oKp)
 	require_NoError(t, err)
 	// create account B
-	bkp, _ := nkeys.CreateAccount()
+	bkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	bPub, _ := bkp.PublicKey()
 	bClaim := jwt.NewAccountClaims(bPub)
 	serviceImport := &jwt.Import{Account: aPub, Subject: "req", Type: jwt.Service}
@@ -6406,11 +6406,11 @@ func TestMsgTraceServiceJWTUpdate(t *testing.T) {
 
 func TestMsgTraceStreamJWTUpdate(t *testing.T) {
 	// create system account
-	sysKp, _ := nkeys.CreateAccount()
+	sysKp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	sysPub, _ := sysKp.PublicKey()
 	sysCreds := newUser(t, sysKp)
 	// create account A
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	aPub, _ := akp.PublicKey()
 	aClaim := jwt.NewAccountClaims(aPub)
 	streamExport := &jwt.Export{Subject: "info", Type: jwt.Stream}
@@ -6418,7 +6418,7 @@ func TestMsgTraceStreamJWTUpdate(t *testing.T) {
 	aJwt, err := aClaim.Encode(oKp)
 	require_NoError(t, err)
 	// create account B
-	bkp, _ := nkeys.CreateAccount()
+	bkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	bPub, _ := bkp.PublicKey()
 	bClaim := jwt.NewAccountClaims(bPub)
 	streamImport := &jwt.Import{Account: aPub, Subject: "info", To: "b", Type: jwt.Stream}
@@ -6641,11 +6641,11 @@ func TestMsgTraceAccountDestWithSampling(t *testing.T) {
 
 func TestMsgTraceAccDestWithSamplingJWTUpdate(t *testing.T) {
 	// create system account
-	sysKp, _ := nkeys.CreateAccount()
+	sysKp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	sysPub, _ := sysKp.PublicKey()
 	sysCreds := newUser(t, sysKp)
 	// create account A
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	aPub, _ := akp.PublicKey()
 	claim := jwt.NewAccountClaims(aPub)
 	claim.Trace = &jwt.MsgTrace{Destination: "acc.trace.dest"}
