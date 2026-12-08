@@ -7907,7 +7907,7 @@ func TestConfigReloadNoRaceWithServiceImports(t *testing.T) {
 	srv := RunServer(mkOpts())
 	defer srv.Shutdown()
 
-	sign := func(nonce []byte) ([]byte, error) { return kp.Sign(nonce) }
+	sign := func(nonce []byte) ([]byte, error) { return signAuthNonce(kp, nonce, nkeys.ContextClientAuthNonceV1) }
 	nc, js := jsClientConnect(t, srv, nats.Nkey(pub, sign), nats.Timeout(5*time.Second))
 	defer nc.Close()
 
