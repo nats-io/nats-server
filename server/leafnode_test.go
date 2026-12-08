@@ -2844,7 +2844,7 @@ func TestLeafNodeOperatorBadCfg(t *testing.T) {
 			name: "Operator remote account NKeys",
 			errorText: "operator mode requires account nkeys in remotes. " +
 				"Please add an `account` key to each remote in your `leafnodes` section, to assign it to an account. " +
-				"Each account value should be a 56 character public key, starting with the letter 'A'",
+				"Each account value should be a valid account NKey ID starting with the letter 'A'",
 			cfg: `remotes: [{url: u}]`,
 		},
 	}

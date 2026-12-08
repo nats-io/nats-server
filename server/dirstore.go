@@ -695,6 +695,19 @@ func (store *DirJWTStore) save(publicKey string, theJWT string) error {
 	return err
 }
 
+func (store *DirJWTStore) readFile(path string) ([]byte, error) {
+	rel, err := filepath.Rel(store.directory, path)
+	if err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(store.directory)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return root.ReadFile(rel)
+}
+
 // Assumes the lock is NOT held, and only updates if the jwt is new, or the one on disk is older
 // When changed, invokes jwt changed callback
 func (store *DirJWTStore) saveIfNewer(publicKey string, theJWT string) error {
@@ -728,7 +741,7 @@ func (store *DirJWTStore) saveIfNewer(publicKey string, theJWT string) error {
 			return err
 		}
 		newJWT := newUT.UnverifiedClaims().Claims()
-		if existing, err := os.ReadFile(path); err != nil {
+		if existing, err := store.readFile(path); err != nil {
 			store.Unlock()
 			return err
 		} else if existingUT, err = jwt.ParseGenericUnverified(string(existing)); err != nil {
