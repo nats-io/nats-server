@@ -1595,16 +1595,105 @@ func (s *Server) configureResolver() error {
 			if ar.IsReadOnly() {
 				return fmt.Errorf("resolver preloads only available for writeable resolver types MEM/DIR/CACHE_DIR")
 			}
-			for k, v := range opts.resolverPreloads {
-				_, err := jwt.DecodeAccountClaims(v)
-				if err != nil {
-					return fmt.Errorf("preload account error for %q: %v", k, err)
+			// Ensure directory resolvers verify signatures on preload writes even before Start(s).
+			switch dar := ar.(type) {
+			case *DirAccResolver:
+				dar.Lock()
+				if dar.DirJWTStore.verify == nil {
+					dar.DirJWTStore.verify = func(claimJWT string) (*jwt.AccountClaims, error) {
+						ac, _, err := s.verifyAccountClaims(claimJWT)
+						return ac, err
+					}
 				}
-				ar.Store(k, v)
+				dar.Unlock()
+			case *CacheDirAccResolver:
+				dar.Lock()
+				if dar.DirJWTStore.verify == nil {
+					dar.DirJWTStore.verify = func(claimJWT string) (*jwt.AccountClaims, error) {
+						ac, _, err := s.verifyAccountClaims(claimJWT)
+						return ac, err
+					}
+				}
+				dar.Unlock()
+			}
+			entries, err := validateResolverPreloads(opts.resolverPreloads, s.resolveOperatorKey, nil, s.Warnf)
+			if err != nil {
+				return err
+			}
+			for _, e := range entries {
+				if err := ar.Store(e.key, e.jwt); err != nil {
+					if errors.Is(err, errJWTReissued) {
+						s.Warnf("Skipping preloaded account [%s]: %v", e.origKey, err)
+						continue
+					}
+					return fmt.Errorf("preload account error for %q: %v", e.origKey, err)
+				}
 			}
 		}
 	}
 	return nil
+}
+
+type resolverPreloadEntry struct {
+	origKey string
+	key     string
+	jwt     string
+}
+
+func validateResolverPreloads(
+	preloads map[string]string,
+	resolveKey jwt.KeyResolver,
+	verifyOpts []jwt.VerifyOption,
+	warnf func(format string, v ...any),
+) ([]resolverPreloadEntry, error) {
+	if len(preloads) == 0 {
+		return nil, nil
+	}
+	entries := make([]resolverPreloadEntry, 0, len(preloads))
+	for k, v := range preloads {
+		ut, err := jwt.ParseUnverified(v)
+		if err != nil || ut.Type() != jwt.AccountClaim {
+			return nil, fmt.Errorf("preload account error for %q: %v", k, err)
+		}
+		keyID := canonicalKeyID(k)
+		if ut.Subject() != _EMPTY_ && ut.Subject() != keyID {
+			return nil, fmt.Errorf("preload account error for %q: jwt subject %q does not match preload key", k, ut.Subject())
+		}
+		if _, err := ut.Verify(resolveKey, verifyOpts...); err != nil {
+			if errors.Is(err, jwt.ErrUnknownIssuer) {
+				if warnf != nil {
+					warnf("Skipping preloaded account [%s]: issuer %q is not trusted", k, ut.Issuer())
+				}
+				continue
+			}
+			return nil, fmt.Errorf("preload account error for %q: %v", k, err)
+		}
+		entries = append(entries, resolverPreloadEntry{
+			origKey: k,
+			key:     keyID,
+			jwt:     v,
+		})
+	}
+	return entries, nil
+}
+
+func validateResolverPreloadsForOpts(opts *Options) error {
+	if opts == nil || len(opts.resolverPreloads) == 0 {
+		return nil
+	}
+	if opts.AccountResolver != nil && opts.AccountResolver.IsReadOnly() {
+		return fmt.Errorf("resolver preloads only available for writeable resolver types MEM/DIR/CACHE_DIR")
+	}
+	resolveKey := func(issuerID string) (string, bool) {
+		for _, tk := range opts.TrustedKeys {
+			if canonicalKeyID(tk) == issuerID {
+				return tk, true
+			}
+		}
+		return _EMPTY_, false
+	}
+	_, err := validateResolverPreloads(opts.resolverPreloads, resolveKey, nil, nil)
+	return err
 }
 
 // This will check preloads for validation issues.
@@ -1612,9 +1701,35 @@ func (s *Server) checkResolvePreloads() {
 	opts := s.getOpts()
 	// We can just check the read-only opts versions here, that way we do not need
 	// to grab server lock or access s.accResolver.
+	resolveFromOpts := func(issuerID string) (string, bool) {
+		for _, tk := range opts.TrustedKeys {
+			if canonicalKeyID(tk) == issuerID {
+				return tk, true
+			}
+		}
+		for _, op := range opts.TrustedOperators {
+			if pub, ok := op.ResolveKey(issuerID); ok {
+				return pub, true
+			}
+		}
+		return _EMPTY_, false
+	}
 	for k, v := range opts.resolverPreloads {
-		claims, err := jwt.DecodeAccountClaims(v)
-		if err != nil {
+		ut, err := jwt.ParseUnverified(v)
+		if err != nil || ut.Type() != jwt.AccountClaim {
+			s.Errorf("Preloaded account [%s] not valid", k)
+			continue
+		}
+		var claims *jwt.AccountClaims
+		if verified, err := ut.Verify(resolveFromOpts); err == nil {
+			claims, _ = verified.(*jwt.AccountClaims)
+		} else if errors.Is(err, jwt.ErrUnknownIssuer) {
+			claims, _ = ut.UnverifiedClaims().(*jwt.AccountClaims)
+		} else {
+			s.Errorf("Preloaded account [%s] not valid", k)
+			continue
+		}
+		if claims == nil {
 			s.Errorf("Preloaded account [%s] not valid", k)
 			continue
 		}
@@ -1675,6 +1790,24 @@ func (s *Server) ActivePeers() (peers []string) {
 	return peers
 }
 
+func (s *Server) resolveOperatorKeyLocked(issuerID string) (string, bool) {
+	if issuerID == _EMPTY_ {
+		return _EMPTY_, false
+	}
+	for _, tk := range s.trustedKeys {
+		if canonicalKeyID(tk) == issuerID {
+			return tk, true
+		}
+	}
+	return _EMPTY_, false
+}
+
+func (s *Server) resolveOperatorKey(issuerID string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.resolveOperatorKeyLocked(issuerID)
+}
+
 func (s *Server) isOperatorMode() bool {
 	return s.operatorMode.Load()
 }
@@ -1688,12 +1821,8 @@ func (s *Server) isTrustedIssuer(issuer string) bool {
 	if s.trustedKeys == nil && issuer == _EMPTY_ {
 		return true
 	}
-	for _, tk := range s.trustedKeys {
-		if tk == issuer {
-			return true
-		}
-	}
-	return false
+	_, ok := s.resolveOperatorKeyLocked(issuer)
+	return ok
 }
 
 // processTrustedKeys will process binary stamped and
@@ -2290,9 +2419,34 @@ func (s *Server) fetchAccountClaims(name string) (*jwt.AccountClaims, string, er
 	return claim, claimJWT, err
 }
 
+// decodeAccountClaims decodes and cryptographically verifies an account JWT
+// using the server's trusted operator keys.
+func (s *Server) decodeAccountClaims(claimJWT string) (*jwt.AccountClaims, error) {
+	var (
+		claims jwt.Claims
+		err    error
+	)
+	s.mu.RLock()
+	hasTrusted := s.trustedKeys != nil
+	s.mu.RUnlock()
+	if hasTrusted {
+		claims, err = jwt.DecodeWithResolver(claimJWT, s.resolveOperatorKey)
+	} else {
+		claims, err = jwt.DecodeWithOptions(claimJWT)
+	}
+	if err != nil {
+		return nil, err
+	}
+	accClaims, ok := claims.(*jwt.AccountClaims)
+	if !ok {
+		return nil, errors.New("not account claim")
+	}
+	return accClaims, nil
+}
+
 // verifyAccountClaims will decode and validate any account claims.
 func (s *Server) verifyAccountClaims(claimJWT string) (*jwt.AccountClaims, string, error) {
-	accClaims, err := jwt.DecodeAccountClaims(claimJWT)
+	accClaims, err := s.decodeAccountClaims(claimJWT)
 	if err != nil {
 		return nil, _EMPTY_, err
 	}

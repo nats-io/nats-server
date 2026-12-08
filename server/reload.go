@@ -1720,6 +1720,9 @@ func checkReloadOptions(s *Server, curOpts, newOpts *Options) ([]option, error) 
 	if err := validateOptions(newOpts); err != nil {
 		return nil, err
 	}
+	if err := validateResolverPreloadsForOpts(newOpts); err != nil {
+		return nil, err
+	}
 	return diffOptions(s, curOpts, newOpts)
 }
 

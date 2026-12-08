@@ -1758,11 +1758,17 @@ func (o *Options) processConfigFileLine(k string, v any, errors *[]error, warnin
 				continue
 			} else {
 				// Make sure this is a valid account JWT, that is a config error.
-				// We will warn of expirations, etc later.
-				if _, err := jwt.DecodeAccountClaims(jwtstr); err != nil {
+				// Full operator signature verification runs once options are complete.
+				if ut, err := jwt.ParseUnverified(jwtstr); err != nil || ut.Type() != jwt.AccountClaim {
 					err := &configErr{tk, "invalid account JWT"}
 					*errors = append(*errors, err)
 					continue
+				} else if !nkeys.Algorithm(ut.Issuer()).IsPostQuantum() {
+					if _, err := ut.Verify(nil); err != nil {
+						err := &configErr{tk, "invalid account JWT"}
+						*errors = append(*errors, err)
+						continue
+					}
 				}
 				o.resolverPreloads[key] = jwtstr
 			}

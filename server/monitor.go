@@ -194,9 +194,11 @@ func redactBearerJWT(userJWT string) string {
 	if userJWT == _EMPTY_ {
 		return _EMPTY_
 	}
-	uc, err := jwt.DecodeUserClaims(userJWT)
-	if err == nil && uc != nil && uc.BearerToken {
-		return _EMPTY_
+	ut, err := jwt.ParseUnverified(userJWT)
+	if err == nil && ut.Type() == jwt.UserClaim {
+		if uc, ok := ut.UnverifiedClaims().(*jwt.UserClaims); ok && uc.BearerToken {
+			return _EMPTY_
+		}
 	}
 	return userJWT
 }
@@ -2877,7 +2879,12 @@ func (s *Server) accountInfo(accName string) (*AccountInfo, error) {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	var vrIssues []ExtVrIssues
-	claim, _ := jwt.DecodeAccountClaims(a.claimJWT) // ignore error
+	var claim *jwt.AccountClaims
+	if a.claimJWT != _EMPTY_ {
+		if ut, err := jwt.ParseUnverified(a.claimJWT); err == nil {
+			claim, _ = ut.UnverifiedClaims().(*jwt.AccountClaims)
+		}
+	}
 	if claim != nil {
 		vr := jwt.ValidationResults{}
 		claim.Validate(&vr)

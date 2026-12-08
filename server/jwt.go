@@ -89,9 +89,20 @@ func validateTrustedOperators(o *Options) error {
 		return nil
 	}
 	if o.DefaultSentinel != _EMPTY_ {
-		juc, err := jwt.DecodeUserClaims(o.DefaultSentinel)
-		if err != nil {
+		ut, err := jwt.ParseUnverified(o.DefaultSentinel)
+		if err != nil || ut.Type() != jwt.UserClaim {
 			return fmt.Errorf("default sentinel JWT not valid")
+		}
+		juc, ok := ut.UnverifiedClaims().(*jwt.UserClaims)
+		if !ok {
+			return fmt.Errorf("default sentinel JWT not valid")
+		}
+		// Self-verify classical Ed25519 sentinels eagerly; PQ sentinels will be
+		// cryptographically verified against the account key at connect time.
+		if !nkeys.Algorithm(juc.Issuer).IsPostQuantum() {
+			if _, err := ut.Verify(nil); err != nil {
+				return fmt.Errorf("default sentinel JWT not valid")
+			}
 		}
 
 		if !juc.BearerToken && juc.IssuerAccount != "" && juc.HasEmptyPermissions() {

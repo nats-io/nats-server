@@ -1687,7 +1687,7 @@ func (s *Server) accountClaimUpdate(sub *subscription, c *client, _ *Account, su
 	if len(msg) == 0 {
 		err := errors.New("request body is empty")
 		respondToUpdate(s, resp, pubKey, "jwt update error", err)
-	} else if claim, err := jwt.DecodeAccountClaims(string(msg)); err != nil {
+	} else if claim, _, err := s.verifyAccountClaims(string(msg)); err != nil {
 		respondToUpdate(s, resp, pubKey, "jwt update resulted in error", err)
 	} else if claim.Subject != pubKey {
 		err := errors.New("subject does not match jwt content")

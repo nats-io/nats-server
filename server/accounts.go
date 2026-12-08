@@ -93,21 +93,22 @@ type Account struct {
 	jsLimits     map[string]JetStreamAccountLimits
 	nrgAccount   string
 	limits
-	expired      atomic.Bool
-	incomplete   bool
-	signingKeys  map[string]jwt.Scope
-	extAuth      *jwt.ExternalAuthorization
-	srv          *Server // server this account is registered with (possibly nil)
-	lds          string  // loop detection subject for leaf nodes
-	siReply      []byte  // service reply prefix, will form wildcard subscription.
-	siReplyOnce  sync.Once
-	eventIds     *nuid.NUID
-	eventIdsMu   sync.Mutex
-	defaultPerms *Permissions
-	tags         jwt.TagList
-	nameTag      string
-	lastLimErr   int64
-	routePoolIdx int
+	expired        atomic.Bool
+	incomplete     bool
+	signingKeys    map[string]jwt.Scope
+	signingKeyPubs map[string]string
+	extAuth        *jwt.ExternalAuthorization
+	srv            *Server // server this account is registered with (possibly nil)
+	lds            string  // loop detection subject for leaf nodes
+	siReply        []byte  // service reply prefix, will form wildcard subscription.
+	siReplyOnce    sync.Once
+	eventIds       *nuid.NUID
+	eventIdsMu     sync.Mutex
+	defaultPerms   *Permissions
+	tags           jwt.TagList
+	nameTag        string
+	lastLimErr     int64
+	routePoolIdx   int
 	// If the trace destination is specified and a message with a traceParentHdr
 	// is received, and has the least significant bit of the last token set to 1,
 	// then if traceDestSampling is > 0 and < 100, a random value will be selected
@@ -117,6 +118,31 @@ type Account struct {
 	// Guarantee that only one goroutine can be running either checkJetStreamMigrate
 	// or clearObserverState at a given time for this account to prevent interleaving.
 	jscmMu sync.Mutex
+}
+
+// resolveKey resolves a canonical issuer ID to its full encoded NKey public key
+// from this account's active signing keys. Implements jwt.KeyResolver.
+func (a *Account) resolveKey(issuerID string) (string, bool) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.resolveKeyNoLock(issuerID)
+}
+
+// resolveKeyNoLock is the unlocked version of resolveKey.
+func (a *Account) resolveKeyNoLock(issuerID string) (string, bool) {
+	if a == nil || issuerID == _EMPTY_ {
+		return _EMPTY_, false
+	}
+	if pub, ok := a.signingKeyPubs[issuerID]; ok && pub != _EMPTY_ {
+		return pub, true
+	}
+	if _, ok := a.signingKeys[issuerID]; ok && nkeys.IsValidPublicKey(issuerID) {
+		return issuerID, true
+	}
+	if issuerID == a.Name && nkeys.IsValidPublicKey(a.Name) {
+		return a.Name, true
+	}
+	return _EMPTY_, false
 }
 
 const (
@@ -3117,12 +3143,18 @@ func (a *Account) checkActivation(importAcc *Account, claim *jwt.Import, ea *exp
 	clone := *claim
 
 	vr := jwt.CreateValidationResults()
-	clone.Validate(importAcc.Name, vr)
+	clone.ValidateWithResolver(&jwt.AccountClaims{ClaimsData: jwt.ClaimsData{Subject: importAcc.Name}}, a.resolveKeyNoLock, vr)
 	if vr.IsBlocking(true) {
 		return false
 	}
-	act, err := jwt.DecodeActivationClaims(clone.Token)
+
+	// Verify activation token cryptographically using the exporting account's keys.
+	claims, err := jwt.DecodeWithResolver(clone.Token, a.resolveKeyNoLock)
 	if err != nil {
+		return false
+	}
+	act, ok := claims.(*jwt.ActivationClaims)
+	if !ok {
 		return false
 	}
 	if !a.isIssuerClaimTrusted(act) {
@@ -3606,14 +3638,17 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 
 	// update account signing keys
 	a.signingKeys = nil
+	a.signingKeyPubs = nil
 	_, strict := s.strictSigningKeyUsage[a.Issuer]
 	if len(ac.SigningKeys) > 0 || !strict {
 		a.signingKeys = make(map[string]jwt.Scope)
+		a.signingKeyPubs = make(map[string]string)
 	}
 	signersChanged := false
 	for k, scope := range ac.SigningKeys {
 		kid := canonicalKeyID(k)
 		a.signingKeys[kid] = scope
+		a.signingKeyPubs[kid] = k
 	}
 	if !strict {
 		a.signingKeys[a.Name] = nil
@@ -4452,14 +4487,29 @@ func handleDeleteRequest(store *DirJWTStore, s *Server, msg []byte, reply string
 		sysAccName = sysAcc.GetName()
 	}
 	// Only operator and operator signing key are allowed to delete
-	gk, err := jwt.DecodeGeneric(string(msg))
+	var gk *jwt.GenericClaims
+	claims, err := jwt.DecodeWithResolver(string(msg), s.resolveOperatorKey)
+	if err != nil {
+		if errors.Is(err, jwt.ErrUnknownIssuer) {
+			if ut, perr := jwt.ParseGenericUnverified(string(msg)); perr == nil {
+				subj = ut.Subject()
+			}
+			err = fmt.Errorf("not trusted")
+		}
+	} else {
+		var ok bool
+		gk, ok = claims.(*jwt.GenericClaims)
+		if !ok {
+			err = fmt.Errorf("malformed request")
+		}
+	}
 	if err == nil {
 		subj = gk.Subject
 		if store.deleteType == NoDelete {
 			err = fmt.Errorf("delete must be enabled in server config")
 		} else if canonicalKeyID(subj) != gk.Issuer {
 			err = fmt.Errorf("not self signed")
-		} else if _, ok := store.operator[gk.Issuer]; !ok {
+		} else if !s.isTrustedIssuer(gk.Issuer) {
 			err = fmt.Errorf("not trusted")
 		} else if list, ok := gk.Data["accounts"]; !ok {
 			err = fmt.Errorf("malformed request")
@@ -4654,6 +4704,10 @@ func (dr *DirAccResolver) Start(s *Server) error {
 	defer dr.Unlock()
 	dr.Server = s
 	dr.operator = opKeys
+	dr.DirJWTStore.verify = func(claimJWT string) (*jwt.AccountClaims, error) {
+		ac, _, err := s.verifyAccountClaims(claimJWT)
+		return ac, err
+	}
 	dr.DirJWTStore.changed = func(pubKey string) {
 		if v, ok := s.accounts.Load(pubKey); ok {
 			if theJwt, err := dr.LoadAcc(pubKey); err != nil {
@@ -4693,14 +4747,17 @@ func (dr *DirAccResolver) Start(s *Server) error {
 				s.Debugf("DirResolver - jwt update skipped due to bad subject %q", subj)
 				return
 			}
-			if claim, err := jwt.DecodeAccountClaims(string(msg)); err != nil {
+			if claim, err := s.decodeAccountClaims(string(msg)); err != nil {
+				if errors.Is(err, jwt.ErrUnknownIssuer) {
+					err = errors.New("account JWT issuer is not trusted")
+				}
 				respondToUpdate(s, resp, "n/a", "jwt update resulted in error", err)
 			} else if err := claimValidate(claim); err != nil {
 				respondToUpdate(s, resp, claim.Subject, "jwt validation failed", err)
 			} else if claim.Subject != pubKey {
 				err := errors.New("subject does not match jwt content")
 				respondToUpdate(s, resp, pubKey, "jwt update resulted in error", err)
-			} else if _, ok := opKeys[claim.Issuer]; !ok {
+			} else if !s.isTrustedIssuer(claim.Issuer) {
 				err := errors.New("account JWT issuer is not trusted")
 				respondToUpdate(s, resp, pubKey, "jwt update resulted in error", err)
 			} else if err := dr.save(pubKey, string(msg)); err != nil {
@@ -4716,9 +4773,16 @@ func (dr *DirAccResolver) Start(s *Server) error {
 		// As this is a raw message, we need to extract payload and only decode claims from it,
 		// in case request is sent with headers.
 		_, msg = c.msgParts(msg)
-		if claim, err := jwt.DecodeAccountClaims(string(msg)); err != nil {
-			respondToUpdate(s, resp, "n/a", "jwt update resulted in error", err)
-		} else if _, ok := opKeys[claim.Issuer]; !ok {
+		if claim, err := s.decodeAccountClaims(string(msg)); err != nil {
+			subj := "n/a"
+			if errors.Is(err, jwt.ErrUnknownIssuer) {
+				if ut, perr := jwt.ParseUnverified(string(msg)); perr == nil && ut.Subject() != _EMPTY_ {
+					subj = ut.Subject()
+				}
+				err = errors.New("account JWT issuer is not trusted")
+			}
+			respondToUpdate(s, resp, subj, "jwt update resulted in error", err)
+		} else if !s.isTrustedIssuer(claim.Issuer) {
 			err := errors.New("account JWT issuer is not trusted")
 			respondToUpdate(s, resp, claim.Subject, "jwt update resulted in error", err)
 		} else if err := claimValidate(claim); err != nil {
@@ -4994,6 +5058,10 @@ func (dr *CacheDirAccResolver) Start(s *Server) error {
 	defer dr.Unlock()
 	dr.Server = s
 	dr.operator = opKeys
+	dr.DirJWTStore.verify = func(claimJWT string) (*jwt.AccountClaims, error) {
+		ac, _, err := s.verifyAccountClaims(claimJWT)
+		return ac, err
+	}
 	dr.DirJWTStore.changed = func(pubKey string) {
 		if v, ok := s.accounts.Load(pubKey); !ok {
 		} else if theJwt, err := dr.LoadAcc(pubKey); err != nil {
@@ -5018,12 +5086,15 @@ func (dr *CacheDirAccResolver) Start(s *Server) error {
 				s.Debugf("DirResolver - jwt update cache skipped due to bad subject %q", subj)
 				return
 			}
-			if claim, err := jwt.DecodeAccountClaims(string(msg)); err != nil {
+			if claim, err := s.decodeAccountClaims(string(msg)); err != nil {
+				if errors.Is(err, jwt.ErrUnknownIssuer) {
+					err = errors.New("account JWT issuer is not trusted")
+				}
 				respondToUpdate(s, resp, pubKey, "jwt update cache resulted in error", err)
 			} else if claim.Subject != pubKey {
 				err := errors.New("subject does not match jwt content")
 				respondToUpdate(s, resp, pubKey, "jwt update cache resulted in error", err)
-			} else if _, ok := opKeys[claim.Issuer]; !ok {
+			} else if !s.isTrustedIssuer(claim.Issuer) {
 				err := errors.New("account JWT issuer is not trusted")
 				respondToUpdate(s, resp, pubKey, "jwt update cache resulted in error", err)
 			} else if _, ok := s.accounts.Load(pubKey); !ok {
@@ -5043,9 +5114,16 @@ func (dr *CacheDirAccResolver) Start(s *Server) error {
 		// As this is a raw message, we need to extract payload and only decode claims from it,
 		// in case request is sent with headers.
 		_, msg = c.msgParts(msg)
-		if claim, err := jwt.DecodeAccountClaims(string(msg)); err != nil {
-			respondToUpdate(s, resp, "n/a", "jwt update cache resulted in error", err)
-		} else if _, ok := opKeys[claim.Issuer]; !ok {
+		if claim, err := s.decodeAccountClaims(string(msg)); err != nil {
+			subj := "n/a"
+			if errors.Is(err, jwt.ErrUnknownIssuer) {
+				if ut, perr := jwt.ParseUnverified(string(msg)); perr == nil && ut.Subject() != _EMPTY_ {
+					subj = ut.Subject()
+				}
+				err = errors.New("account JWT issuer is not trusted")
+			}
+			respondToUpdate(s, resp, subj, "jwt update cache resulted in error", err)
+		} else if !s.isTrustedIssuer(claim.Issuer) {
 			err := errors.New("account JWT issuer is not trusted")
 			respondToUpdate(s, resp, claim.Subject, "jwt update cache resulted in error", err)
 		} else if _, ok := s.accounts.Load(claim.Subject); !ok {

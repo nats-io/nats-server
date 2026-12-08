@@ -658,6 +658,7 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options) (au
 		nkey *NkeyUser
 		ujwt string
 		juc  *jwt.UserClaims
+		ut   *jwt.UnverifiedToken
 		acc  *Account
 		user *User
 		ok   bool
@@ -875,7 +876,7 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options) (au
 		// Don't set juc here, leave that to the next s.trustedKeys != nil block,
 		// so that we don't try to trust a JWT when we aren't in operator mode. We
 		// will allow it to be passed through auth callout though.
-		if _, err := jwt.DecodeUserClaims(c.opts.Password); err == nil {
+		if parsed, err := jwt.ParseUnverified(c.opts.Password); err == nil && parsed.Type() == jwt.UserClaim {
 			ujwt = c.opts.Password
 		}
 	}
@@ -885,7 +886,7 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options) (au
 		if ujwt == _EMPTY_ {
 			// Need to be sure that it's a NATS JWT, otherwise we will not correctly
 			// attempt the default sentinel below.
-			if _, err = jwt.DecodeUserClaims(c.opts.JWT); err == nil {
+			if parsed, err := jwt.ParseUnverified(c.opts.JWT); err == nil && parsed.Type() == jwt.UserClaim {
 				ujwt = c.opts.JWT
 			}
 		}
@@ -902,20 +903,9 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options) (au
 			c.Debugf("Authentication requires a user JWT")
 			return false
 		}
-		if juc, err = jwt.DecodeUserClaims(ujwt); err != nil {
+		if ut, err = jwt.ParseUnverified(ujwt); err != nil || ut.Type() != jwt.UserClaim {
 			s.mu.Unlock()
 			c.Debugf("User JWT not valid: %v", err)
-			return false
-		}
-		if proxyRequired = juc.ProxyRequired; proxyRequired && !trustedProxy {
-			s.mu.Unlock()
-			return setProxyAuthError(ErrAuthProxyRequired)
-		}
-		vr := jwt.CreateValidationResults()
-		juc.Validate(vr)
-		if vr.IsBlocking(true) {
-			s.mu.Unlock()
-			c.Debugf("User JWT no longer valid: %+v", vr)
 			return false
 		}
 		pinnedAcounts = opts.resolverPinnedAccounts
@@ -1023,12 +1013,13 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options) (au
 	}
 	s.mu.Unlock()
 
-	// If we have a jwt and a userClaim, make sure we have the Account, etc associated.
-	// We need to look up the account. This will use an account resolver if one is present.
-	if juc != nil {
-		issuer := juc.Issuer
-		if juc.IssuerAccount != _EMPTY_ {
-			issuer = juc.IssuerAccount
+	// If we have a parsed user JWT, look up the Account first so we can resolve
+	// parent issuer public keys (required for post-quantum ML-DSA tokens) before
+	// cryptographically verifying the user JWT signature.
+	if ut != nil {
+		issuer := ut.Issuer()
+		if issAcc := ut.IssuerAccount(); issAcc != _EMPTY_ {
+			issuer = issAcc
 		}
 		if pinnedAcounts != nil {
 			if _, ok := pinnedAcounts[issuer]; !ok {
@@ -1048,6 +1039,28 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options) (au
 			c.Debugf("Account JWT not signed by trusted operator")
 			return false
 		}
+		verified, err := ut.Verify(acc.resolveKey)
+		if err != nil {
+			c.Debugf("User JWT not valid: %v", err)
+			return false
+		}
+		verifiedJuc, ok := verified.(*jwt.UserClaims)
+		if !ok {
+			c.Debugf("User JWT not valid")
+			return false
+		}
+		if proxyRequired = verifiedJuc.ProxyRequired; proxyRequired && !trustedProxy {
+			return setProxyAuthError(ErrAuthProxyRequired)
+		}
+		vr := jwt.CreateValidationResults()
+		verifiedJuc.Validate(vr)
+		if vr.IsBlocking(true) {
+			c.Debugf("User JWT no longer valid: %+v", vr)
+			return false
+		}
+		// Assign juc only after validation and proxy checks succeed so an invalid
+		// or expired sentinel does not fall through to deferred auth callout.
+		juc = verifiedJuc
 		if scope, ok := acc.hasIssuer(juc.Issuer); !ok {
 			c.Debugf("User JWT issuer is not known")
 			return false
@@ -1124,7 +1137,11 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options) (au
 					return false
 				}
 			}
-			pub, err := nkeys.FromPublicKey(juc.Subject)
+			userPub := juc.SubjectPublicKey()
+			if userPub == _EMPTY_ {
+				userPub = juc.Subject
+			}
+			pub, err := nkeys.FromPublicKey(userPub)
 			if err != nil {
 				c.Debugf("User nkey not valid: %v", err)
 				return false

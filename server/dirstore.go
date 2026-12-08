@@ -96,6 +96,7 @@ type DirJWTStore struct {
 	expiration *expirationTracker
 	changed    JWTChanged
 	deleted    JWTChanged
+	verify     func(claimJWT string) (*jwt.AccountClaims, error)
 }
 
 func newDir(dirPath string, create bool) (string, error) {
@@ -257,9 +258,11 @@ func (store *DirJWTStore) Pack(maxJWTs int) (string, error) {
 				return err
 			}
 			if store.expiration != nil {
-				claim, err := jwt.DecodeGeneric(string(jwtBytes))
-				if err == nil && claim.Expires > 0 && claim.Expires < time.Now().Unix() {
-					return nil
+				ut, err := jwt.ParseGenericUnverified(string(jwtBytes))
+				if err == nil {
+					if exp := ut.UnverifiedClaims().Claims().Expires; exp > 0 && exp < time.Now().Unix() {
+						return nil
+					}
 				}
 			}
 			pack = append(pack, fmt.Sprintf("%s|%s", pubKey, string(jwtBytes)))
@@ -317,9 +320,11 @@ func (store *DirJWTStore) packWalk(maxJWTs int, tombstones bool, cb func(partial
 				return nil
 			}
 			if exp != nil {
-				claim, err := jwt.DecodeGeneric(string(jwtBytes))
-				if err == nil && claim.Expires > 0 && claim.Expires < time.Now().Unix() {
-					return nil
+				ut, err := jwt.ParseGenericUnverified(string(jwtBytes))
+				if err == nil {
+					if e := ut.UnverifiedClaims().Claims().Expires; e > 0 && e < time.Now().Unix() {
+						return nil
+					}
 				}
 			}
 			add(fmt.Sprintf("%s|%s", pubKey, string(jwtBytes)))
@@ -603,13 +608,34 @@ func decodeUnverified(token string) *jwt.AccountClaims {
 	return &claims
 }
 
+func (store *DirJWTStore) verifyAndNormalizeKey(publicKey, theJWT string) (string, *jwt.AccountClaims, error) {
+	publicKey = normalizeDirStoreKey(publicKey)
+	store.Lock()
+	verifyFn := store.verify
+	store.Unlock()
+	if verifyFn != nil {
+		ac, err := verifyFn(theJWT)
+		if err != nil {
+			return _EMPTY_, nil, err
+		}
+		if ac != nil && ac.Subject != _EMPTY_ && ac.Subject != publicKey {
+			return _EMPTY_, nil, fmt.Errorf("jwt subject nkey and provided nkey do not match")
+		}
+		return publicKey, ac, nil
+	}
+	return publicKey, nil, nil
+}
+
 // Save puts the JWT in a map by public key and performs update callbacks
 // Assumes lock is NOT held
 func (store *DirJWTStore) save(publicKey string, theJWT string) error {
 	if store.readonly {
 		return fmt.Errorf("store is read-only")
 	}
-	publicKey = normalizeDirStoreKey(publicKey)
+	publicKey, _, err := store.verifyAndNormalizeKey(publicKey, theJWT)
+	if err != nil {
+		return err
+	}
 	store.Lock()
 	path := store.pathForKey(publicKey)
 	if path == _EMPTY_ {
@@ -646,7 +672,10 @@ func (store *DirJWTStore) saveIfNewer(publicKey string, theJWT string) error {
 	if store.readonly {
 		return fmt.Errorf("store is read-only")
 	}
-	publicKey = normalizeDirStoreKey(publicKey)
+	publicKey, _, err := store.verifyAndNormalizeKey(publicKey, theJWT)
+	if err != nil {
+		return err
+	}
 	path := store.pathForKey(publicKey)
 	if path == _EMPTY_ {
 		return fmt.Errorf("invalid public key")
@@ -660,28 +689,34 @@ func (store *DirJWTStore) saveIfNewer(publicKey string, theJWT string) error {
 	// Compare under the lock, so a concurrent save or delete can't be overwritten.
 	store.Lock()
 	if _, err := os.Stat(path); err == nil {
-		if newJWT, err := jwt.DecodeGeneric(theJWT); err != nil {
+		var newUT, existingUT *jwt.UnverifiedToken
+		if newUT, err = jwt.ParseGenericUnverified(theJWT); err != nil {
 			store.Unlock()
 			return err
-		} else if existing, err := os.ReadFile(path); err != nil {
+		}
+		newJWT := newUT.UnverifiedClaims().Claims()
+		if existing, err := os.ReadFile(path); err != nil {
 			store.Unlock()
 			return err
-		} else if existingJWT, err := jwt.DecodeGeneric(string(existing)); err != nil {
+		} else if existingUT, err = jwt.ParseGenericUnverified(string(existing)); err != nil {
 			// skip if it can't be decoded
-		} else if existingJWT.IssuedAt > newJWT.IssuedAt {
-			store.Unlock()
-			return nil
-		} else if existingJWT.IssuedAt == newJWT.IssuedAt && string(existing) >= theJWT {
-			// Keep the same JWT on all servers, if issued in the same second.
-			// The ID can't decide, it doesn't cover the account claims.
-			store.Unlock()
-			return nil
-		} else if newJWT.Subject != publicKey {
-			store.Unlock()
-			return fmt.Errorf("jwt subject nkey and provided nkey do not match")
-		} else if existingJWT.Subject != newJWT.Subject {
-			store.Unlock()
-			return fmt.Errorf("subject of existing and new jwt do not match")
+		} else {
+			existingJWT := existingUT.UnverifiedClaims().Claims()
+			if existingJWT.IssuedAt > newJWT.IssuedAt {
+				store.Unlock()
+				return nil
+			} else if existingJWT.IssuedAt == newJWT.IssuedAt && string(existing) >= theJWT {
+				// Keep the same JWT on all servers, if issued in the same second.
+				// The ID can't decide, it doesn't cover the account claims.
+				store.Unlock()
+				return nil
+			} else if newJWT.Subject != publicKey {
+				store.Unlock()
+				return fmt.Errorf("jwt subject nkey and provided nkey do not match")
+			} else if existingJWT.Subject != newJWT.Subject {
+				store.Unlock()
+				return fmt.Errorf("subject of existing and new jwt do not match")
+			}
 		}
 	}
 	// Don't bring back an account that was deleted after this JWT was issued.
@@ -817,8 +852,10 @@ func (pq *expirationTracker) track(publicKey string, hash *[sha256.Size]byte, th
 			exp = time.Now().Add(pq.ttl).UnixNano()
 		}
 	} else {
-		if g, err := jwt.DecodeGeneric(theJWT); err == nil {
-			exp = time.Unix(g.Expires, 0).UnixNano()
+		if ut, err := jwt.ParseGenericUnverified(theJWT); err == nil {
+			if gExp := ut.UnverifiedClaims().Claims().Expires; gExp != 0 {
+				exp = time.Unix(gExp, 0).UnixNano()
+			}
 		}
 		if exp == 0 {
 			exp = math.MaxInt64 // default to indefinite
