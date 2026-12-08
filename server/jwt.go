@@ -80,6 +80,82 @@ func allowedKeyAlgsFromList(algs []string) map[nkeys.Alg]struct{} {
 	return m
 }
 
+func preferredPQServerKeyAlg(opts *Options) nkeys.Alg {
+	var algs []string
+	if opts != nil {
+		algs = opts.AllowedAlgorithms
+	}
+	allowed := allowedKeyAlgsFromList(algs)
+	if opts != nil {
+		for _, op := range opts.TrustedOperators {
+			if alg := nkeys.Algorithm(op.Subject); alg.IsPostQuantum() {
+				if _, ok := allowed[alg]; ok {
+					return alg
+				}
+			}
+		}
+		for _, tk := range opts.TrustedKeys {
+			if alg := nkeys.Algorithm(tk); alg.IsPostQuantum() {
+				if _, ok := allowed[alg]; ok {
+					return alg
+				}
+			}
+		}
+	}
+	for _, pref := range []nkeys.Alg{
+		nkeys.AlgMLDSA44,
+		nkeys.AlgMLDSA65,
+		nkeys.AlgMLDSA87,
+	} {
+		if _, ok := allowed[pref]; ok {
+			return pref
+		}
+	}
+	return nkeys.AlgUnknown
+}
+
+func serverKeyAlgForOptions(opts *Options) nkeys.Alg {
+	var algs []string
+	if opts != nil {
+		algs = opts.AllowedAlgorithms
+	}
+	allowed := allowedKeyAlgsFromList(algs)
+	_, edAllowed := allowed[nkeys.AlgEd25519]
+
+	// Determine whether the server is configured for a post-quantum operator
+	// or disallows classical Ed25519. Pure classical deployments stay on
+	// Ed25519 so INFO.server_id and classical auth-callout server.id remain
+	// identical and 56-char compatible.
+	preferPQ := !edAllowed
+	if !preferPQ && opts != nil {
+		if len(opts.TrustedOperators) > 0 {
+			for _, op := range opts.TrustedOperators {
+				if nkeys.Algorithm(op.Subject).IsPostQuantum() {
+					preferPQ = true
+					break
+				}
+			}
+		} else {
+			for _, tk := range opts.TrustedKeys {
+				if nkeys.Algorithm(tk).IsPostQuantum() {
+					preferPQ = true
+					break
+				}
+			}
+		}
+	}
+
+	if preferPQ {
+		if pqAlg := preferredPQServerKeyAlg(opts); pqAlg.IsPostQuantum() {
+			return pqAlg
+		}
+	}
+	if edAllowed {
+		return nkeys.AlgEd25519
+	}
+	return nkeys.AlgMLDSA44
+}
+
 // ReadOperatorJWT will read a jwt file for an operator claim. This can be a decorated file.
 func ReadOperatorJWT(jwtfile string) (*jwt.OperatorClaims, error) {
 	_, claim, err := readOperatorJWT(jwtfile)

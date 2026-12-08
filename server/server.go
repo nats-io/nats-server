@@ -178,8 +178,14 @@ type Server struct {
 	mu                  sync.RWMutex
 	reloadMu            sync.RWMutex // Write-locked when a config reload is taking place ONLY
 	kp                  nkeys.KeyPair
+	legacyKP            nkeys.KeyPair // Classical Ed25519 keypair for auth-callout compatibility
+	legacyPub           string        // Canonical ID (N...) of legacyKP
+	pqKP                nkeys.KeyPair // Post-quantum ML-DSA keypair for auth-callout requests
+	pqPub               string        // Canonical ID (NPQ...) of pqKP
 	xkp                 nkeys.KeyPair
 	xpub                string
+	pqxkp               nkeys.KeyPair
+	pqxpub              string
 	info                Info
 	configFile          string
 	optsMu              sync.RWMutex
@@ -750,16 +756,45 @@ func NewServer(opts *Options) (*Server, error) {
 	tlsReq := opts.TLSConfig != nil
 	verify := (tlsReq && opts.TLSConfig.ClientAuth == tls.RequireAndVerifyClientCert)
 
-	// Create our server's nkey identity.
-	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteServer, nkeys.AlgEd25519)
-	pub, _ := kp.PublicKey()
+	// Validate some options. This is here because we cannot assume that
+	// server will always be started with configuration parsing (that could
+	// report issues). Its options can be (incorrectly) set by hand when
+	// server is embedded. If there is an error, return nil.
+	if err := validateOptions(opts); err != nil {
+		return nil, err
+	}
 
-	// Create an xkey for encrypting messages from this server.
-	var xkp nkeys.KeyPair
-	var xpub string
+	// Create our server's nkey identity matching options and allowed_algorithms.
+	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteServer, serverKeyAlgForOptions(opts))
+	pub, _ := kp.ID()
+
+	// Maintain a classical Ed25519 server keypair strictly for backwards-compatible
+	// auth-callout request signing, and a PQ ML-DSA server keypair so servers that
+	// start classical and SIGHUP-rotate to a PQ operator can immediately sign PQ
+	// auth-callout requests without restarting.
+	legacyKP, legacyPub := kp, pub
+	if kp.Algorithm() != nkeys.AlgEd25519 {
+		legacyKP, _ = nkeys.CreatePairWithAlg(nkeys.PrefixByteServer, nkeys.AlgEd25519)
+		legacyPub, _ = legacyKP.ID()
+	}
+	var pqKP nkeys.KeyPair
+	var pqPub string
+	if kp.Algorithm().IsPostQuantum() {
+		pqKP, pqPub = kp, pub
+	} else if pqAlg := preferredPQServerKeyAlg(opts); pqAlg.IsPostQuantum() {
+		pqKP, _ = nkeys.CreatePairWithAlg(nkeys.PrefixByteServer, pqAlg)
+		pqPub, _ = pqKP.ID()
+	}
+
+	// Create xkeys (classical X25519 and post-quantum X-Wing) for encrypting
+	// messages from this server so both xkv1 and xkv2 callouts work simultaneously.
+	var xkp, pqxkp nkeys.KeyPair
+	var xpub, pqxpub string
 	if !fips140.Enabled() {
 		xkp, _ = nkeys.CreatePairWithAlg(nkeys.PrefixByteCurve, nkeys.AlgX25519)
 		xpub, _ = xkp.PublicKey()
+		pqxkp, _ = nkeys.CreatePairWithAlg(nkeys.PrefixByteCurve, nkeys.AlgXWingMLDSA44)
+		pqxpub, _ = pqxkp.PublicKey()
 	}
 
 	serverName := pub
@@ -768,14 +803,6 @@ func NewServer(opts *Options) (*Server, error) {
 	}
 
 	httpBasePath := normalizeBasePath(opts.HTTPBasePath)
-
-	// Validate some options. This is here because we cannot assume that
-	// server will always be started with configuration parsing (that could
-	// report issues). Its options can be (incorrectly) set by hand when
-	// server is embedded. If there is an error, return nil.
-	if err := validateOptions(opts); err != nil {
-		return nil, err
-	}
 
 	info := Info{
 		ID:           pub,
@@ -806,8 +833,14 @@ func NewServer(opts *Options) (*Server, error) {
 
 	s := &Server{
 		kp:                 kp,
+		legacyKP:           legacyKP,
+		legacyPub:          legacyPub,
+		pqKP:               pqKP,
+		pqPub:              pqPub,
 		xkp:                xkp,
 		xpub:               xpub,
+		pqxkp:              pqxkp,
+		pqxpub:             pqxpub,
 		configFile:         opts.ConfigFile,
 		info:               info,
 		opts:               opts,
@@ -1873,6 +1906,13 @@ func (s *Server) isJWTAlgorithmAllowed(alg string) bool {
 	return ok
 }
 
+func (s *Server) serverXKeyFor(remotePubXKey string) (nkeys.KeyPair, string) {
+	if nkeys.Algorithm(remotePubXKey) == nkeys.AlgXWingMLDSA44 {
+		return s.pqxkp, s.pqxpub
+	}
+	return s.xkp, s.xpub
+}
+
 // allowColdSysBootstrapKey implements Guardrail 3: keep classical-only Ed25519
 // cold-node SYS bootstrap backwards-compatible while leaving sac.signingKeys
 // empty for PQ operators, Operator.StrictSigningKeyUsage, or Ed25519 disallowed.
@@ -1889,6 +1929,47 @@ func (s *Server) allowColdSysBootstrapKey(opts *Options) bool {
 		}
 	}
 	return true
+}
+
+// authCalloutSigner returns the signing keypair and server ID for an outgoing
+// auth-callout request, enforcing the server's active allowed_algorithms policy.
+func (s *Server) authCalloutSigner(classical bool) (nkeys.KeyPair, string, error) {
+	if classical {
+		if !s.isKeyAlgorithmAllowed(nkeys.AlgEd25519) {
+			return nil, _EMPTY_, fmt.Errorf("classical auth callout requires %s, which is disallowed by allowed_algorithms", jwt.AlgorithmNkey)
+		}
+		return s.legacyKP, s.legacyPub, nil
+	}
+	if s.kp.Algorithm().IsPostQuantum() && s.isKeyAlgorithmAllowed(s.kp.Algorithm()) {
+		return s.kp, s.info.ID, nil
+	}
+	s.mu.RLock()
+	pqKP, pqPub := s.pqKP, s.pqPub
+	s.mu.RUnlock()
+	if pqKP != nil && s.isKeyAlgorithmAllowed(pqKP.Algorithm()) {
+		return pqKP, pqPub, nil
+	}
+	// If allowed_algorithms was reloaded to a different PQ algorithm (e.g. ML-DSA-65),
+	// create an allowed PQ callout signing keypair on demand.
+	if alg := preferredPQServerKeyAlg(s.getOpts()); alg.IsPostQuantum() && s.isKeyAlgorithmAllowed(alg) {
+		newKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteServer, alg)
+		if err != nil {
+			return nil, _EMPTY_, err
+		}
+		newPub, err := newKP.ID()
+		if err != nil {
+			return nil, _EMPTY_, err
+		}
+		s.mu.Lock()
+		if s.pqKP == nil || !s.isKeyAlgorithmAllowed(s.pqKP.Algorithm()) {
+			s.pqKP = newKP
+			s.pqPub = newPub
+		}
+		pqKP, pqPub = s.pqKP, s.pqPub
+		s.mu.Unlock()
+		return pqKP, pqPub, nil
+	}
+	return nil, _EMPTY_, fmt.Errorf("no post-quantum server signing key algorithm is permitted by allowed_algorithms")
 }
 
 func (s *Server) resolveOperatorKeyLocked(issuerID string) (string, bool) {

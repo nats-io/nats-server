@@ -15,6 +15,7 @@ package server
 
 import (
 	"bufio"
+	"crypto/fips140"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -9145,6 +9146,104 @@ func pqUserCredentials(t testing.TB, credsFile string) nats.Option {
 	)
 }
 
+func TestJWTPQServerIdentityAndControlLine(t *testing.T) {
+	baseOpts := DefaultOptions()
+	baseOpts.Port = -1
+	s := RunServer(baseOpts)
+	defer s.Shutdown()
+
+	// Adaptive default: without a PQ operator or PQ-only allowed_algorithms,
+	// server_id stays Ed25519 (56 chars) for classical deployment compatibility.
+	require_Equal(t, s.kp.Algorithm(), nkeys.AlgEd25519)
+	require_True(t, nkeys.IsValidServerID(s.ID()))
+	require_Equal(t, len(s.ID()), 56)
+	if !fips140.Enabled() {
+		require_True(t, s.xkp != nil && s.xkp.Algorithm() == nkeys.AlgX25519)
+		require_True(t, s.pqxkp != nil && s.pqxkp.Algorithm() == nkeys.AlgXWingMLDSA44)
+	} else {
+		require_True(t, s.xkp == nil && s.pqxkp == nil)
+	}
+
+	// Excluding Ed25519 in allowed_algorithms selects ML-DSA-44 server_id.
+	optsPQOnly := DefaultOptions()
+	optsPQOnly.Port = -1
+	optsPQOnly.AllowedAlgorithms = []string{jwt.AlgorithmMLDSA44}
+	sPQOnly := RunServer(optsPQOnly)
+	defer sPQOnly.Shutdown()
+	require_Equal(t, sPQOnly.kp.Algorithm(), nkeys.AlgMLDSA44)
+	require_True(t, nkeys.IsValidServerID(sPQOnly.ID()))
+	require_True(t, len(sPQOnly.ID()) <= 64)
+
+	optsEd := DefaultOptions()
+	optsEd.Port = -1
+	optsEd.AllowedAlgorithms = []string{jwt.AlgorithmNkey}
+	sEd := RunServer(optsEd)
+	defer sEd.Shutdown()
+	require_Equal(t, sEd.kp.Algorithm(), nkeys.AlgEd25519)
+
+	optsBad := DefaultOptions()
+	optsBad.Port = -1
+	optsBad.AllowedAlgorithms = []string{"RS256"}
+	_, err := NewServer(optsBad)
+	require_Error(t, err)
+
+	// Negative max_connect_line must be rejected during config parsing.
+	badConf := createConfFile(t, []byte("max_connect_line: -1\n"))
+	defer removeFile(t, badConf)
+	_, err = ProcessConfigFile(badConf)
+	require_Error(t, err)
+
+	// Regular control line stays bounded at 4KB while ML-DSA-87 CONNECT (>15KB) succeeds.
+	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA87)
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+	oc := jwt.NewOperatorClaims(opPub)
+	oc.Name = "OP87"
+	_, err = oc.Encode(opKP)
+	require_NoError(t, err)
+
+	accKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA87)
+	require_NoError(t, err)
+	accPub, _ := accKP.PublicKey()
+	accID, _ := accKP.ID()
+	ac := jwt.NewAccountClaims(accPub)
+	ac.Name = "ACC87"
+	ajwt, err := ac.Encode(opKP)
+	require_NoError(t, err)
+
+	usrKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA87)
+	require_NoError(t, err)
+	usrPub, _ := usrKP.PublicKey()
+	uc := jwt.NewUserClaims(usrPub)
+	ujwt, err := uc.Encode(accKP)
+	require_NoError(t, err)
+
+	mr := &MemAccResolver{}
+	require_NoError(t, mr.Store(accID, ajwt))
+
+	opts := DefaultOptions()
+	opts.Port = -1
+	opts.TrustedOperators = []*jwt.OperatorClaims{oc}
+	opts.AccountResolver = mr
+	sPQ := RunServer(opts)
+	defer sPQ.Shutdown()
+	require_Equal(t, sPQ.kp.Algorithm(), nkeys.AlgMLDSA87)
+
+	conn, br, line := pqConnectRaw(t, sPQ, ujwt, usrKP)
+	require_True(t, conn != nil)
+	defer conn.Close()
+	require_True(t, strings.HasPrefix(line, "+OK"))
+	pong, err := br.ReadString('\n')
+	require_NoError(t, err)
+	require_True(t, strings.HasPrefix(pong, "PONG"))
+
+	oversizedSub := "SUB " + strings.Repeat("a", MAX_CONTROL_LINE_SIZE+100) + " 1\r\n"
+	_, err = conn.Write([]byte(oversizedSub))
+	require_NoError(t, err)
+	errLine, _ := br.ReadString('\n')
+	require_Contains(t, errLine, "maximum control line exceeded")
+}
+
 func TestJWTPQOperatorAndUserAuthMatrix(t *testing.T) {
 	for _, alg := range []nkeys.Alg{nkeys.AlgMLDSA44, nkeys.AlgMLDSA65, nkeys.AlgMLDSA87} {
 		t.Run(alg.String(), func(t *testing.T) {
@@ -10054,6 +10153,12 @@ func TestJWTPQ2ReviewerAuditRegressions(t *testing.T) {
 	defer sPre.Shutdown()
 	_, err = resPre.LoadAcc(rogueAccID)
 	require_Error(t, err)
+
+	// 7. Account.usePQAuthCallout treats non-PQ (non-Ed25519) AuthUsers as classical/non-PQ.
+	aTmp := NewAccount(pqAccID)
+	aTmp.extAuth = &jwt.ExternalAuthorization{AuthUsers: jwt.StringList{"plain-user"}}
+	require_False(t, aTmp.usePQAuthCallout(true))
+	require_True(t, aTmp.usePQAuthCallout(false))
 
 	// 8. initClient keeps c.mccl >= c.mcl when MaxControlLine > MAX_CONNECT_LINE_SIZE and MaxConnectLine == 0.
 	cTmp := &client{srv: sDom}

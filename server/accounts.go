@@ -173,6 +173,48 @@ func (a *Account) resolveKeyNoLock(issuerID string) (string, bool) {
 	return _EMPTY_, false
 }
 
+// usePQAuthCallout determines whether outbound AuthorizationRequestClaims for
+// this operator-mode auth-callout account should be signed with ML-DSA (true)
+// or Ed25519 (false). Inbound responses independently accept any valid key
+// permitted by server allowed_algorithms.
+//
+// Outbound requests cut over to ML-DSA automatically when any of:
+//   - Server allowed_algorithms forbids Ed25519
+//   - Account external authorization XKey is X-Wing
+//   - All configured AuthUsers are post-quantum (no classical Ed25519 auth_users)
+//   - No AuthUsers are configured and the account itself is PQ-born
+func (a *Account) usePQAuthCallout(edAllowed bool) bool {
+	if !edAllowed {
+		return true
+	}
+	if a == nil {
+		return false
+	}
+	a.mu.RLock()
+	var xkey string
+	var hasClassicalAuthUser bool
+	var hasAnyAuthUser bool
+	if a.extAuth != nil {
+		xkey = a.extAuth.XKey
+		for _, u := range a.extAuth.AuthUsers {
+			hasAnyAuthUser = true
+			if !nkeys.Algorithm(u).IsPostQuantum() {
+				hasClassicalAuthUser = true
+			}
+		}
+	}
+	name := a.Name
+	a.mu.RUnlock()
+
+	if xkey != _EMPTY_ && nkeys.Algorithm(xkey) == nkeys.AlgXWingMLDSA44 {
+		return true
+	}
+	if hasAnyAuthUser {
+		return !hasClassicalAuthUser
+	}
+	return nkeys.Algorithm(name).IsPostQuantum()
+}
+
 const (
 	accDedicatedRoute                = -1
 	accTransitioningToDedicatedRoute = -2
