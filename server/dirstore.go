@@ -446,19 +446,30 @@ func isAccountPublicKeyDowngrade(existing, incoming *jwt.AccountClaims) bool {
 }
 
 func (store *DirJWTStore) pathForKey(publicKey string) string {
-	if len(publicKey) < 2 {
+	if len(publicKey) < 2 || !nkeys.IsValidID(publicKey) {
 		return _EMPTY_
 	}
-	if !nkeys.IsValidID(publicKey) {
+	if strings.ContainsAny(publicKey, `/\.`) || filepath.Base(publicKey) != publicKey {
 		return _EMPTY_
 	}
 	fileName := fmt.Sprintf("%s%s", publicKey, fileExtension)
+	var p string
 	if store.shard {
 		last := publicKey[len(publicKey)-2:]
-		return filepath.Join(store.directory, last, fileName)
+		p = filepath.Join(store.directory, last, fileName)
 	} else {
-		return filepath.Join(store.directory, fileName)
+		p = filepath.Join(store.directory, fileName)
 	}
+	cleanDir := filepath.Clean(store.directory)
+	cleanPath := filepath.Clean(p)
+	if rel, err := filepath.Rel(cleanDir, cleanPath); err != nil || rel == "." || rel == ".." ||
+		strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return _EMPTY_
+	}
+	if cleanDir != "." && cleanDir != string(filepath.Separator) && !strings.HasPrefix(cleanPath, cleanDir+string(filepath.Separator)) {
+		return _EMPTY_
+	}
+	return cleanPath
 }
 
 // Load checks the memory store and returns the matching JWT or an error

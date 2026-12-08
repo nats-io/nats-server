@@ -232,7 +232,13 @@ func TestProxyKeyVerification(t *testing.T) {
 			c.Close()
 			t.Fatalf("Expected JSApiLevel to be set to %v, got %v", server.JSApiLevel, info.JSApiLevel)
 		}
-		sig, err := kp.Sign([]byte(info.Nonce))
+		var sig []byte
+		var err error
+		if kp.Algorithm().IsPostQuantum() {
+			sig, err = kp.SignWithContext([]byte(info.Nonce), nkeys.ContextProxyAuthNonceV1)
+		} else {
+			sig, err = kp.Sign([]byte(info.Nonce))
+		}
 		if err != nil {
 			c.Close()
 			t.Fatalf("Error signing nonce %q: %v", info.Nonce, err)

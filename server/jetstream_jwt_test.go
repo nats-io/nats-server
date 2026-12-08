@@ -992,7 +992,7 @@ func TestJetStreamJWTExpiredAccountNotCountedTowardLimits(t *testing.T) {
 	// push jwt (for full resolver)
 	updateJwt(t, s.ClientURL(), sysCreds, ajwt1, 1)
 
-	ncA, jsA := jsClientConnect(t, s, nats.UserCredentials(aCreds1))
+	ncA, jsA := jsClientConnect(t, s, pqUserCredentials(t, aCreds1))
 	defer ncA.Close()
 
 	ai, err := jsA.AccountInfo()
@@ -1000,7 +1000,7 @@ func TestJetStreamJWTExpiredAccountNotCountedTowardLimits(t *testing.T) {
 	require_True(t, ai.Limits.MaxMemory == 7*1024*1024)
 	ncA.Close()
 
-	nc := natsConnect(t, s.ClientURL(), nats.UserCredentials(sysCreds))
+	nc := natsConnect(t, s.ClientURL(), pqUserCredentials(t, sysCreds))
 	defer nc.Close()
 	resp, err := nc.Request(accDeleteReqSubj, generateRequest([]string{canonicalKeyID(apub)}, sk), time.Second)
 	require_NoError(t, err)
@@ -1011,7 +1011,7 @@ func TestJetStreamJWTExpiredAccountNotCountedTowardLimits(t *testing.T) {
 	// push jwt (for full resolver)
 	updateJwt(t, s.ClientURL(), sysCreds, ajwt2, 1)
 
-	ncB, jsB := jsClientConnect(t, s, nats.UserCredentials(aCreds2))
+	ncB, jsB := jsClientConnect(t, s, pqUserCredentials(t, aCreds2))
 	defer ncB.Close()
 
 	ai, err = jsB.AccountInfo()
@@ -1322,7 +1322,7 @@ func TestJetStreamJWTDeletedAccountDoesNotLeakSubscriptions(t *testing.T) {
 		// push jwt (for full resolver)
 		updateJwt(t, s.ClientURL(), sysCreds, ajwt1, 1)
 
-		ncA, jsA := jsClientConnect(t, s, nats.UserCredentials(aCreds1))
+		ncA, jsA := jsClientConnect(t, s, pqUserCredentials(t, aCreds1))
 		defer ncA.Close()
 
 		ai, err := jsA.AccountInfo()
@@ -1330,7 +1330,7 @@ func TestJetStreamJWTDeletedAccountDoesNotLeakSubscriptions(t *testing.T) {
 		require_True(t, ai.Limits.MaxMemory == 7*1024*1024)
 		ncA.Close()
 
-		nc := natsConnect(t, s.ClientURL(), nats.UserCredentials(sysCreds))
+		nc := natsConnect(t, s.ClientURL(), pqUserCredentials(t, sysCreds))
 		defer nc.Close()
 
 		resp, err := nc.Request(accDeleteReqSubj, generateRequest([]string{canonicalKeyID(apub)}, sk), time.Second)
@@ -1444,7 +1444,7 @@ func TestJetStreamJWTDeletedAccountIsReEnabled(t *testing.T) {
 	// push user account
 	updateJwt(t, s.ClientURL(), sysCreds, ajwt1, 1)
 
-	ncA, jsA := jsClientConnect(t, s, nats.UserCredentials(aCreds1))
+	ncA, jsA := jsClientConnect(t, s, pqUserCredentials(t, aCreds1))
 	defer ncA.Close()
 
 	jsA.AddStream(&nats.StreamConfig{Name: "foo"})
@@ -1459,7 +1459,7 @@ func TestJetStreamJWTDeletedAccountIsReEnabled(t *testing.T) {
 	require_True(t, ai.Tier.Streams == 1)
 
 	// connect with a different connection and delete the account.
-	nc := natsConnect(t, s.ClientURL(), nats.UserCredentials(sysCreds))
+	nc := natsConnect(t, s.ClientURL(), pqUserCredentials(t, sysCreds))
 	defer nc.Close()
 
 	// delete account
@@ -1478,7 +1478,7 @@ func TestJetStreamJWTDeletedAccountIsReEnabled(t *testing.T) {
 	updateJwt(t, s.ClientURL(), sysCreds, ajwt1, 1)
 
 	// expected to get authorization timeout at this time
-	_, err = nats.Connect(s.ClientURL(), nats.UserCredentials(aCreds1))
+	_, err = nats.Connect(s.ClientURL(), pqUserCredentials(t, aCreds1))
 	if !errors.Is(err, nats.ErrAuthorization) {
 		t.Errorf("Expected authorization issue on connect, got: %v", err)
 	}
@@ -1495,7 +1495,7 @@ func TestJetStreamJWTDeletedAccountIsReEnabled(t *testing.T) {
 	updateJwt(t, s.ClientURL(), sysCreds, ajwt1, 1)
 
 	// reconnect with the updated account
-	ncA, jsA = jsClientConnect(t, s, nats.UserCredentials(aCreds1))
+	ncA, jsA = jsClientConnect(t, s, pqUserCredentials(t, aCreds1))
 	defer ncA.Close()
 	ai, err = jsA.AccountInfo()
 	if err != nil {

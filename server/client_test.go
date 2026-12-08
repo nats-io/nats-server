@@ -4632,12 +4632,13 @@ func TestLogConnectionAuthInfo(t *testing.T) {
 		c.kind = CLIENT
 		nonce := make([]byte, 32)
 		c.nonce = nonce
-		sig, _ := kp.Sign(nonce)
+		sig, err := signAuthNonce(kp, nonce, nkeys.ContextClientAuthNonceV1)
+		require_NoError(t, err)
 		sigEncoded := base64.RawURLEncoding.EncodeToString(sig)
 
 		connectArg := fmt.Sprintf(`{"verbose":false,"pedantic":false,"nkey":"%s","sig":"%s"}`, nkey, sigEncoded)
 
-		err := c.processConnect([]byte(connectArg))
+		err = c.processConnect([]byte(connectArg))
 		require_NoError(t, err)
 
 		connStr := c.ncs.Load()

@@ -4206,7 +4206,7 @@ func TestWSNkeyAuth(t *testing.T) {
 			// Sign Nonce
 			var info nonceInfo
 			json.Unmarshal([]byte(infoMsg[5:]), &info)
-			sigraw, _ := test.kp.Sign([]byte(info.Nonce))
+			sigraw, _ := signAuthNonce(test.kp, []byte(info.Nonce), nkeys.ContextClientAuthNonceV1)
 			sig := base64.RawURLEncoding.EncodeToString(sigraw)
 
 			connectProto := fmt.Sprintf("CONNECT {\"verbose\":false,\"protocol\":1,\"nkey\":\"%s\",\"sig\":\"%s\"}\r\nPING\r\n", test.nkey, sig)
