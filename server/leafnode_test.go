@@ -15406,6 +15406,66 @@ func TestLeafNodeJetStreamPullForgedRequestInfo(t *testing.T) {
 	require_Equal(t, interest, "_R_.forged")
 }
 
+// The remote account is only sent by the accepting side to the soliciting side,
+// so it should only be recorded for solicited leafnode connections.
+func TestLeafNodeRemoteAccountOnlyFromSolicited(t *testing.T) {
+	hubConf := createConfFile(t, []byte(`
+		listen: 127.0.0.1:-1
+		accounts {
+			A { users = [ { user: a, password: a } ] }
+			B { users = [ { user: b, password: b } ] }
+		}
+		leafnodes { listen: 127.0.0.1:-1 }
+	`))
+	hub, ho := RunServerWithConfig(hubConf)
+	defer hub.Shutdown()
+
+	// An accepted leafnode connection sending a remote account in an INFO.
+	lc, err := net.DialTimeout("tcp", net.JoinHostPort(ho.LeafNode.Host, fmt.Sprintf("%d", ho.LeafNode.Port)), 2*time.Second)
+	require_NoError(t, err)
+	defer lc.Close()
+	br := bufio.NewReader(lc)
+	_, err = br.ReadString('\n')
+	require_NoError(t, err)
+	_, err = lc.Write([]byte("CONNECT {\"name\":\"leaf\",\"user\":\"a\",\"pass\":\"a\",\"headers\":true}\r\nPING\r\n"))
+	require_NoError(t, err)
+	checkLeafNodeConnected(t, hub)
+
+	// Send it twice, since the first INFO after CONNECT may be handled as part
+	// of the compression negotiation, then wait for the PONG to know it was processed.
+	info := "INFO {\"remote_account\":\"B\"}\r\n"
+	_, err = lc.Write([]byte(info + info + "PING\r\n"))
+	require_NoError(t, err)
+	require_NoError(t, lc.SetReadDeadline(time.Now().Add(2*time.Second)))
+	for pongs := 0; pongs < 2; {
+		l, err := br.ReadString('\n')
+		require_NoError(t, err)
+		if strings.HasPrefix(l, "PONG") {
+			pongs++
+		}
+	}
+	v, _ := hub.leafRemoteAccounts.Load("A")
+	require_True(t, v == nil)
+
+	// A soliciting leafnode still records the account it is bound to.
+	leafConf := createConfFile(t, fmt.Appendf(nil, `
+		listen: 127.0.0.1:-1
+		accounts { LOCAL { users = [ { user: l, password: l } ] } }
+		leafnodes { remotes [ { url: "nats://a:a@127.0.0.1:%d", account: LOCAL } ] }
+	`, ho.LeafNode.Port))
+	leaf, _ := RunServerWithConfig(leafConf)
+	defer leaf.Shutdown()
+	checkLeafNodeConnected(t, leaf)
+	checkFor(t, 2*time.Second, 20*time.Millisecond, func() error {
+		if v, _ := leaf.leafRemoteAccounts.Load("LOCAL"); v != "A" {
+			return fmt.Errorf("expected remote account A, got %v", v)
+		}
+		return nil
+	})
+	v, _ = hub.leafRemoteAccounts.Load("A")
+	require_True(t, v == nil)
+}
+
 func TestLeafNodeConnectInfoNotDelayedBySendingSubs(t *testing.T) {
 	o := DefaultOptions()
 	o.LeafNode.Port = -1
