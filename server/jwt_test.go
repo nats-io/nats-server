@@ -4004,7 +4004,13 @@ func TestJWTAccountNATSResolverSyncAllRemoteClusters(t *testing.T) {
 	})
 
 	// Only C gets the delete. A and B must apply it from C's tombstone.
-	require_NoError(t, sC.AccountResolver().(*DirAccResolver).DirJWTStore.delete(accPub, time.Now().Unix(), nil))
+	oPub, err := oKp.PublicKey()
+	require_NoError(t, err)
+	delClaim := jwt.NewGenericClaims(oPub)
+	delClaim.Data["accounts"] = []string{accPub}
+	delJwt, err := delClaim.Encode(oKp)
+	require_NoError(t, err)
+	require_NoError(t, sC.AccountResolver().(*DirAccResolver).DirJWTStore.deleteWithProof(accPub, delClaim.IssuedAt, nil, delJwt))
 	checkFor(t, 10*time.Second, 100*time.Millisecond, func() error {
 		for _, dir := range []string{dirA, dirB} {
 			if _, err := os.Stat(filepath.Join(dir, accPub+fileExtension)); err == nil {

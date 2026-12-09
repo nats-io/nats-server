@@ -88,15 +88,16 @@ type JWTChanged func(publicKey string)
 // directory structure
 type DirJWTStore struct {
 	sync.Mutex
-	directory  string
-	shard      bool
-	readonly   bool
-	deleteType deleteType
-	operator   map[string]string
-	expiration *expirationTracker
-	changed    JWTChanged
-	deleted    JWTChanged
-	verify     func(claimJWT string) (*jwt.AccountClaims, error)
+	directory    string
+	shard        bool
+	readonly     bool
+	deleteType   deleteType
+	operator     map[string]string
+	expiration   *expirationTracker
+	changed      JWTChanged
+	deleted      JWTChanged
+	verify       func(claimJWT string) (*jwt.AccountClaims, error)
+	verifyDelete func(pubKey, deleteJWT string) (int64, error)
 }
 
 func newDir(dirPath string, create bool) (string, error) {
@@ -372,6 +373,22 @@ func (store *DirJWTStore) Merge(pack string) error {
 			continue
 		}
 		// Apply a delete that a peer sent during sync.
+		store.Lock()
+		verifyDelete := store.verifyDelete
+		store.Unlock()
+		if verifyDelete != nil {
+			deletedAt, err := verifyDelete(pubKey, split[1])
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			if store.deleteType != NoDelete {
+				if err := store.deleteWithProof(pubKey, deletedAt, nil, split[1]); err != nil && err != errJWTReissued {
+					errs = append(errs, err)
+				}
+			}
+			continue
+		}
 		if deleted := decodeUnverified(split[1]); deleted.Subject != pubKey {
 			errs = append(errs, fmt.Errorf("jwt subject nkey and provided nkey do not match"))
 		} else if store.deleteType != NoDelete {
@@ -518,8 +535,14 @@ func (store *DirJWTStore) write(path string, publicKey string, theJWT string) (b
 
 // delete applies a delete issued at deletedAt, and removes the local JWT.
 // With RenameDeleted, a tombstone records the delete, even without a local JWT.
-// The deleted claims, if known, are kept in the tombstone for recovery.
 func (store *DirJWTStore) delete(publicKey string, deletedAt int64, deleted *jwt.AccountClaims) error {
+	return store.deleteWithProof(publicKey, deletedAt, deleted, _EMPTY_)
+}
+
+// deleteWithProof applies a delete issued at deletedAt, optionally persisting
+// the operator-signed delete claim JWT as the tombstone so peers can verify
+// tombstone gossip during sync.
+func (store *DirJWTStore) deleteWithProof(publicKey string, deletedAt int64, deleted *jwt.AccountClaims, deleteProof string) error {
 	if store.readonly {
 		return fmt.Errorf("store is read-only")
 	} else if store.deleteType == NoDelete {
@@ -543,27 +566,40 @@ func (store *DirJWTStore) delete(publicKey string, deletedAt int64, deleted *jwt
 		deleted = live
 	}
 	if store.deleteType == RenameDeleted {
-		tomb, err := readUnverified(name + deletedSuffix)
-		if err != nil {
+		tombPath := name + deletedSuffix
+		existingTombBytes, err := os.ReadFile(tombPath)
+		if err != nil && !os.IsNotExist(err) {
 			return err
 		}
-		// Keep the latest delete.
-		if tomb == nil || tomb.IssuedAt < deletedAt {
-			if deleted == nil {
-				deleted = &jwt.AccountClaims{}
+		var tomb *jwt.AccountClaims
+		if err == nil {
+			tomb = decodeUnverified(string(existingTombBytes))
+		}
+		// Keep the latest delete (or upgrade an existing same-timestamp tombstone with a signed proof),
+		// skipping the write when the exact signed proof is already on disk.
+		needWrite := tomb == nil || tomb.IssuedAt < deletedAt ||
+			(tomb.IssuedAt == deletedAt && deleteProof != _EMPTY_ && !bytes.Equal(existingTombBytes, []byte(deleteProof)))
+		if needWrite {
+			var tombstone string
+			if deleteProof != _EMPTY_ {
+				tombstone = deleteProof
+			} else {
+				if deleted == nil {
+					deleted = &jwt.AccountClaims{}
+				}
+				deleted.Subject, deleted.IssuedAt = publicKey, deletedAt
+				// Unsigned tombstone used only when no signed delete claim is available (standalone store tests).
+				header, _ := json.Marshal(jwt.Header{Type: jwt.TokenTypeJwt, Algorithm: jwt.AlgorithmNkey})
+				payload, err := json.Marshal(deleted)
+				if err != nil {
+					return err
+				}
+				tombstone = base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(payload) + "."
 			}
-			deleted.Subject, deleted.IssuedAt = publicKey, deletedAt
-			// The tombstone has no signature, since a deleted JWT must be re-issued anyway.
-			header, _ := json.Marshal(jwt.Header{Type: jwt.TokenTypeJwt, Algorithm: jwt.AlgorithmNkey})
-			payload, err := json.Marshal(deleted)
-			if err != nil {
-				return err
-			}
-			tombstone := base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(payload) + "."
 			if err := os.MkdirAll(filepath.Dir(name), defaultDirPerms); err != nil {
 				return err
 			}
-			if err := os.WriteFile(name+deletedSuffix, []byte(tombstone), defaultFilePerms); err != nil {
+			if err := os.WriteFile(tombPath, []byte(tombstone), defaultFilePerms); err != nil {
 				return err
 			}
 		}

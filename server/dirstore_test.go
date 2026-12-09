@@ -16,6 +16,8 @@ package server
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"math"
 	"math/rand/v2"
@@ -1401,4 +1403,109 @@ func TestDirStoreSaveIfNewerOverwritesUntrustedDiskJWT(t *testing.T) {
 	got, err = store.load(accOldPub)
 	require_NoError(t, err)
 	require_Equal(t, got, trustedNewerJWT)
+}
+
+func TestDirStoreMergeVerifiesDeleteTombstone(t *testing.T) {
+	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	sysPub, _ := sysKP.PublicKey()
+	sysID, _ := sysKP.ID()
+	accKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	accPub, _ := accKP.PublicKey()
+	accID, _ := accKP.ID()
+	otherKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	otherID, _ := otherKP.ID()
+
+	opClaim := jwt.NewOperatorClaims(opPub)
+	opClaim.Name = "OP"
+	opClaim.SystemAccount = sysID
+	opJWT, err := opClaim.Encode(opKP)
+	require_NoError(t, err)
+	sysJWT, err := jwt.NewAccountClaims(sysPub).Encode(opKP)
+	require_NoError(t, err)
+	accJWT, err := jwt.NewAccountClaims(accPub).Encode(opKP)
+	require_NoError(t, err)
+
+	jwtDir := t.TempDir()
+	conf := createConfFile(t, fmt.Appendf(nil, `
+		listen: 127.0.0.1:-1
+		operator: %q
+		system_account: %q
+		resolver: {
+			type: full
+			dir: %q
+			allow_delete: true
+		}
+		resolver_preload: {
+			%s: %q
+		}
+	`, opJWT, sysID, jwtDir, sysID, sysJWT))
+	defer removeFile(t, conf)
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	dar, ok := s.AccountResolver().(*DirAccResolver)
+	require_True(t, ok)
+	require_NoError(t, dar.Store(accID, accJWT))
+
+	// 1. Unsigned far-future forged tombstone MUST be rejected.
+	hdr, _ := json.Marshal(map[string]string{"typ": "JWT", "alg": jwt.AlgorithmNkey})
+	pay, _ := json.Marshal(map[string]any{
+		"sub": accID, "iss": accID, "jti": "forged",
+		"iat":  time.Now().Add(10 * 365 * 24 * time.Hour).Unix(),
+		"nats": map[string]any{"type": "account", "version": 2},
+	})
+	forged := base64.RawURLEncoding.EncodeToString(hdr) + "." + base64.RawURLEncoding.EncodeToString(pay) + "."
+	require_Error(t, dar.Merge(packTombstonePrefix+accID+"|"+forged))
+
+	// 2. Valid operator-signed AccountClaims prefixed with "-" MUST be rejected.
+	require_Error(t, dar.Merge(packTombstonePrefix+accID+"|"+accJWT))
+
+	// 3. Valid operator-signed delete GenericClaims for a different account MUST be rejected.
+	otherDel := jwt.NewGenericClaims(opPub)
+	otherDel.Data["accounts"] = []string{otherID}
+	otherDelJWT, err := otherDel.Encode(opKP)
+	require_NoError(t, err)
+	require_Error(t, dar.Merge(packTombstonePrefix+accID+"|"+otherDelJWT))
+
+	// 4. Future NotBefore operator-signed delete claim MUST be rejected.
+	futureDel := jwt.NewGenericClaims(opPub)
+	futureDel.Data["accounts"] = []string{accID}
+	futureDel.NotBefore = time.Now().Add(time.Hour).Unix()
+	futureDelJWT, err := futureDel.Encode(opKP)
+	require_NoError(t, err)
+	require_Error(t, dar.Merge(packTombstonePrefix+accID+"|"+futureDelJWT))
+
+	// Account MUST still be live with no tombstone written.
+	got, err := dar.LoadAcc(accID)
+	require_NoError(t, err)
+	require_Equal(t, got, accJWT)
+	_, err = os.Stat(filepath.Join(jwtDir, accID+fileExtension+deletedSuffix))
+	require_Error(t, err)
+
+	// 5. Valid operator-signed delete claim succeeds and persists the signed proof.
+	validDel := jwt.NewGenericClaims(opPub)
+	validDel.Data["accounts"] = []string{accID}
+	validDelJWT, err := validDel.Encode(opKP)
+	require_NoError(t, err)
+	require_NoError(t, dar.Merge(packTombstonePrefix+accID+"|"+validDelJWT))
+	_, err = dar.LoadAcc(accID)
+	require_Error(t, err)
+	tombPath := filepath.Join(jwtDir, accID+fileExtension+deletedSuffix)
+	tombBytes, err := os.ReadFile(tombPath)
+	require_NoError(t, err)
+	require_Equal(t, string(tombBytes), validDelJWT)
+
+	// 6. Re-merging the exact same signed proof does not rewrite the tombstone file.
+	past := time.Now().Add(-time.Hour)
+	require_NoError(t, os.Chtimes(tombPath, past, past))
+	require_NoError(t, dar.Merge(packTombstonePrefix+accID+"|"+validDelJWT))
+	fi, err := os.Stat(tombPath)
+	require_NoError(t, err)
+	require_True(t, fi.ModTime().Before(time.Now().Add(-30*time.Minute)))
 }

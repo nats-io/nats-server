@@ -4678,53 +4678,92 @@ func handleListRequest(store *DirJWTStore, s *Server, reply string) {
 	}
 }
 
-func handleDeleteRequest(store *DirJWTStore, s *Server, msg []byte, reply string) {
-	var accIds []any
+// validateDeleteClaim verifies an operator-signed account delete GenericClaims
+// JWT and extracts its normalized account IDs. When checkExpires is true
+// (live $SYS.REQ.CLAIMS.DELETE requests), both NotBefore and Expires are
+// enforced; when false (historical tombstone gossip in DirJWTStore.Merge),
+// NotBefore is still enforced so future-dated deletes cannot be activated early
+// while previously valid deletes still converge.
+func (s *Server) validateDeleteClaim(rawJWT string, checkExpires bool) (*jwt.GenericClaims, []string, string, error) {
 	var subj, sysAccName string
 	if sysAcc := s.SystemAccount(); sysAcc != nil {
 		sysAccName = sysAcc.GetName()
 	}
-	// Only operator and operator signing key are allowed to delete
-	var gk *jwt.GenericClaims
-	claims, err := jwt.DecodeWithResolver(string(msg), s.resolveOperatorKey, s.verifyOptions()...)
+	claims, err := jwt.DecodeWithResolver(rawJWT, s.resolveOperatorKey, s.verifyOptions()...)
 	if err != nil {
 		if errors.Is(err, jwt.ErrUnknownIssuer) {
-			if ut, perr := jwt.ParseGenericUnverified(string(msg)); perr == nil {
+			if ut, perr := jwt.ParseGenericUnverified(rawJWT); perr == nil {
 				subj = ut.Subject()
 			}
-			err = fmt.Errorf("not trusted")
+			return nil, nil, subj, fmt.Errorf("not trusted")
 		}
-	} else {
-		var ok bool
-		gk, ok = claims.(*jwt.GenericClaims)
-		if !ok {
-			err = fmt.Errorf("malformed request")
+		return nil, nil, subj, err
+	}
+	gk, ok := claims.(*jwt.GenericClaims)
+	if !ok {
+		return nil, nil, subj, fmt.Errorf("malformed request")
+	}
+	subj = gk.Subject
+	if canonicalKeyID(subj) != gk.Issuer {
+		return nil, nil, subj, fmt.Errorf("not self signed")
+	}
+	if !s.isTrustedIssuer(gk.Issuer) {
+		return nil, nil, subj, fmt.Errorf("not trusted")
+	}
+	now := time.Now().UTC().Unix()
+	if gk.NotBefore > 0 && gk.NotBefore > now {
+		return nil, nil, subj, fmt.Errorf("delete claim is not yet valid")
+	}
+	if checkExpires && gk.Expires > 0 && now >= gk.Expires {
+		return nil, nil, subj, fmt.Errorf("delete claim is expired")
+	}
+	list, ok := gk.Data["accounts"]
+	if !ok {
+		return nil, nil, subj, fmt.Errorf("malformed request")
+	}
+	rawIds, ok := list.([]any)
+	if !ok {
+		return nil, nil, subj, fmt.Errorf("malformed request")
+	}
+	accIds := make([]string, 0, len(rawIds))
+	for _, entry := range rawIds {
+		acc, ok := entry.(string)
+		if !ok || acc == _EMPTY_ || !nkeys.IsValidAccountID(acc) {
+			return nil, nil, subj, fmt.Errorf("malformed request")
+		}
+		if normalizeDirStoreKey(acc) == sysAccName {
+			return nil, nil, subj, fmt.Errorf("not allowed to delete system account")
+		}
+		accIds = append(accIds, acc)
+	}
+	return gk, accIds, subj, nil
+}
+
+func (s *Server) verifyDeleteClaimForStore(pubKey, rawJWT string) (int64, error) {
+	pubKey = normalizeDirStoreKey(pubKey)
+	if !nkeys.IsValidAccountID(pubKey) {
+		return 0, fmt.Errorf("invalid account key")
+	}
+	if sysAcc := s.SystemAccount(); sysAcc != nil && sysAcc.GetName() == pubKey {
+		return 0, fmt.Errorf("not allowed to delete system account")
+	}
+	gk, accIds, _, err := s.validateDeleteClaim(rawJWT, false)
+	if err != nil {
+		return 0, err
+	}
+	for _, acc := range accIds {
+		if normalizeDirStoreKey(acc) == pubKey {
+			return gk.IssuedAt, nil
 		}
 	}
-	if err == nil {
-		subj = gk.Subject
-		if store.deleteType == NoDelete {
-			err = fmt.Errorf("delete must be enabled in server config")
-		} else if canonicalKeyID(subj) != gk.Issuer {
-			err = fmt.Errorf("not self signed")
-		} else if !s.isTrustedIssuer(gk.Issuer) {
-			err = fmt.Errorf("not trusted")
-		} else if list, ok := gk.Data["accounts"]; !ok {
-			err = fmt.Errorf("malformed request")
-		} else if accIds, ok = list.([]any); !ok {
-			err = fmt.Errorf("malformed request")
-		} else {
-			for _, entry := range accIds {
-				if acc, ok := entry.(string); !ok ||
-					acc == _EMPTY_ || !nkeys.IsValidAccountID(acc) {
-					err = fmt.Errorf("malformed request")
-					break
-				} else if acc == sysAccName {
-					err = fmt.Errorf("not allowed to delete system account")
-					break
-				}
-			}
-		}
+	return 0, fmt.Errorf("delete claim does not include account %q", pubKey)
+}
+
+func handleDeleteRequest(store *DirJWTStore, s *Server, msg []byte, reply string) {
+	deleteProof := string(msg)
+	gk, accIds, subj, err := s.validateDeleteClaim(deleteProof, true)
+	if err == nil && store.deleteType == NoDelete {
+		err = fmt.Errorf("delete must be enabled in server config")
 	}
 	if err != nil {
 		respondToUpdate(s, reply, _EMPTY_, fmt.Sprintf("delete accounts request by %s failed", subj), err)
@@ -4734,7 +4773,7 @@ func handleDeleteRequest(store *DirJWTStore, s *Server, msg []byte, reply string
 	passCnt := 0
 	// The request's issue time is the delete time, a JWT issued later re-creates the account.
 	for _, acc := range accIds {
-		if err := store.delete(acc.(string), gk.IssuedAt, nil); err != nil {
+		if err := store.deleteWithProof(acc, gk.IssuedAt, nil, deleteProof); err != nil {
 			errs = append(errs, err.Error())
 		} else {
 			passCnt++
@@ -4903,6 +4942,7 @@ func (dr *DirAccResolver) Start(s *Server) error {
 	dr.Server = s
 	dr.operator = opKeys
 	dr.DirJWTStore.verify = s.verifyAccountClaimsForStore
+	dr.DirJWTStore.verifyDelete = s.verifyDeleteClaimForStore
 	dr.DirJWTStore.changed = func(pubKey string) {
 		if v, ok := s.accounts.Load(pubKey); ok {
 			if theJwt, err := dr.LoadAcc(pubKey); err != nil {
@@ -5254,6 +5294,7 @@ func (dr *CacheDirAccResolver) Start(s *Server) error {
 	dr.Server = s
 	dr.operator = opKeys
 	dr.DirJWTStore.verify = s.verifyAccountClaimsForStore
+	dr.DirJWTStore.verifyDelete = s.verifyDeleteClaimForStore
 	dr.DirJWTStore.changed = func(pubKey string) {
 		if v, ok := s.accounts.Load(pubKey); !ok {
 		} else if theJwt, err := dr.LoadAcc(pubKey); err != nil {

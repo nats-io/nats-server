@@ -1677,11 +1677,17 @@ func (s *Server) configureResolver() error {
 				if dar.DirJWTStore.verify == nil {
 					dar.DirJWTStore.verify = s.verifyAccountClaimsForStore
 				}
+				if dar.DirJWTStore.verifyDelete == nil {
+					dar.DirJWTStore.verifyDelete = s.verifyDeleteClaimForStore
+				}
 				dar.Unlock()
 			case *CacheDirAccResolver:
 				dar.Lock()
 				if dar.DirJWTStore.verify == nil {
 					dar.DirJWTStore.verify = s.verifyAccountClaimsForStore
+				}
+				if dar.DirJWTStore.verifyDelete == nil {
+					dar.DirJWTStore.verifyDelete = s.verifyDeleteClaimForStore
 				}
 				dar.Unlock()
 			}
