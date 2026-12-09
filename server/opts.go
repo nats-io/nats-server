@@ -3254,7 +3254,7 @@ func parseRemoteLeafNodes(v any, errors *[]error, warnings *[]error) ([]*RemoteL
 				remote.Credentials = p
 			case "nkey", "seed":
 				nk := v.(string)
-				if pb, _, _, err := nkeys.DecodeSeed([]byte(nk)); err != nil || pb != nkeys.PrefixByteUser {
+				if pb, _, _, err := nkeys.DecodeSeedWithAlg([]byte(nk)); err != nil || pb != nkeys.PrefixByteUser {
 					err := &configErr{tk, fmt.Sprintf("Remote leafnode nkey is not a valid seed: %q", v)}
 					*errors = append(*errors, err)
 					continue
