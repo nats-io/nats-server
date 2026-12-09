@@ -10493,6 +10493,93 @@ func TestJWTPQOperatorIdentityAndExpiryRenewal(t *testing.T) {
 	})
 }
 
+func TestJWTPQExpiredPreloadDoesNotAbortDirResolverStartup(t *testing.T) {
+	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+
+	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	sysPub, _ := sysKP.PublicKey()
+	sysID, _ := sysKP.ID()
+
+	oc := jwt.NewOperatorClaims(opPub)
+	oc.Name = "OP-EXP-PRELOAD"
+	oc.SystemAccount = sysID
+	_, err = oc.Encode(opKP)
+	require_NoError(t, err)
+
+	sysJWT, err := jwt.NewAccountClaims(sysPub).Encode(opKP)
+	require_NoError(t, err)
+
+	validKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	validPub, _ := validKP.PublicKey()
+	validID, _ := validKP.ID()
+	validJWT, err := jwt.NewAccountClaims(validPub).Encode(opKP)
+	require_NoError(t, err)
+
+	expKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	expPub, _ := expKP.PublicKey()
+	expID, _ := expKP.ID()
+	expAC := jwt.NewAccountClaims(expPub)
+	expAC.Name = "EXPIRED"
+	expAC.Expires = time.Now().Add(-time.Hour).Unix()
+	expJWT, err := expAC.Encode(opKP)
+	require_NoError(t, err)
+
+	uValidKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	uValidPub, _ := uValidKP.PublicKey()
+	uValidJWT, err := jwt.NewUserClaims(uValidPub).Encode(validKP)
+	require_NoError(t, err)
+
+	uExpKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	uExpPub, _ := uExpKP.PublicKey()
+	uExpJWT, err := jwt.NewUserClaims(uExpPub).Encode(expKP)
+	require_NoError(t, err)
+
+	for _, resolverType := range []string{"FULL", "CACHE"} {
+		t.Run(resolverType, func(t *testing.T) {
+			var res AccountResolver
+			var rerr error
+			if resolverType == "FULL" {
+				res, rerr = NewDirAccResolver(t.TempDir(), 0, time.Minute, HardDelete)
+			} else {
+				res, rerr = NewCacheDirAccResolver(t.TempDir(), 0, time.Minute)
+			}
+			require_NoError(t, rerr)
+
+			opts := DefaultOptions()
+			opts.Port = -1
+			opts.TrustedOperators = []*jwt.OperatorClaims{oc}
+			opts.AccountResolver = res
+			opts.resolverPreloads = map[string]string{
+				sysID:   sysJWT,
+				validID: validJWT,
+				expID:   expJWT,
+			}
+			s := RunServer(opts)
+			defer s.Shutdown()
+
+			// Valid tenant connects cleanly.
+			cValid, _, lineValid := pqConnectRaw(t, s, uValidJWT, uValidKP)
+			require_True(t, cValid != nil)
+			cValid.Close()
+			require_True(t, strings.HasPrefix(lineValid, "+OK"))
+
+			// Expired tenant is still rejected at authentication/lookup time.
+			cExp, _, lineExp := pqConnectRaw(t, s, uExpJWT, uExpKP)
+			if cExp != nil {
+				cExp.Close()
+			}
+			require_Contains(t, lineExp, "Authorization Violation")
+		})
+	}
+}
+
 func TestJWTActivationNegativeSignerChecks(t *testing.T) {
 	// Verify for both classical Ed25519 and PQ ML-DSA-44 exporter accounts:
 	// 1. Activation signed by a scoped signing key is rejected.
