@@ -24,6 +24,7 @@ import (
 	"math"
 	"net"
 	"net/url"
+	"os"
 	"reflect"
 	"regexp"
 	"runtime"
@@ -5314,4 +5315,90 @@ func TestClientMsgsMetric(t *testing.T) {
 	} else {
 		t.Fatalf("Did not get expected outClientMsg/Bytes for message sent on qsub")
 	}
+}
+
+func TestMaxConnectLineEnforcementAndReload(t *testing.T) {
+	conf := createConfFile(t, []byte(`
+		port: -1
+		max_control_line: 256
+		max_connect_line: 1024
+		cluster {
+			name: "mccl-test"
+			listen: 127.0.0.1:-1
+		}
+	`))
+	defer removeFile(t, conf)
+
+	s, opts := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	sendConnect := func(addr string, payloadLen int, splitAt int, isRoute bool) string {
+		conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		require_NoError(t, err)
+		defer conn.Close()
+		require_NoError(t, conn.SetDeadline(time.Now().Add(2*time.Second)))
+		br := bufio.NewReader(conn)
+		infoLine, err := br.ReadString('\n')
+		require_NoError(t, err)
+		require_True(t, strings.HasPrefix(infoLine, "INFO "))
+
+		prefix := `CONNECT {"verbose":false,"pedantic":false,"name":"`
+		if isRoute {
+			prefix = `CONNECT {"verbose":false,"pedantic":false,"cluster":"mccl-test","name":"`
+		}
+		suffix := "\"}\r\n"
+		padLen := payloadLen - len(prefix) - len(suffix)
+		require_True(t, padLen > 0)
+		frame := prefix + strings.Repeat("a", padLen) + suffix
+		if splitAt > 0 && splitAt < len(frame) {
+			_, err = conn.Write([]byte(frame[:splitAt]))
+			require_NoError(t, err)
+			time.Sleep(15 * time.Millisecond)
+			_, err = conn.Write([]byte(frame[splitAt:]))
+			require_NoError(t, err)
+		} else {
+			_, err = conn.Write([]byte(frame))
+			require_NoError(t, err)
+		}
+		if !isRoute {
+			_, _ = conn.Write([]byte("PING\r\n"))
+		}
+		line, _ := br.ReadString('\n')
+		return line
+	}
+
+	clientAddr := fmt.Sprintf("127.0.0.1:%d", opts.Port)
+	routeAddr := fmt.Sprintf("127.0.0.1:%d", opts.Cluster.Port)
+
+	// Client under limit (800 <= 1024) succeeds, both contiguous and split across reads.
+	require_Equal(t, sendConnect(clientAddr, 800, 0, false), "PONG\r\n")
+	require_Equal(t, sendConnect(clientAddr, 800, 300, false), "PONG\r\n")
+
+	// Client over limit (1200 > 1024) fails with maximum control line exceeded, contiguous and split.
+	require_Contains(t, sendConnect(clientAddr, 1200, 0, false), "maximum control line exceeded")
+	require_Contains(t, sendConnect(clientAddr, 1200, 500, false), "maximum control line exceeded")
+
+	// Route effective limit is max(mccl=1024, mcl*16=4096) = 4096.
+	// Over 1024 but under 4096 is accepted (not rejected with maximum control line exceeded).
+	routeUnder := sendConnect(routeAddr, 2000, 700, true)
+	require_False(t, strings.Contains(routeUnder, "maximum control line exceeded"))
+	// Over 4096 is rejected with maximum control line exceeded.
+	routeOver := sendConnect(routeAddr, 4500, 0, true)
+	require_Contains(t, routeOver, "maximum control line exceeded")
+
+	// Reload max_connect_line higher (2048) and verify previously rejected client CONNECT now succeeds.
+	newConf := fmt.Sprintf(`
+		port: %d
+		max_control_line: 256
+		max_connect_line: 2048
+		cluster {
+			name: "mccl-test"
+			listen: 127.0.0.1:%d
+		}
+	`, opts.Port, opts.Cluster.Port)
+	require_NoError(t, os.WriteFile(conf, []byte(newConf), 0600))
+	require_NoError(t, s.Reload())
+
+	require_Equal(t, sendConnect(clientAddr, 1500, 600, false), "PONG\r\n")
+	require_Contains(t, sendConnect(clientAddr, 2200, 0, false), "maximum control line exceeded")
 }
