@@ -1283,3 +1283,59 @@ func TestDirStorePQTombstoneRatchetAndMergeResilience(t *testing.T) {
 	_, err = store.load(accBadID)
 	require_Error(t, err)
 }
+
+func TestDirStoreClassicalAndPQRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		alg  nkeys.Alg
+	}{
+		{"ed25519", nkeys.AlgEd25519},
+		{"mldsa44", nkeys.AlgMLDSA44},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, tc.alg)
+			require_NoError(t, err)
+			accKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, tc.alg)
+			require_NoError(t, err)
+			accPub, err := accKP.PublicKey()
+			require_NoError(t, err)
+			accID, err := accKP.ID()
+			require_NoError(t, err)
+
+			ac := jwt.NewAccountClaims(accPub)
+			ac.Name = "ACC-" + tc.name
+			acJWT, err := ac.Encode(opKP)
+			require_NoError(t, err)
+
+			s1, err := NewExpiringDirJWTStore(t.TempDir(), false, true, RenameDeleted, 0, 100, false, 0, nil)
+			require_NoError(t, err)
+			defer s1.Close()
+			s2, err := NewExpiringDirJWTStore(t.TempDir(), false, true, RenameDeleted, 0, 100, false, 0, nil)
+			require_NoError(t, err)
+			defer s2.Close()
+
+			require_NoError(t, s1.SaveAcc(accID, acJWT))
+			got, err := s1.LoadAcc(accID)
+			require_NoError(t, err)
+			require_Equal(t, got, acJWT)
+
+			pack, err := s1.Pack(-1)
+			require_NoError(t, err)
+			require_NoError(t, s2.Merge(pack))
+			got2, err := s2.LoadAcc(accID)
+			require_NoError(t, err)
+			require_Equal(t, got2, acJWT)
+
+			require_NoError(t, s1.delete(accID, time.Now().UTC().Unix()+5, nil))
+			var delPacks []string
+			require_NoError(t, s1.packWalk(100, true, func(p string) {
+				delPacks = append(delPacks, p)
+			}))
+			for _, p := range delPacks {
+				require_NoError(t, s2.Merge(p))
+			}
+			_, err = s2.LoadAcc(accID)
+			require_Error(t, err)
+		})
+	}
+}
