@@ -10656,3 +10656,56 @@ func TestJWTTrustedEmptySliceNotOperatorMode(t *testing.T) {
 	require_NoError(t, err)
 	nc.Close()
 }
+
+func TestJWTSystemAccountRejectsFullPQPublicKey(t *testing.T) {
+	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	sysPub, _ := sysKP.PublicKey()
+	sysID, _ := sysKP.ID()
+
+	oc := jwt.NewOperatorClaims(opPub)
+	oc.Name = "OP-PQ"
+	oc.SystemAccount = sysID
+	opJWT, err := oc.Encode(opKP)
+	require_NoError(t, err)
+	sysJWT, err := jwt.NewAccountClaims(sysPub).Encode(opKP)
+	require_NoError(t, err)
+
+	// Full PQ public key in system_account config must be rejected.
+	confBad := createConfFile(t, fmt.Appendf(nil, `
+		port: -1
+		operator: %s
+		system_account: %s
+		resolver: MEMORY
+		resolver_preload: {
+			%s: %s
+		}
+	`, opJWT, sysPub, sysID, sysJWT))
+	defer removeFile(t, confBad)
+	optsBad, err := ProcessConfigFile(confBad)
+	require_NoError(t, err)
+	sBad, err := NewServer(optsBad)
+	if sBad != nil {
+		sBad.Shutdown()
+	}
+	require_Error(t, err)
+	require_Contains(t, err.Error(), "is not a valid account ID")
+
+	// Canonical PQ account ID succeeds.
+	confOK := createConfFile(t, fmt.Appendf(nil, `
+		port: -1
+		operator: %s
+		system_account: %s
+		resolver: MEMORY
+		resolver_preload: {
+			%s: %s
+		}
+	`, opJWT, sysID, sysID, sysJWT))
+	defer removeFile(t, confOK)
+	sOK, _ := RunServerWithConfig(confOK)
+	defer sOK.Shutdown()
+	require_Equal(t, sOK.SystemAccount().Name, sysID)
+}

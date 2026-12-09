@@ -283,7 +283,9 @@ func validateTrustedOperators(o *Options) error {
 		operatorSystemAccount = opSysID
 	}
 	if o.SystemAccount != _EMPTY_ {
-		o.SystemAccount = canonicalKeyID(o.SystemAccount)
+		if !nkeys.IsValidAccountID(o.SystemAccount) {
+			return fmt.Errorf("system_account %q is not a valid account ID", o.SystemAccount)
+		}
 	}
 	if o.SystemAccount != _EMPTY_ && operatorSystemAccount != _EMPTY_ && o.SystemAccount != operatorSystemAccount {
 		return fmt.Errorf("system_account in config and operator JWT must be identical")
@@ -371,7 +373,7 @@ func validateTrustedOperators(o *Options) error {
 	if len(o.resolverPinnedAccounts) > 0 {
 		for key := range o.resolverPinnedAccounts {
 			if !nkeys.IsValidAccountID(key) {
-				return fmt.Errorf("pinned account key %q is not a valid public account nkey", key)
+				return fmt.Errorf("pinned account key %q is not a valid account ID", key)
 			}
 		}
 		// ensure the system account (belonging to the operator can always connect)

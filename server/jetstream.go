@@ -3027,7 +3027,7 @@ func validateJetStreamOptions(o *Options) error {
 		} else {
 			for a := range o.JsAccDefaultDomain {
 				if !nkeys.IsValidAccountID(a) {
-					return fmt.Errorf("default_js_domain contains account name %q, which is not a valid public account nkey", a)
+					return fmt.Errorf("default_js_domain contains account name %q, which is not a valid account ID", a)
 				}
 			}
 		}
