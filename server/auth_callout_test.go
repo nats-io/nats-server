@@ -5469,20 +5469,22 @@ func TestAuthCalloutPQDualXKeyAndCutover(t *testing.T) {
 	respSigner = accP1
 	respIssAccount = ""
 	mu.Unlock()
-	if ncBad, err := nats.Connect(s.ClientURL(), nats.NoReconnect()); err == nil {
+	ncBad, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+	if ncBad != nil {
 		ncBad.Close()
-		t.Fatalf("expected P1 auth response without IssuerAccount to fail")
 	}
+	require_Error(t, err)
 
 	// Guardrail 1: outer response signed by a scoped UserScope signing key MUST be rejected!
 	mu.Lock()
 	respSigner = accScopedSK
 	respIssAccount = accOldPub
 	mu.Unlock()
-	if ncBad, err := nats.Connect(s.ClientURL(), nats.NoReconnect()); err == nil {
-		ncBad.Close()
-		t.Fatalf("expected scoped UserScope signing key auth response to fail")
+	ncScopedBad, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+	if ncScopedBad != nil {
+		ncScopedBad.Close()
 	}
+	require_Error(t, err)
 
 	// Phase B: remove classical Ed25519 auth_user (all AuthUsers now PQ) -> outbound automatically cuts over to ML-DSA!
 	acc, err := s.LookupAccount(accOldPub)
@@ -5537,10 +5539,11 @@ func TestAuthCalloutPQDualXKeyAndCutover(t *testing.T) {
 	respSigner = accP1
 	respIssAccount = accOldPub
 	mu.Unlock()
-	if ncStrictBad, err := nats.Connect(s.ClientURL(), nats.NoReconnect()); err == nil {
+	ncStrictBad, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+	if ncStrictBad != nil {
 		ncStrictBad.Close()
-		t.Fatalf("expected P1 auth response to be rejected under Account.StrictSigningKeyUsage")
 	}
+	require_Error(t, err)
 	mu.Lock()
 	respSigner = accSK
 	respIssAccount = accOldPub
