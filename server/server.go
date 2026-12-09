@@ -1758,10 +1758,11 @@ func validateResolverPreloadsForOpts(opts *Options) error {
 	if opts.AccountResolver != nil && opts.AccountResolver.IsReadOnly() {
 		return fmt.Errorf("resolver preloads only available for writeable resolver types MEM/DIR/CACHE_DIR")
 	}
-	allowedKeyAlgs := allowedKeyAlgsFromList(opts.AllowedAlgorithms)
+	expandedAlgs, _ := expandAllowedAlgorithms(opts.AllowedAlgorithms)
+	allowedKeyAlgs := allowedKeyAlgsFromList(expandedAlgs)
 	var verifyOpts []jwt.VerifyOption
-	if len(opts.AllowedAlgorithms) > 0 {
-		verifyOpts = []jwt.VerifyOption{jwt.WithAllowedAlgorithms(opts.AllowedAlgorithms...)}
+	if len(expandedAlgs) > 0 {
+		verifyOpts = []jwt.VerifyOption{jwt.WithAllowedAlgorithms(expandedAlgs...)}
 	}
 	resolveKey := func(issuerID string) (string, bool) {
 		for _, tk := range opts.TrustedKeys {
@@ -1892,26 +1893,28 @@ func (k trustedOperatorKey) isActive(now int64) bool {
 }
 
 type allowedAlgsPolicy struct {
-	algs    []string
-	algSet  map[string]struct{}
-	keyAlgs map[nkeys.Alg]struct{}
+	algs            []string
+	algSet          map[string]struct{}
+	keyAlgs         map[nkeys.Alg]struct{}
+	expandedEd25519 bool
 }
 
-func (s *Server) setAllowedAlgorithmsLocked(algs []string) {
-	var copied []string
+func (s *Server) setAllowedAlgorithmsLocked(algs []string) bool {
+	expanded, expandedEd := expandAllowedAlgorithms(algs)
 	var algSet map[string]struct{}
-	if len(algs) > 0 {
-		copied = append([]string(nil), algs...)
-		algSet = make(map[string]struct{}, len(algs))
-		for _, a := range algs {
+	if len(expanded) > 0 {
+		algSet = make(map[string]struct{}, len(expanded))
+		for _, a := range expanded {
 			algSet[strings.ToLower(a)] = struct{}{}
 		}
 	}
 	s.allowedPolicy.Store(&allowedAlgsPolicy{
-		algs:    copied,
-		algSet:  algSet,
-		keyAlgs: allowedKeyAlgsFromList(copied),
+		algs:            expanded,
+		algSet:          algSet,
+		keyAlgs:         allowedKeyAlgsFromList(expanded),
+		expandedEd25519: expandedEd,
 	})
+	return expandedEd
 }
 
 func (s *Server) verifyOptions() []jwt.VerifyOption {
@@ -2875,6 +2878,10 @@ func (s *Server) Start() {
 			cd = fmt.Sprintf("(%s)", opts.configDigest)
 		}
 		s.Noticef("Using configuration file: %s %s", opts.ConfigFile, cd)
+	}
+
+	if p := s.allowedPolicy.Load(); p != nil && p.expandedEd25519 {
+		s.Noticef("Expanded allowed_algorithms %q to also include %q", jwt.AlgorithmNkeyOld, jwt.AlgorithmNkey)
 	}
 
 	hasOperators := len(opts.TrustedOperators) > 0

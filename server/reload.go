@@ -697,8 +697,11 @@ type allowedAlgorithmsOption struct {
 
 func (a *allowedAlgorithmsOption) Apply(server *Server) {
 	server.mu.Lock()
-	server.setAllowedAlgorithmsLocked(a.newValue)
+	expandedEd := server.setAllowedAlgorithmsLocked(a.newValue)
 	server.mu.Unlock()
+	if expandedEd {
+		server.Noticef("Expanded allowed_algorithms %q to also include %q", jwt.AlgorithmNkeyOld, jwt.AlgorithmNkey)
+	}
 	server.Noticef("Reloaded: allowed_algorithms = %v", a.newValue)
 }
 
@@ -983,9 +986,10 @@ func validateTrustedOperatorsReload(oldOpts, newOpts *Options) error {
 		newBySubj[op.Subject] = op
 	}
 
+	expandedAlgs, _ := expandAllowedAlgorithms(newOpts.AllowedAlgorithms)
 	var verifyOpts []jwt.VerifyOption
-	if len(newOpts.AllowedAlgorithms) > 0 {
-		verifyOpts = []jwt.VerifyOption{jwt.WithAllowedAlgorithms(newOpts.AllowedAlgorithms...)}
+	if len(expandedAlgs) > 0 {
+		verifyOpts = []jwt.VerifyOption{jwt.WithAllowedAlgorithms(expandedAlgs...)}
 	}
 
 	matchedNew := make(map[string]struct{}, len(newOps))

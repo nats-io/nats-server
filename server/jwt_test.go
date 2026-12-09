@@ -10637,6 +10637,85 @@ func TestJWTTrustedEmptySliceNotOperatorMode(t *testing.T) {
 	nc.Close()
 }
 
+type captureAllowedAlgNoticeLogger struct {
+	DummyLogger
+	mu   sync.Mutex
+	msgs []string
+}
+
+func (l *captureAllowedAlgNoticeLogger) Noticef(format string, v ...any) {
+	l.mu.Lock()
+	l.msgs = append(l.msgs, fmt.Sprintf(format, v...))
+	l.mu.Unlock()
+}
+
+func (l *captureAllowedAlgNoticeLogger) hasNotice(substr string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, m := range l.msgs {
+		if strings.Contains(m, substr) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestJWTAllowedAlgorithmsEd25519ExpandsAndLogs(t *testing.T) {
+	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+	oc := jwt.NewOperatorClaims(opPub)
+	oc.Name = "OP-ED"
+	opJWT, err := oc.Encode(opKP)
+	require_NoError(t, err)
+
+	accKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	accPub, _ := accKP.PublicKey()
+	acJWT, err := jwt.NewAccountClaims(accPub).Encode(opKP)
+	require_NoError(t, err)
+
+	userKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	userPub, _ := userKP.PublicKey()
+	userSeed, _ := userKP.Seed()
+	userJWT, err := jwt.NewUserClaims(userPub).Encode(accKP)
+	require_NoError(t, err)
+	creds, err := jwt.FormatUserConfig(userJWT, userSeed)
+	require_NoError(t, err)
+	credsFile := filepath.Join(t.TempDir(), "u.creds")
+	require_NoError(t, os.WriteFile(credsFile, creds, 0600))
+
+	conf := createConfFile(t, fmt.Appendf(nil, `
+		port: -1
+		allowed_algorithms: ["ed25519"]
+		operator: %s
+		resolver: MEMORY
+		resolver_preload: {
+			%s: %s
+		}
+	`, opJWT, accPub, acJWT))
+	defer removeFile(t, conf)
+
+	opts, err := ProcessConfigFile(conf)
+	require_NoError(t, err)
+	s, err := NewServer(opts)
+	require_NoError(t, err)
+	logger := &captureAllowedAlgNoticeLogger{}
+	s.SetLogger(logger, false, false)
+	go s.Start()
+	defer s.Shutdown()
+	require_True(t, s.ReadyForConnections(5*time.Second))
+
+	// Startup must emit an INFO log noting the expansion of "ed25519" to include "ed25519-nkey".
+	require_True(t, logger.hasNotice(`Expanded allowed_algorithms "ed25519" to also include "ed25519-nkey"`))
+
+	// v2 classical Ed25519 user (ed25519-nkey header) must connect cleanly.
+	nc, err := nats.Connect(s.ClientURL(), nats.UserCredentials(credsFile), nats.NoReconnect())
+	require_NoError(t, err)
+	nc.Close()
+}
+
 func TestJWTSystemAccountRejectsFullPQPublicKey(t *testing.T) {
 	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
