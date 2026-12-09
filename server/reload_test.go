@@ -9911,3 +9911,69 @@ func TestReloadPreservesLiveClientsAndPreloadsWhenOperatorExpired(t *testing.T) 
 		})
 	}
 }
+
+func TestLookupExpiredAccountNotRevivedBySameClaimShortcut(t *testing.T) {
+	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+	opEdSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opEdSKPub, _ := opEdSK.PublicKey()
+	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	sysPub, _ := sysKP.PublicKey()
+	sysID, _ := sysKP.ID()
+	expAccKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	expAccPub, _ := expAccKP.PublicKey()
+
+	oc := jwt.NewOperatorClaims(opPub)
+	oc.Name = "OP"
+	oc.SystemAccount = sysID
+	oc.SigningKeys.Add(opEdSKPub)
+	opJWT, err := oc.Encode(opKP)
+	require_NoError(t, err)
+	sysJWT, err := jwt.NewAccountClaims(sysPub).Encode(opKP)
+	require_NoError(t, err)
+	expAccJWT, err := jwt.NewAccountClaims(expAccPub).Encode(opEdSK)
+	require_NoError(t, err)
+
+	jwtDir := t.TempDir()
+	render := func(allowed string) []byte {
+		extra := ""
+		if allowed != "" {
+			extra = "allowed_algorithms: " + allowed + "\n"
+		}
+		return fmt.Appendf(nil, `
+			listen: 127.0.0.1:-1
+			%soperator: %q
+			system_account: %q
+			resolver: { type: full, dir: %q }
+			resolver_preload: {
+				%s: %q
+				%s: %q
+			}
+		`, extra, opJWT, sysID, jwtDir, sysID, sysJWT, expAccPub, expAccJWT)
+	}
+
+	conf := createConfFile(t, render(""))
+	defer removeFile(t, conf)
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	acc, err := s.LookupAccount(expAccPub)
+	require_NoError(t, err)
+	require_NotNil(t, acc)
+
+	// Lock down to ML-DSA-44 so Ed25519 account is marked expired.
+	changeCurrentConfigContentWithNewContent(t, conf, render(`["ML-DSA-44"]`))
+	require_NoError(t, s.Reload())
+	require_True(t, acc.IsExpired())
+
+	// Wait past the 1s updateAccount throttle so updateAccount fetches the same Ed25519 JWT from disk.
+	time.Sleep(1100 * time.Millisecond)
+
+	// LookupAccount must NOT revive the expired account via the sameClaim shortcut.
+	_, err = s.LookupAccount(expAccPub)
+	require_Error(t, err, ErrAccountExpired)
+}
