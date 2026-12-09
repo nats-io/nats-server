@@ -3170,7 +3170,10 @@ func (a *Account) checkStreamImportsEqual(b *Account) bool {
 	for _, aim := range a.imports.streams {
 		if bim, ok := bm[aim.acc.Name+aim.from+aim.to]; !ok {
 			return false
-		} else if aim.atrc != bim.atrc {
+		} else if aim.atrc != bim.atrc || aim.invalid != bim.invalid {
+			// An import that was invalid and is valid again, for example
+			// with a new activation token, must get its shadow
+			// subscriptions back, and the reverse must drop them.
 			return false
 		}
 	}

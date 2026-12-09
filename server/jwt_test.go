@@ -2565,6 +2565,113 @@ func TestJWTAccountImportSignerRemoved(t *testing.T) {
 	checkShadow(0)
 }
 
+// An importing account that gets a new activation token after the exporter
+// dropped the key that signed its old one must get its stream import back.
+// The exporter's update marks the import invalid and drops the shadow
+// subscriptions. The importer's update brings an import for the same account
+// and subjects, so it must not be taken as unchanged.
+func TestJWTAccountImportSignerReplacedThenReissued(t *testing.T) {
+	s := opTrustBasicSetup()
+	defer s.Shutdown()
+	buildMemAccResolver(s)
+
+	okp, _ := nkeys.FromSeed(oSeed)
+
+	srvKP, _ := nkeys.CreateAccount()
+	srvPK, _ := srvKP.PublicKey()
+	oldSignerKP, _ := nkeys.CreateAccount()
+	oldSignerPK, _ := oldSignerKP.PublicKey()
+	newSignerKP, _ := nkeys.CreateAccount()
+	newSignerPK, _ := newSignerKP.PublicKey()
+
+	clientKP, _ := nkeys.CreateAccount()
+	clientPK, _ := clientKP.PublicKey()
+
+	createSrvJwt := func(signingKey string) (string, *jwt.AccountClaims) {
+		ac := jwt.NewAccountClaims(srvPK)
+		ac.SigningKeys.Add(signingKey)
+		ac.Exports.Add(&jwt.Export{Subject: "bar", Type: jwt.Stream, TokenReq: true})
+		token, err := ac.Encode(okp)
+		require_NoError(t, err)
+		return token, ac
+	}
+	createClientJwt := func(signer nkeys.KeyPair) (string, *jwt.AccountClaims) {
+		actC := jwt.NewActivationClaims(clientPK)
+		actC.IssuerAccount = srvPK
+		actC.ImportType = jwt.Stream
+		actC.ImportSubject = "bar"
+		act, err := actC.Encode(signer)
+		require_NoError(t, err)
+		ac := jwt.NewAccountClaims(clientPK)
+		ac.Imports.Add(&jwt.Import{Account: srvPK, Subject: "bar", Type: jwt.Stream, Token: act})
+		token, err := ac.Encode(okp)
+		require_NoError(t, err)
+		return token, ac
+	}
+
+	srvJWT, _ := createSrvJwt(oldSignerPK)
+	addAccountToMemResolver(s, srvPK, srvJWT)
+	clientJWT, _ := createClientJwt(oldSignerKP)
+	addAccountToMemResolver(s, clientPK, clientJWT)
+
+	client, clientReader, clientCS := createClient(t, s, clientKP)
+	defer client.close()
+	client.parseAsync(clientCS)
+	expectPong(t, clientReader)
+	srv, srvReader, srvCS := createClient(t, s, srvKP)
+	defer srv.close()
+	srv.parseAsync(srvCS)
+	expectPong(t, srvReader)
+
+	checkShadow := func(expected int) {
+		t.Helper()
+		client.mu.Lock()
+		defer client.mu.Unlock()
+		count := 0
+		if sub := client.subs["1"]; sub != nil {
+			count = len(sub.shadow)
+		}
+		if count != expected {
+			t.Fatalf("Expected shadows to be %d, got %d", expected, count)
+		}
+	}
+	// Publishes on the stream and checks whether the importer receives it.
+	checkStream := func(want bool) {
+		t.Helper()
+		srv.parseAsync("PUB bar 2\r\nhi\r\nPING\r\n")
+		expectPong(t, srvReader)
+		client.parseAsync("PING\r\n")
+		if want {
+			expectMsg(t, clientReader, "bar", "hi")
+		} else {
+			expectPong(t, clientReader)
+		}
+	}
+
+	client.parseAsync("SUB bar 1\r\nPING\r\n")
+	expectPong(t, clientReader)
+	checkShadow(1)
+	checkStream(true)
+
+	// The exporter replaces the key that signed the activation token.
+	srvJWT, srvAC := createSrvJwt(newSignerPK)
+	addAccountToMemResolver(s, srvPK, srvJWT)
+	srvAcc, err := s.LookupAccount(srvPK)
+	require_NoError(t, err)
+	s.UpdateAccountClaims(srvAcc, srvAC)
+	checkShadow(0)
+	checkStream(false)
+
+	// The importer gets a token signed by the new key.
+	clientJWT, clientAC := createClientJwt(newSignerKP)
+	addAccountToMemResolver(s, clientPK, clientJWT)
+	clientAcc, err := s.LookupAccount(clientPK)
+	require_NoError(t, err)
+	s.UpdateAccountClaims(clientAcc, clientAC)
+	checkShadow(1)
+	checkStream(true)
+}
+
 func TestJWTAccountImportSignerDeadlock(t *testing.T) {
 	s := opTrustBasicSetup()
 	defer s.Shutdown()
