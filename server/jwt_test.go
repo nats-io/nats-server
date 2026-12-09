@@ -10512,3 +10512,132 @@ func TestJWTPQOperatorIdentityAndExpiryRenewal(t *testing.T) {
 		require_True(t, strings.HasPrefix(line, "+OK"))
 	})
 }
+
+func TestJWTActivationNegativeSignerChecks(t *testing.T) {
+	// Verify for both classical Ed25519 and PQ ML-DSA-44 exporter accounts:
+	// 1. Activation signed by a scoped signing key is rejected.
+	// 2. Activation signed by the account identity key under operator StrictSigningKeyUsage is rejected.
+	// 3. Activation signed by a valid unscoped signing key succeeds.
+	for _, tc := range []struct {
+		name string
+		alg  nkeys.Alg
+	}{
+		{"ed25519", nkeys.AlgEd25519},
+		{"mldsa44", nkeys.AlgMLDSA44},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, tc.alg)
+			require_NoError(t, err)
+			opPub, _ := opKP.PublicKey()
+			opSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, tc.alg)
+			require_NoError(t, err)
+			opSKPub, _ := opSK.PublicKey()
+
+			oc := jwt.NewOperatorClaims(opPub)
+			oc.Name = "OP-STRICT"
+			oc.StrictSigningKeyUsage = true
+			oc.SigningKeys.Add(opSKPub)
+			_, err = oc.Encode(opKP)
+			require_NoError(t, err)
+
+			expKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, tc.alg)
+			require_NoError(t, err)
+			expPub, _ := expKP.PublicKey()
+			expID, _ := expKP.ID()
+			expUnscopedSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, tc.alg)
+			require_NoError(t, err)
+			expUnscopedSKPub, _ := expUnscopedSK.PublicKey()
+			expScopedSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, tc.alg)
+			require_NoError(t, err)
+			expScopedSKPub, _ := expScopedSK.PublicKey()
+
+			impKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, tc.alg)
+			require_NoError(t, err)
+			impPub, _ := impKP.PublicKey()
+			impID, _ := impKP.ID()
+			impSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, tc.alg)
+			require_NoError(t, err)
+			impSKPub, _ := impSK.PublicKey()
+
+			expAC := jwt.NewAccountClaims(expPub)
+			expAC.Name = "EXP"
+			expAC.SigningKeys.Add(expUnscopedSKPub)
+			us := jwt.NewUserScope()
+			us.Key = expScopedSKPub
+			us.Role = "scoped"
+			expAC.SigningKeys.AddScopedSigner(us)
+			expAC.Exports.Add(&jwt.Export{
+				Name:                 "priv",
+				Subject:              "priv.>",
+				Type:                 jwt.Stream,
+				TokenReq:             true,
+				AccountTokenPosition: 0,
+			})
+			expJWT, err := expAC.Encode(opSK)
+			require_NoError(t, err)
+
+			makeActivation := func(signer nkeys.KeyPair, setIssuerAccount bool) string {
+				act := jwt.NewActivationClaims(impID)
+				act.ImportSubject = "priv.>"
+				act.ImportType = jwt.Stream
+				if setIssuerAccount {
+					act.IssuerAccount = expID
+				}
+				tok, aerr := act.Encode(signer)
+				require_NoError(t, aerr)
+				return tok
+			}
+
+			for _, sub := range []struct {
+				name       string
+				signer     nkeys.KeyPair
+				issAccount bool
+				expectOK   bool
+			}{
+				{"scoped_signer_rejected", expScopedSK, true, false},
+				{"identity_key_under_strict_rejected", expKP, false, false},
+				{"unscoped_signer_accepted", expUnscopedSK, true, true},
+			} {
+				t.Run(sub.name, func(t *testing.T) {
+					impAC := jwt.NewAccountClaims(impPub)
+					impAC.Name = "IMP"
+					impAC.SigningKeys.Add(impSKPub)
+					impAC.Imports.Add(&jwt.Import{
+						Name:    "priv",
+						Subject: "priv.>",
+						Account: expID,
+						Token:   makeActivation(sub.signer, sub.issAccount),
+						Type:    jwt.Stream,
+					})
+					impJWT, ierr := impAC.Encode(opSK)
+					require_NoError(t, ierr)
+
+					mr := &MemAccResolver{}
+					require_NoError(t, mr.Store(expID, expJWT))
+					require_NoError(t, mr.Store(impID, impJWT))
+
+					opts := DefaultOptions()
+					opts.Port = -1
+					opts.TrustedOperators = []*jwt.OperatorClaims{oc}
+					opts.AccountResolver = mr
+					s := RunServer(opts)
+					defer s.Shutdown()
+
+					// Load both accounts; verify whether the stream import was accepted.
+					_, err := s.LookupAccount(expID)
+					require_NoError(t, err)
+					impAcc, err := s.LookupAccount(impID)
+					require_NoError(t, err)
+					impAcc.mu.RLock()
+					numImports := len(impAcc.imports.streams)
+					impAcc.mu.RUnlock()
+					if sub.expectOK {
+						require_Equal(t, numImports, 1)
+					} else {
+						require_Equal(t, numImports, 0)
+					}
+				})
+			}
+		})
+	}
+}

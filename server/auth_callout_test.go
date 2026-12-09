@@ -5552,3 +5552,329 @@ func TestAuthCalloutPQDualXKeyAndCutover(t *testing.T) {
 	require_NoError(t, err)
 	nc5.Close()
 }
+
+func TestAuthCalloutNegativeSignerChecks(t *testing.T) {
+	// Operator-mode negative checks for both classical Ed25519 and PQ ML-DSA-44,
+	// covering plaintext and encrypted responses:
+	// 1. Scoped signing key rejected
+	// 2. Account identity key rejected under operator StrictSigningKeyUsage
+	// 3. Unknown signing key rejected (including when encrypted)
+	for _, alg := range []struct {
+		name      string
+		alg       nkeys.Alg
+		xkeyAlg   nkeys.Alg
+		encrypted bool
+	}{
+		{"ed25519_plain", nkeys.AlgEd25519, nkeys.AlgX25519, false},
+		{"ed25519_encrypted", nkeys.AlgEd25519, nkeys.AlgX25519, true},
+		{"mldsa44_plain", nkeys.AlgMLDSA44, nkeys.AlgXWingMLDSA44, false},
+		{"mldsa44_encrypted", nkeys.AlgMLDSA44, nkeys.AlgXWingMLDSA44, true},
+	} {
+		t.Run(alg.name, func(t *testing.T) {
+			if alg.encrypted && fips140.Enabled() {
+				t.Skip("server xkeys are disabled under strict FIPS 140-3")
+			}
+			opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, alg.alg)
+			require_NoError(t, err)
+			opPub, _ := opKP.PublicKey()
+			opSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, alg.alg)
+			require_NoError(t, err)
+			opSKPub, _ := opSK.PublicKey()
+
+			sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, alg.alg)
+			require_NoError(t, err)
+			sysPub, _ := sysKP.PublicKey()
+			sysID, _ := sysKP.ID()
+
+			oc := jwt.NewOperatorClaims(opPub)
+			oc.Name = "OP-STRICT"
+			oc.SystemAccount = sysID
+			oc.StrictSigningKeyUsage = true
+			oc.SigningKeys.Add(opSKPub)
+			_, err = oc.Encode(opKP)
+			require_NoError(t, err)
+
+			sysAC := jwt.NewAccountClaims(sysPub)
+			sysAC.Name = "SYS"
+			sysJWT, err := sysAC.Encode(opSK)
+			require_NoError(t, err)
+
+			accKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, alg.alg)
+			require_NoError(t, err)
+			accPub, _ := accKP.PublicKey()
+			accID, _ := accKP.ID()
+
+			unscopedSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, alg.alg)
+			require_NoError(t, err)
+			unscopedSKPub, _ := unscopedSK.PublicKey()
+
+			scopedSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, alg.alg)
+			require_NoError(t, err)
+			scopedSKPub, _ := scopedSK.PublicKey()
+
+			unknownKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, alg.alg)
+			require_NoError(t, err)
+
+			svcUser, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, alg.alg)
+			require_NoError(t, err)
+			svcUserPub, _ := svcUser.PublicKey()
+			svcUserID, _ := svcUser.ID()
+			svcUserSeed, _ := svcUser.Seed()
+
+			var xkp nkeys.KeyPair
+			var xpub string
+			if alg.encrypted {
+				xkp, err = nkeys.CreatePairWithAlg(nkeys.PrefixByteCurve, alg.xkeyAlg)
+				require_NoError(t, err)
+				xpub, _ = xkp.PublicKey()
+			}
+
+			ac := jwt.NewAccountClaims(accPub)
+			ac.Name = "AUTH"
+			ac.SigningKeys.Add(unscopedSKPub)
+			us := jwt.NewUserScope()
+			us.Key = scopedSKPub
+			us.Role = "scoped"
+			ac.SigningKeys.AddScopedSigner(us)
+			ac.Authorization.AuthUsers.Add(svcUserID)
+			ac.Authorization.AllowedAccounts.Add(accID)
+			ac.Authorization.XKey = xpub
+			acJWT, err := ac.Encode(opSK)
+			require_NoError(t, err)
+
+			// Auth service user must be signed by unscopedSK (since operator has StrictSigningKeyUsage).
+			svcUC := jwt.NewUserClaims(svcUserPub)
+			svcUC.IssuerAccount = accID
+			svcJWT, err := svcUC.Encode(unscopedSK)
+			require_NoError(t, err)
+			var svcCreds []byte
+			if alg.alg.IsPostQuantum() {
+				svcCreds, err = jwt.FormatUserConfigWithKey(svcJWT, svcUserSeed, unscopedSKPub)
+			} else {
+				svcCreds, err = jwt.FormatUserConfig(svcJWT, svcUserSeed)
+			}
+			require_NoError(t, err)
+			svcFile := filepath.Join(t.TempDir(), "svc.creds")
+			require_NoError(t, os.WriteFile(svcFile, svcCreds, 0600))
+
+			// Sentinel bearer user.
+			sentKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, alg.alg)
+			require_NoError(t, err)
+			sentPub, _ := sentKP.PublicKey()
+			sentUC := jwt.NewUserClaims(sentPub)
+			sentUC.BearerToken = true
+			sentUC.IssuerAccount = accID
+			sentJWT, err := sentUC.Encode(unscopedSK)
+			require_NoError(t, err)
+
+			mr := &MemAccResolver{}
+			require_NoError(t, mr.Store(sysID, sysJWT))
+			require_NoError(t, mr.Store(accID, acJWT))
+			opts := DefaultOptions()
+			opts.Port = -1
+			opts.TrustedOperators = []*jwt.OperatorClaims{oc}
+			opts.AccountResolver = mr
+			opts.DefaultSentinel = sentJWT
+			s := RunServer(opts)
+			defer s.Shutdown()
+
+			var svcOpt nats.Option
+			if alg.alg.IsPostQuantum() {
+				svcOpt = pqUserCredentials(t, svcFile)
+			} else {
+				svcOpt = nats.UserCredentials(svcFile)
+			}
+			svcNC, err := nats.Connect(s.ClientURL(), svcOpt)
+			require_NoError(t, err)
+			defer svcNC.Close()
+
+			var mu sync.Mutex
+			var respSigner nkeys.KeyPair = unscopedSK
+			var respIssAcc = accID
+
+			_, err = svcNC.Subscribe(AuthCalloutSubject, func(m *nats.Msg) {
+				payload := m.Data
+				srvXKey := m.Header.Get(AuthRequestXKeyHeader)
+				if xkp != nil && srvXKey != "" {
+					var decErr error
+					payload, decErr = xkp.Open(payload, srvXKey)
+					if decErr != nil {
+						return
+					}
+				}
+				ut, uerr := jwt.ParseUnverified(string(payload))
+				if uerr != nil {
+					return
+				}
+				req, ok := ut.UnverifiedClaims().(*jwt.AuthorizationRequestClaims)
+				if !ok {
+					return
+				}
+				uc := jwt.NewUserClaims(req.UserNkey)
+				uc.IssuerAccount = accID
+				uJWT, uerr := uc.Encode(unscopedSK)
+				if uerr != nil {
+					return
+				}
+				mu.Lock()
+				signer := respSigner
+				issAcc := respIssAcc
+				mu.Unlock()
+				rc := jwt.NewAuthorizationResponseClaims(req.UserNkey)
+				rc.Audience = req.Server.ID
+				rc.IssuerAccount = issAcc
+				rc.Jwt = uJWT
+				rJWT, rerr := rc.Encode(signer)
+				if rerr != nil {
+					return
+				}
+				out := []byte(rJWT)
+				if xkp != nil && srvXKey != "" {
+					out, rerr = xkp.Seal(out, srvXKey)
+					if rerr != nil {
+						return
+					}
+				}
+				_ = m.Respond(out)
+			})
+			require_NoError(t, err)
+			require_NoError(t, svcNC.Flush())
+
+			// Sanity: valid unscoped signing key succeeds.
+			ncOK, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+			require_NoError(t, err)
+			ncOK.Close()
+
+			// Case 1: scoped signing key rejected.
+			mu.Lock()
+			respSigner = scopedSK
+			respIssAcc = accID
+			mu.Unlock()
+			ncBad, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+			if ncBad != nil {
+				ncBad.Close()
+			}
+			require_Error(t, err)
+
+			// Case 2: account identity key rejected under operator StrictSigningKeyUsage.
+			mu.Lock()
+			respSigner = accKP
+			respIssAcc = ""
+			mu.Unlock()
+			ncBad, err = nats.Connect(s.ClientURL(), nats.NoReconnect())
+			if ncBad != nil {
+				ncBad.Close()
+			}
+			require_Error(t, err)
+
+			// Case 3: unknown key rejected (even when encrypted).
+			mu.Lock()
+			respSigner = unknownKP
+			respIssAcc = accID
+			mu.Unlock()
+			ncBad, err = nats.Connect(s.ClientURL(), nats.NoReconnect())
+			if ncBad != nil {
+				ncBad.Close()
+			}
+			require_Error(t, err)
+		})
+	}
+
+	// Config-mode encrypted response signed by a key other than configured issuer is rejected.
+	t.Run("config_mode_encrypted_wrong_issuer", func(t *testing.T) {
+		if fips140.Enabled() {
+			t.Skip("server xkeys are disabled under strict FIPS 140-3")
+		}
+		issuerKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+		require_NoError(t, err)
+		issuerPub, _ := issuerKP.PublicKey()
+		otherKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+		require_NoError(t, err)
+		xkp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteCurve, nkeys.AlgX25519)
+		require_NoError(t, err)
+		xpub, _ := xkp.PublicKey()
+
+		conf := createConfFile(t, fmt.Appendf(nil, `
+			port: -1
+			accounts {
+				AUTH: {
+					users: [
+						{user: auth, password: secret}
+					]
+				}
+				APP: {}
+			}
+			authorization {
+				auth_callout {
+					issuer: %s
+					auth_users: [auth]
+					account: AUTH
+					xkey: %s
+				}
+			}
+		`, issuerPub, xpub))
+		defer removeFile(t, conf)
+		s, _ := RunServerWithConfig(conf)
+		defer s.Shutdown()
+
+		svcNC, err := nats.Connect(s.ClientURL(), nats.UserInfo("auth", "secret"))
+		require_NoError(t, err)
+		defer svcNC.Close()
+
+		var mu sync.Mutex
+		var signer nkeys.KeyPair = issuerKP
+		_, err = svcNC.Subscribe(AuthCalloutSubject, func(m *nats.Msg) {
+			srvXKey := m.Header.Get(AuthRequestXKeyHeader)
+			dec, derr := xkp.Open(m.Data, srvXKey)
+			if derr != nil {
+				return
+			}
+			ut, uerr := jwt.ParseUnverified(string(dec))
+			if uerr != nil {
+				return
+			}
+			req, ok := ut.UnverifiedClaims().(*jwt.AuthorizationRequestClaims)
+			if !ok {
+				return
+			}
+			uc := jwt.NewUserClaims(req.UserNkey)
+			uc.Audience = "APP"
+			uJWT, uerr := uc.Encode(issuerKP)
+			if uerr != nil {
+				return
+			}
+			mu.Lock()
+			sKP := signer
+			mu.Unlock()
+			rc := jwt.NewAuthorizationResponseClaims(req.UserNkey)
+			rc.Audience = req.Server.ID
+			rc.Jwt = uJWT
+			rJWT, rerr := rc.Encode(sKP)
+			if rerr != nil {
+				return
+			}
+			sealed, serr := xkp.Seal([]byte(rJWT), srvXKey)
+			if serr != nil {
+				return
+			}
+			_ = m.Respond(sealed)
+		})
+		require_NoError(t, err)
+		require_NoError(t, svcNC.Flush())
+
+		// Valid issuer succeeds.
+		ncOK, err := nats.Connect(s.ClientURL(), nats.UserInfo("bob", "pw"), nats.NoReconnect())
+		require_NoError(t, err)
+		ncOK.Close()
+
+		// Different account key (other than configured issuer) rejected even when encrypted.
+		mu.Lock()
+		signer = otherKP
+		mu.Unlock()
+		ncBad, err := nats.Connect(s.ClientURL(), nats.UserInfo("bob", "pw"), nats.NoReconnect())
+		if ncBad != nil {
+			ncBad.Close()
+		}
+		require_Error(t, err)
+	})
+}
