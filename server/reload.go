@@ -2695,12 +2695,12 @@ func validateAccountResolverReload(oldValue, newValue any) error {
 	switch cur := oldValue.(type) {
 	case *DirAccResolver:
 		next := newValue.(*DirAccResolver)
-		if !sameDirStore(cur.DirJWTStore, next.DirJWTStore) || cur.syncInterval != next.syncInterval {
+		if !sameDirStore(cur.DirJWTStore, next.DirJWTStore) || cur.syncInterval != next.syncInterval || cur.fetchTimeout != next.fetchTimeout {
 			return fmt.Errorf("%w for changing directory account resolver configuration", ErrConfigReloadNotSupported)
 		}
 	case *CacheDirAccResolver:
 		next := newValue.(*CacheDirAccResolver)
-		if !sameDirStore(cur.DirJWTStore, next.DirJWTStore) || cur.ttl != next.ttl {
+		if !sameDirStore(cur.DirJWTStore, next.DirJWTStore) || cur.ttl != next.ttl || cur.fetchTimeout != next.fetchTimeout {
 			return fmt.Errorf("%w for changing cache directory account resolver configuration", ErrConfigReloadNotSupported)
 		}
 	}

@@ -1009,7 +1009,9 @@ func ProcessConfigFile(configFile string) (*Options, error) {
 		if cerr, ok := err.(*processConfigErr); ok && len(cerr.Errors()) == 0 {
 			return opts, nil
 		}
-
+		if opts.AccountResolver != nil {
+			opts.AccountResolver.Close()
+		}
 		return nil, err
 	}
 	return opts, nil

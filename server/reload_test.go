@@ -9219,3 +9219,59 @@ func TestReloadPQ2SanjayAuditRegressions(t *testing.T) {
 	require_Error(t, err)
 	_ = opNewID
 }
+
+func TestReloadDirResolverFetchTimeoutRejectedAndProcessConfigFileClosesOnError(t *testing.T) {
+	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	sysPub, _ := sysKP.PublicKey()
+	oc := jwt.NewOperatorClaims(opPub)
+	oc.Name = "OP"
+	oc.SystemAccount = sysPub
+	opJWT, err := oc.Encode(opKP)
+	require_NoError(t, err)
+	opFile := filepath.Join(t.TempDir(), "op.jwt")
+	require_NoError(t, os.WriteFile(opFile, []byte(opJWT), 0600))
+
+	for _, rType := range []string{"full", "cache"} {
+		t.Run(rType, func(t *testing.T) {
+			dir := t.TempDir()
+			conf := filepath.Join(t.TempDir(), "srv.conf")
+			writeConf := func(port int, timeout string) {
+				cfg := fmt.Sprintf(`
+					port: %d
+					operator: %q
+					resolver: {
+						type: %s
+						dir: %q
+						timeout: %q
+					}
+				`, port, opFile, rType, dir, timeout)
+				require_NoError(t, os.WriteFile(conf, []byte(cfg), 0600))
+			}
+			writeConf(-1, "1s")
+			s, opts := RunServerWithConfig(conf)
+			defer s.Shutdown()
+
+			writeConf(opts.Port, "3s")
+			err := s.Reload()
+			require_Error(t, err, ErrConfigReloadNotSupported)
+		})
+	}
+
+	// ProcessConfigFile closes any resolver created before returning a parse error.
+	badDir := t.TempDir()
+	badConf := createConfFile(t, fmt.Appendf(nil, `
+		operator: %q
+		resolver: {
+			type: full
+			dir: %q
+		}
+		unknown_directive_for_test: true
+	`, opFile, badDir))
+	defer removeFile(t, badConf)
+	_, err = ProcessConfigFile(badConf)
+	require_Error(t, err)
+}
