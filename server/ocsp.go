@@ -745,6 +745,7 @@ func (s *Server) reloadOCSP() error {
 
 	s.mu.Lock()
 	ocsps := s.ocsps
+	s.ocsps = nil
 	s.mu.Unlock()
 
 	// Stop all OCSP Stapling monitors in case there were any running.

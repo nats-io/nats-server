@@ -561,6 +561,75 @@ func TestOCSPClient(t *testing.T) {
 	}
 }
 
+func TestOCSPReloadAfterFailedOCSPReloadsDoesNotBlock(t *testing.T) {
+	const (
+		caCert     = "configs/certs/ocsp/ca-cert.pem"
+		caKey      = "configs/certs/ocsp/ca-key.pem"
+		serverCert = "configs/certs/ocsp/server-cert.pem"
+	)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ocspr := NewOCSPResponder(t, caCert, caKey)
+	defer ocspr.Shutdown(ctx)
+	addr := fmt.Sprintf("http://%s", ocspr.Addr)
+	SetOCSPStatus(t, addr, serverCert, ocsp.Good)
+
+	conf := createConfFile(t, fmt.Appendf(nil, `
+		port: -1
+		ocsp: { mode: always, url: %q }
+		tls {
+			cert_file: "configs/certs/ocsp/server-cert.pem"
+			key_file: "configs/certs/ocsp/server-key.pem"
+			ca_file: "configs/certs/ocsp/ca-cert.pem"
+			timeout: 5
+		}
+	`, addr))
+	s, opts := RunServerWithConfig(conf)
+	defer func() {
+		// A stuck reload also prevents shutdown.
+		done := make(chan struct{})
+		go func() { s.Shutdown(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("Shutdown did not return")
+		}
+	}()
+	logger := newCaptureWarnLogger()
+	s.SetLogger(logger, false, false)
+
+	connect := func() {
+		t.Helper()
+		nc, err := nats.Connect(fmt.Sprintf("tls://localhost:%d", opts.Port),
+			nats.RootCAs(caCert), nats.Timeout(2*time.Second),
+			nats.ErrorHandler(noOpErrHandler))
+		if err != nil {
+			t.Fatalf("Expected to connect, got: %v", err)
+		}
+		nc.Close()
+	}
+	connect()
+
+	// Each reload must fetch a staple, but the responder is now unavailable.
+	ocspr.Shutdown(ctx)
+	for i := 1; i <= 3; i++ {
+		done := make(chan error, 1)
+		go func() { done <- s.Reload() }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("Reload %d: %v", i, err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("Reload %d did not return", i)
+		}
+		if !logger.waitFor("Can't restart OCSP features", time.Second) {
+			t.Fatalf("Expected reload %d to fail to restart OCSP", i)
+		}
+	}
+	connect()
+}
+
 func TestOCSPReloadRotateTLSCertWithNoURL(t *testing.T) {
 	const (
 		caCert            = "configs/certs/ocsp/ca-cert.pem"
