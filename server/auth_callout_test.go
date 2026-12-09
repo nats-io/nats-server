@@ -5878,3 +5878,67 @@ func TestAuthCalloutNegativeSignerChecks(t *testing.T) {
 		require_Error(t, err)
 	})
 }
+
+func TestAuthCalloutConfigModeIssuerDisallowedByAllowedAlgorithms(t *testing.T) {
+	issuerEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	issuerEdPub, _ := issuerEd.PublicKey()
+
+	renderConf := func(algsLine string) []byte {
+		return fmt.Appendf(nil, `
+			port: -1
+			%s
+			accounts {
+				AUTH: {
+					users: [{user: auth, password: secret}]
+				}
+			}
+			authorization {
+				auth_callout {
+					issuer: %s
+					auth_users: [auth]
+					account: AUTH
+				}
+			}
+		`, algsLine, issuerEdPub)
+	}
+
+	// 1. Cold startup with Ed25519 issuer and PQ-only allowed_algorithms must fail.
+	confBad := createConfFile(t, renderConf(`allowed_algorithms: ["ML-DSA-44"]`))
+	defer removeFile(t, confBad)
+	optsBad, err := ProcessConfigFile(confBad)
+	require_NoError(t, err)
+	sBad, err := NewServer(optsBad)
+	if sBad != nil {
+		sBad.Shutdown()
+	}
+	require_Error(t, err)
+	require_Contains(t, err.Error(), "auth_callout issuer")
+
+	// 2. Reload tightening allowed_algorithms to ["ML-DSA-44"] while Ed25519 issuer is configured must fail.
+	conf := createConfFile(t, renderConf(""))
+	defer removeFile(t, conf)
+	s, opts := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	reloadConf := fmt.Sprintf(`
+		port: %d
+		allowed_algorithms: ["ML-DSA-44"]
+		accounts {
+			AUTH: {
+				users: [{user: auth, password: secret}]
+			}
+		}
+		authorization {
+			auth_callout {
+				issuer: %s
+				auth_users: [auth]
+				account: AUTH
+			}
+		}
+	`, opts.Port, issuerEdPub)
+	require_NoError(t, os.WriteFile(conf, []byte(reloadConf), 0600))
+	err = s.Reload()
+	require_Error(t, err)
+	require_Contains(t, err.Error(), "auth_callout issuer")
+}

@@ -1832,6 +1832,14 @@ func validateAuth(o *Options) error {
 			return fmt.Errorf("invalid permissions for nkey %q: %w", u.Nkey, err)
 		}
 	}
+	if o.AuthCallout != nil && o.AuthCallout.Issuer != _EMPTY_ && len(o.AllowedAlgorithms) > 0 {
+		allowed := allowedKeyAlgsFromList(o.AllowedAlgorithms)
+		if alg := nkeys.Algorithm(o.AuthCallout.Issuer); alg != nkeys.AlgUnknown {
+			if _, ok := allowed[alg]; !ok {
+				return fmt.Errorf("auth_callout issuer %q uses disallowed algorithm %q", o.AuthCallout.Issuer, alg)
+			}
+		}
+	}
 	return validateNoAuthUser(o, o.NoAuthUser)
 }
 
