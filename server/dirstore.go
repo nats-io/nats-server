@@ -43,10 +43,7 @@ const (
 )
 
 // Returned if a delete is ignored, since the JWT was re-issued after it.
-var (
-	errJWTReissued               = errors.New("jwt was re-issued after the delete")
-	errAccountPublicKeyDowngrade = errors.New("cannot downgrade post-quantum account public_key to classical")
-)
+var errJWTReissued = errors.New("jwt was re-issued after the delete")
 
 // validatePathExists checks that the provided path exists and is a dir if requested
 func validatePathExists(path string, dir bool) (string, error) {
@@ -100,44 +97,6 @@ type DirJWTStore struct {
 	changed    JWTChanged
 	deleted    JWTChanged
 	verify     func(claimJWT string) (*jwt.AccountClaims, error)
-	pqAccounts map[string]struct{}
-}
-
-func isAccountPQ(ac *jwt.AccountClaims) bool {
-	return ac != nil && (nkeys.Algorithm(ac.PublicKey).IsPostQuantum() || nkeys.Algorithm(ac.Subject).IsPostQuantum())
-}
-
-func (store *DirJWTStore) recordPQAccountLocked(publicKey string, ac *jwt.AccountClaims) {
-	if !isAccountPQ(ac) {
-		return
-	}
-	if store.pqAccounts == nil {
-		store.pqAccounts = make(map[string]struct{})
-	}
-	store.pqAccounts[publicKey] = struct{}{}
-}
-
-func (store *DirJWTStore) isPQAccountLocked(publicKey string) bool {
-	if store.pqAccounts == nil {
-		return false
-	}
-	_, ok := store.pqAccounts[publicKey]
-	return ok
-}
-
-func (store *DirJWTStore) writeTombstoneLocked(name, publicKey string, deletedAt int64, tombClaims *jwt.AccountClaims) error {
-	tombClaims.Subject, tombClaims.IssuedAt = publicKey, deletedAt
-	// The tombstone has no signature, since a deleted JWT must be re-issued anyway.
-	header, _ := json.Marshal(jwt.Header{Type: jwt.TokenTypeJwt, Algorithm: jwt.AlgorithmNkey})
-	payload, err := json.Marshal(tombClaims)
-	if err != nil {
-		return err
-	}
-	tombstone := base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(payload) + "."
-	if err := os.MkdirAll(filepath.Dir(name), defaultDirPerms); err != nil {
-		return err
-	}
-	return os.WriteFile(name+deletedSuffix, []byte(tombstone), defaultFilePerms)
 }
 
 func newDir(dirPath string, create bool) (string, error) {
@@ -473,16 +432,6 @@ func normalizeDirStoreKey(publicKey string) string {
 	return publicKey
 }
 
-func isAccountPublicKeyDowngrade(existing, incoming *jwt.AccountClaims) bool {
-	if existing == nil || incoming == nil {
-		return false
-	}
-	if existing.PublicKey == _EMPTY_ || !nkeys.Algorithm(existing.PublicKey).IsPostQuantum() {
-		return false
-	}
-	return incoming.PublicKey == _EMPTY_ || !nkeys.Algorithm(incoming.PublicKey).IsPostQuantum()
-}
-
 func (store *DirJWTStore) pathForKey(publicKey string) string {
 	if len(publicKey) < 2 || !nkeys.IsValidID(publicKey) {
 		return _EMPTY_
@@ -552,11 +501,7 @@ func (store *DirJWTStore) write(path string, publicKey string, theJWT string) (b
 			}
 			// this write is an add, pick the least recently used value for removal
 			i := store.expiration.lru.Front().Value.(*jwtItem)
-			evictPath := store.pathForKey(i.publicKey)
-			if evAC, _ := readUnverified(evictPath); isAccountPQ(evAC) {
-				store.recordPQAccountLocked(i.publicKey, evAC)
-			}
-			if err := os.Remove(evictPath); err != nil {
+			if err := os.Remove(store.pathForKey(i.publicKey)); err != nil {
 				return false, err
 			} else {
 				store.expiration.unTrack(i.publicKey)
@@ -587,7 +532,6 @@ func (store *DirJWTStore) delete(publicKey string, deletedAt int64, deleted *jwt
 	if name == _EMPTY_ {
 		return fmt.Errorf("invalid public key")
 	}
-	incoming := deleted
 	live, err := readUnverified(name)
 	if err != nil {
 		return err
@@ -596,35 +540,30 @@ func (store *DirJWTStore) delete(publicKey string, deletedAt int64, deleted *jwt
 		if live.IssuedAt > deletedAt {
 			return errJWTReissued
 		}
-		merged := *live
-		if incoming != nil && isAccountPublicKeyDowngrade(incoming, &merged) {
-			merged.PublicKey = incoming.PublicKey
-		}
-		deleted = &merged
+		deleted = live
 	}
-	store.recordPQAccountLocked(publicKey, incoming)
-	store.recordPQAccountLocked(publicKey, deleted)
 	if store.deleteType == RenameDeleted {
 		tomb, err := readUnverified(name + deletedSuffix)
 		if err != nil {
 			return err
 		}
-		// Keep the latest delete, and upgrade an equal-timestamp classical tombstone
-		// when the incoming/live claims carry a PQ PublicKey.
-		upgradeEqualTomb := tomb != nil && tomb.IssuedAt == deletedAt && deleted != nil && isAccountPublicKeyDowngrade(deleted, tomb)
-		if tomb == nil || tomb.IssuedAt < deletedAt || upgradeEqualTomb {
-			if deleted == nil {
-				deleted = tomb
-			}
+		// Keep the latest delete.
+		if tomb == nil || tomb.IssuedAt < deletedAt {
 			if deleted == nil {
 				deleted = &jwt.AccountClaims{}
 			}
-			tombClaims := *deleted
-			if tomb != nil && isAccountPublicKeyDowngrade(tomb, &tombClaims) {
-				tombClaims.PublicKey = tomb.PublicKey
+			deleted.Subject, deleted.IssuedAt = publicKey, deletedAt
+			// The tombstone has no signature, since a deleted JWT must be re-issued anyway.
+			header, _ := json.Marshal(jwt.Header{Type: jwt.TokenTypeJwt, Algorithm: jwt.AlgorithmNkey})
+			payload, err := json.Marshal(deleted)
+			if err != nil {
+				return err
 			}
-			store.recordPQAccountLocked(publicKey, &tombClaims)
-			if err := store.writeTombstoneLocked(name, publicKey, deletedAt, &tombClaims); err != nil {
+			tombstone := base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(payload) + "."
+			if err := os.MkdirAll(filepath.Dir(name), defaultDirPerms); err != nil {
+				return err
+			}
+			if err := os.WriteFile(name+deletedSuffix, []byte(tombstone), defaultFilePerms); err != nil {
 				return err
 			}
 		}
@@ -711,23 +650,7 @@ func (store *DirJWTStore) save(publicKey string, theJWT string) error {
 			return err
 		}
 	}
-	// Monotonic PublicKey downgrade ratchet: never allow clearing a PQ PublicKey back to classical,
-	// including across delete/reissue tombstones (RenameDeleted) and in-memory evictions.
-	if existingAC, err := readUnverified(path); err != nil {
-		store.Unlock()
-		return err
-	} else {
-		store.recordPQAccountLocked(publicKey, existingAC)
-		if isAccountPublicKeyDowngrade(existingAC, incomingAC) {
-			store.Unlock()
-			return errAccountPublicKeyDowngrade
-		}
-	}
-	if store.isPQAccountLocked(publicKey) && !isAccountPQ(incomingAC) {
-		store.Unlock()
-		return errAccountPublicKeyDowngrade
-	}
-	if deleted, err := store.checkTombstone(path, incomingAC); err != nil {
+	if deleted, err := store.isDeleted(path, incomingAC.IssuedAt); err != nil {
 		store.Unlock()
 		return err
 	} else if deleted {
@@ -735,9 +658,6 @@ func (store *DirJWTStore) save(publicKey string, theJWT string) error {
 		return fmt.Errorf("jwt was deleted, it must be re-issued")
 	}
 	changed, err := store.write(path, publicKey, theJWT)
-	if err == nil {
-		store.recordPQAccountLocked(publicKey, incomingAC)
-	}
 	cb := store.changed
 	store.Unlock()
 	if changed && cb != nil {
@@ -799,14 +719,6 @@ func (store *DirJWTStore) saveIfNewer(publicKey string, theJWT string) error {
 			// skip if it can't be decoded
 		} else {
 			existingJWT := existingUT.UnverifiedClaims().Claims()
-			existingAC := decodeUnverified(string(existing))
-			store.recordPQAccountLocked(publicKey, existingAC)
-			existingIsPQ := isAccountPQ(existingAC)
-			incomingIsPQ := isAccountPQ(incomingAC)
-			if existingIsPQ && !incomingIsPQ {
-				store.Unlock()
-				return errAccountPublicKeyDowngrade
-			}
 			if newJWT.Subject != publicKey {
 				store.Unlock()
 				return fmt.Errorf("jwt subject nkey and provided nkey do not match")
@@ -815,39 +727,24 @@ func (store *DirJWTStore) saveIfNewer(publicKey string, theJWT string) error {
 				store.Unlock()
 				return fmt.Errorf("subject of existing and new jwt do not match")
 			}
-			// Prefer PQ over classical before comparing iat so clusters converge to PQ
-			// even when a lagging node saw a later-issued classical JWT.
-			if !(incomingIsPQ && !existingIsPQ) {
-				if existingJWT.IssuedAt > newJWT.IssuedAt {
-					store.Unlock()
-					return nil
-				} else if existingJWT.IssuedAt == newJWT.IssuedAt && string(existing) >= theJWT {
-					// Keep the same JWT on all servers, if issued in the same second.
-					// The ID can't decide, it doesn't cover the account claims.
-					store.Unlock()
-					return nil
-				}
+			if existingJWT.IssuedAt > newJWT.IssuedAt {
+				store.Unlock()
+				return nil
+			} else if existingJWT.IssuedAt == newJWT.IssuedAt && string(existing) >= theJWT {
+				// Keep the same JWT on all servers, if issued in the same second.
+				// The ID can't decide, it doesn't cover the account claims.
+				store.Unlock()
+				return nil
 			}
 		}
 	}
-	if store.isPQAccountLocked(publicKey) && !isAccountPQ(incomingAC) {
-		store.Unlock()
-		return errAccountPublicKeyDowngrade
-	}
-	// Don't bring back an account that was deleted after this JWT was issued,
-	// and preserve the PQ PublicKey downgrade ratchet across tombstones.
-	if deleted, err := store.checkTombstone(path, incomingAC); err != nil {
+	// Don't bring back an account that was deleted after this JWT was issued.
+	if deleted, err := store.isDeleted(path, incomingAC.IssuedAt); err != nil || deleted {
 		store.Unlock()
 		return err
-	} else if deleted {
-		store.Unlock()
-		return nil
 	}
 	cb := store.changed
 	changed, err := store.write(path, publicKey, theJWT)
-	if err == nil {
-		store.recordPQAccountLocked(publicKey, incomingAC)
-	}
 	store.Unlock()
 	if err != nil {
 		return err
@@ -857,17 +754,14 @@ func (store *DirJWTStore) saveIfNewer(publicKey string, theJWT string) error {
 	return nil
 }
 
-// checkTombstone checks any tombstone next to path for PQ PublicKey downgrade
-// across RenameDeleted and whether the tombstone covers incomingAC.
-func (store *DirJWTStore) checkTombstone(path string, incomingAC *jwt.AccountClaims) (bool, error) {
+// isDeleted returns whether the tombstone next to path covers a JWT issued at issuedAt.
+// A tombstone covers JWTs issued at or before the delete.
+func (store *DirJWTStore) isDeleted(path string, issuedAt int64) (bool, error) {
 	tomb, err := readUnverified(path + deletedSuffix)
 	if err != nil || tomb == nil {
 		return false, err
 	}
-	if isAccountPublicKeyDowngrade(tomb, incomingAC) {
-		return false, errAccountPublicKeyDowngrade
-	}
-	return incomingAC != nil && incomingAC.IssuedAt <= tomb.IssuedAt, nil
+	return issuedAt <= tomb.IssuedAt, nil
 }
 
 func xorAssign(lVal *[sha256.Size]byte, rVal [sha256.Size]byte) {
@@ -1033,17 +927,6 @@ func (store *DirJWTStore) startExpiring(reCheck time.Duration, limit int64, evic
 			if pq.Len() > 0 {
 				if it := pq.heap[0]; it.expiration <= now {
 					path := store.pathForKey(it.publicKey)
-					expAC, _ := readUnverified(path)
-					if isAccountPQ(expAC) {
-						store.recordPQAccountLocked(it.publicKey, expAC)
-						if store.deleteType == RenameDeleted {
-							tomb, _ := readUnverified(path + deletedSuffix)
-							if tomb == nil || tomb.IssuedAt < expAC.IssuedAt || (tomb.IssuedAt == expAC.IssuedAt && isAccountPublicKeyDowngrade(expAC, tomb)) {
-								tombClaims := *expAC
-								_ = store.writeTombstoneLocked(path, it.publicKey, expAC.IssuedAt, &tombClaims)
-							}
-						}
-					}
 					if err := os.Remove(path); err == nil {
 						heap.Pop(pq)
 						pq.unTrack(it.publicKey)

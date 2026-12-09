@@ -6404,14 +6404,22 @@ func setBaselineOptions(opts *Options) {
 }
 
 // optsNeedsLargeConnectLine reports whether the server configuration uses
-// operator mode or any post-quantum NKey/XKey that requires larger CONNECT
-// frames than the classical 4 KiB control-line default.
+// operator mode, auth callout, or any post-quantum NKey/XKey/algorithm that
+// requires larger CONNECT frames than the classical 4 KiB control-line default.
 func optsNeedsLargeConnectLine(opts *Options) bool {
 	if opts == nil {
 		return false
 	}
 	if len(opts.TrustedOperators) > 0 || len(opts.TrustedKeys) > 0 {
 		return true
+	}
+	if opts.AuthCallout != nil {
+		return true
+	}
+	for _, alg := range opts.AllowedAlgorithms {
+		if sa, ok := lookupSupportedAlgorithm(alg); ok && sa.nkeyAlg.IsPostQuantum() {
+			return true
+		}
 	}
 	for _, nk := range opts.Nkeys {
 		if nk != nil && nkeys.Algorithm(nk.Nkey).IsPostQuantum() {
@@ -6424,17 +6432,6 @@ func optsNeedsLargeConnectLine(opts *Options) bool {
 	if opts.Proxies != nil {
 		for _, p := range opts.Proxies.Trusted {
 			if p != nil && nkeys.Algorithm(p.Key).IsPostQuantum() {
-				return true
-			}
-		}
-	}
-	if opts.AuthCallout != nil {
-		if nkeys.Algorithm(opts.AuthCallout.Issuer).IsPostQuantum() ||
-			nkeys.Algorithm(opts.AuthCallout.XKey).IsPostQuantum() {
-			return true
-		}
-		for _, u := range opts.AuthCallout.AuthUsers {
-			if nkeys.Algorithm(u).IsPostQuantum() {
 				return true
 			}
 		}

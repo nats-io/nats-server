@@ -5352,6 +5352,28 @@ func TestMaxConnectLineDefaults(t *testing.T) {
 	oPQ.Nkeys = []*NkeyUser{{Nkey: pqPub}}
 	setBaselineOptions(oPQ)
 	require_Equal(t, oPQ.MaxConnectLine, int32(MAX_CONNECT_LINE_SIZE))
+
+	// 5. Non-operator config-mode auth_callout with classical Ed25519 issuer/auth_users
+	// still defaults max_connect_line to 64 KiB so ML-DSA clients can connect to callout.
+	edAcc, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	edAccPub, _ := edAcc.PublicKey()
+	edUser, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	edUserPub, _ := edUser.PublicKey()
+	oCallout := DefaultOptions()
+	oCallout.AuthCallout = &AuthCallout{
+		Issuer:    edAccPub,
+		AuthUsers: []string{edUserPub},
+	}
+	setBaselineOptions(oCallout)
+	require_Equal(t, oCallout.MaxConnectLine, int32(MAX_CONNECT_LINE_SIZE))
+
+	// 6. Explicit PQ algorithm in allowed_algorithms defaults max_connect_line to 64 KiB.
+	oAllowedPQ := DefaultOptions()
+	oAllowedPQ.AllowedAlgorithms = []string{"ML-DSA-44", "ed25519-nkey"}
+	setBaselineOptions(oAllowedPQ)
+	require_Equal(t, oAllowedPQ.MaxConnectLine, int32(MAX_CONNECT_LINE_SIZE))
 }
 
 func TestMaxConnectLineEnforcementAndReload(t *testing.T) {

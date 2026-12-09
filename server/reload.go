@@ -753,6 +753,21 @@ func (s *Server) enforceAllowedAlgorithmsAfterReload() {
 	for _, acc := range loadedAccs {
 		if !s.isAccountAllowedByPolicy(acc) {
 			acc.expired.Store(true)
+		} else if acc.expired.Load() {
+			acc.mu.RLock()
+			claimJWT := acc.claimJWT
+			acc.mu.RUnlock()
+			if claimJWT != _EMPTY_ {
+				if ac, _, err := s.verifyAccountClaims(claimJWT); err == nil && ac != nil {
+					// Skip if a newer claim update landed after our snapshot.
+					acc.mu.RLock()
+					unchanged := acc.claimJWT == claimJWT
+					acc.mu.RUnlock()
+					if unchanged {
+						acc.checkExpiration(&ac.ClaimsData)
+					}
+				}
+			}
 		}
 	}
 
@@ -2961,22 +2976,8 @@ func (s *Server) reloadAuthorization(closeCallouts bool) {
 				accClaims, claimJWT, _ := s.fetchAccountClaims(accName)
 				if accClaims != nil {
 					if err := s.updateAccountWithClaimJWT(acc, claimJWT); err != nil {
-						if errors.Is(err, errAccountPublicKeyDowngrade) {
-							// Never delete a live PQ account or let a downgraded MEM resolver
-							// preload overwrite it; restore the live JWT in the resolver.
-							s.Errorf("Reloaded: rejecting downgraded preload for account %q: %v", accName, err)
-							acc.mu.RLock()
-							liveJWT := acc.claimJWT
-							acc.mu.RUnlock()
-							if liveJWT != _EMPTY_ {
-								if mr, ok := s.AccountResolver().(*MemAccResolver); ok {
-									_ = mr.Store(accName, liveJWT)
-								}
-							}
-						} else {
-							s.Noticef("Reloaded: deleting account [bad claims]: %q", accName)
-							s.accounts.Delete(k)
-						}
+						s.Noticef("Reloaded: deleting account [bad claims]: %q", accName)
+						s.accounts.Delete(k)
 					}
 				} else {
 					s.Noticef("Reloaded: deleting account [removed]: %q", accName)

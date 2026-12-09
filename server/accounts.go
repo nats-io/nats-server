@@ -3712,22 +3712,15 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 	// checks at the end that mark imports of other accounts invalid.
 	a.cmu.Lock()
 
-	// Enforce immutable account identity (Subject == a.Name) and the monotonic
-	// PublicKey downgrade ratchet under the serialized claim lock.
+	// Enforce immutable account identity (Subject == a.Name) under the
+	// serialized claim lock.
 	a.mu.RLock()
 	accName := a.Name
-	existingPrincipalPub := a.principalPub
 	accIssuer := a.Issuer
 	a.mu.RUnlock()
 	if ac.Subject != _EMPTY_ && ac.Subject != accName {
 		a.cmu.Unlock()
 		return ErrAccountValidation
-	}
-	if existingPrincipalPub != _EMPTY_ && nkeys.Algorithm(existingPrincipalPub).IsPostQuantum() &&
-		(ac.PublicKey == _EMPTY_ || !nkeys.Algorithm(ac.PublicKey).IsPostQuantum()) {
-		a.cmu.Unlock()
-		s.Errorf("Rejecting account claims update for %q: %v", accName, errAccountPublicKeyDowngrade)
-		return errAccountPublicKeyDowngrade
 	}
 	if ac.Issuer != _EMPTY_ {
 		accIssuer = ac.Issuer
@@ -4340,7 +4333,7 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 	}
 
 	// Commit rawClaimJWT under a.cmu.Lock() right before releasing so concurrent
-	// updates can never overwrite claimJWT with a rejected downgrade.
+	// updates stay consistent with the applied claims.
 	if rawClaimJWT != _EMPTY_ {
 		a.mu.Lock()
 		a.claimJWT = rawClaimJWT

@@ -1151,7 +1151,7 @@ func TestDirStoreMergeKeepsDeleted(t *testing.T) {
 	require_True(t, os.IsNotExist(err))
 }
 
-func TestDirStorePQPublicKeyDowngradeRatchet(t *testing.T) {
+func TestDirStorePQPrincipalRotationAndRollback(t *testing.T) {
 	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	accOld, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
@@ -1168,9 +1168,12 @@ func TestDirStorePQPublicKeyDowngradeRatchet(t *testing.T) {
 	require_NoError(t, err)
 	defer store.Close()
 
+	base := time.Now().UTC().Unix()
+
 	// 1. Classical account saved initially.
 	acOld := jwt.NewAccountClaims(accOldPub)
 	acOld.Name = "TENANT"
+	acOld.IssuedAt = base
 	oldJWT, err := acOld.Encode(opPQ)
 	require_NoError(t, err)
 	require_NoError(t, store.save(accOldPub, oldJWT))
@@ -1179,33 +1182,37 @@ func TestDirStorePQPublicKeyDowngradeRatchet(t *testing.T) {
 	acP1 := jwt.NewAccountClaims(accOldPub)
 	acP1.Name = "TENANT"
 	acP1.PublicKey = accP1Pub
+	acP1.IssuedAt = base + 5
 	p1JWT, err := acP1.Encode(opPQ)
 	require_NoError(t, err)
 	require_NoError(t, store.save(accOldPub, p1JWT))
 
-	// 3. Attempting to downgrade PublicKey back to "" via save() MUST fail!
-	acDown := jwt.NewAccountClaims(accOldPub)
-	acDown.Name = "TENANT"
-	downJWT, err := acDown.Encode(opPQ)
-	require_NoError(t, err)
-	require_Error(t, store.save(accOldPub, downJWT), errAccountPublicKeyDowngrade)
-
-	// 4. Attempting to downgrade via saveIfNewer() with >= iat MUST fail!
-	require_Error(t, store.saveIfNewer(accOldPub, downJWT), errAccountPublicKeyDowngrade)
-
-	// 5. PQ -> PQ rotation (P1 -> P2) succeeds cleanly!
+	// 3. PQ -> PQ rotation (P1 -> P2) succeeds cleanly.
 	acP2 := jwt.NewAccountClaims(accOldPub)
 	acP2.Name = "TENANT"
 	acP2.PublicKey = accP2Pub
+	acP2.IssuedAt = base + 10
 	p2JWT, err := acP2.Encode(opPQ)
 	require_NoError(t, err)
 	require_NoError(t, store.save(accOldPub, p2JWT))
 	loaded, err := store.load(accOldPub)
 	require_NoError(t, err)
 	require_Equal(t, loaded, p2JWT)
+
+	// 4. Operator-signed rollback (PublicKey cleared) with newer iat succeeds via saveIfNewer.
+	// jwt.Encode stamps IssuedAt with whole Unix seconds, so advance by >1s.
+	time.Sleep(1100 * time.Millisecond)
+	acBack := jwt.NewAccountClaims(accOldPub)
+	acBack.Name = "TENANT"
+	backJWT, err := acBack.Encode(opPQ)
+	require_NoError(t, err)
+	require_NoError(t, store.saveIfNewer(accOldPub, backJWT))
+	loaded, err = store.load(accOldPub)
+	require_NoError(t, err)
+	require_Equal(t, loaded, backJWT)
 }
 
-func TestDirStorePQTombstoneRatchetAndMergeResilience(t *testing.T) {
+func TestDirStoreMergeResilience(t *testing.T) {
 	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	opOther, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
@@ -1213,10 +1220,6 @@ func TestDirStorePQTombstoneRatchetAndMergeResilience(t *testing.T) {
 	opPQPub, _ := opPQ.PublicKey()
 	opPQID, _ := opPQ.ID()
 
-	accOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
-	accOldPub, _ := accOld.PublicKey()
-	accP1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
-	accP1Pub, _ := accP1.PublicKey()
 	accGood, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	accGoodPub, _ := accGood.PublicKey()
 	accGoodID, _ := accGood.ID()
@@ -1228,36 +1231,8 @@ func TestDirStorePQTombstoneRatchetAndMergeResilience(t *testing.T) {
 	require_NoError(t, err)
 	defer store.Close()
 
-	// 1. Save PQ-migrated account, delete with RenameDeleted tombstone, then try classical reissue -> MUST fail!
-	acP1 := jwt.NewAccountClaims(accOldPub)
-	acP1.Name = "MIG"
-	acP1.PublicKey = accP1Pub
-	p1JWT, err := acP1.Encode(opPQ)
-	require_NoError(t, err)
-	require_NoError(t, store.save(accOldPub, p1JWT))
-	require_NoError(t, store.delete(accOldPub, time.Now().UTC().Unix()+1, nil))
-
-	acDown := jwt.NewAccountClaims(accOldPub)
-	acDown.Name = "MIG"
-	downJWT, err := acDown.Encode(opPQ)
-	require_NoError(t, err)
-	require_Error(t, store.save(accOldPub, downJWT), errAccountPublicKeyDowngrade)
-	require_Error(t, store.saveIfNewer(accOldPub, downJWT), errAccountPublicKeyDowngrade)
-
-	// 1b. Peer tombstone gossip with newer IssuedAt and empty PublicKey MUST NOT
-	//     overwrite local PQ tombstone PublicKey (monotonically preserves ratchet).
-	peerStore, err := NewExpiringDirJWTStore(t.TempDir(), false, true, RenameDeleted, 0, 100, false, 0, nil)
-	require_NoError(t, err)
-	defer peerStore.Close()
-	require_NoError(t, peerStore.delete(accOldPub, time.Now().UTC().Unix()+10, nil))
-	peerPack, err := peerStore.Pack(-1)
-	require_NoError(t, err)
-	require_NoError(t, store.Merge(peerPack))
-	require_Error(t, store.save(accOldPub, downJWT), errAccountPublicKeyDowngrade)
-	require_Error(t, store.saveIfNewer(accOldPub, downJWT), errAccountPublicKeyDowngrade)
-
-	// 2. Merge with one untrusted/retired-issuer entry followed by a valid entry:
-	//    Merge returns an error for the bad entry, AND still persists the valid entry!
+	// Merge with one untrusted/retired-issuer entry followed by a valid entry:
+	// Merge returns an error for the bad entry, AND still persists the valid entry!
 	store.verify = func(claimJWT string) (*jwt.AccountClaims, error) {
 		c, err := jwt.DecodeWithResolver(claimJWT, func(id string) (string, bool) {
 			if id == opPQID {
@@ -1338,233 +1313,4 @@ func TestDirStoreClassicalAndPQRoundTrip(t *testing.T) {
 			require_Error(t, err)
 		})
 	}
-}
-
-func TestDirStorePQTombstoneOfflineGossipUpgrade(t *testing.T) {
-	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
-	require_NoError(t, err)
-	accOld, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
-	require_NoError(t, err)
-	accOldPub, _ := accOld.PublicKey()
-	accP1, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
-	require_NoError(t, err)
-	accP1Pub, _ := accP1.PublicKey()
-
-	base := time.Now().UTC().Unix()
-
-	// Stale classical JWT held by an offline node.
-	acOld := jwt.NewAccountClaims(accOldPub)
-	acOld.Name = "OLD"
-	acOld.IssuedAt = base
-	oldJWT, err := acOld.Encode(opPQ)
-	require_NoError(t, err)
-
-	// Peer rotated the account to PQ and deleted it at base+10.
-	acPQ := jwt.NewAccountClaims(accOldPub)
-	acPQ.Name = "MIG"
-	acPQ.PublicKey = accP1Pub
-	acPQ.IssuedAt = base + 5
-	pqJWT, err := acPQ.Encode(opPQ)
-	require_NoError(t, err)
-
-	// Re-issued classical downgrade attempt at base+20.
-	acDown := jwt.NewAccountClaims(accOldPub)
-	acDown.Name = "DOWN"
-	acDown.IssuedAt = base + 20
-	downJWT, err := acDown.Encode(opPQ)
-	require_NoError(t, err)
-
-	// Case 1: Rejoined offline node holds stale classical live JWT and merges peer's PQ tombstone.
-	peerStore, err := NewExpiringDirJWTStore(t.TempDir(), false, true, RenameDeleted, 0, 100, false, 0, nil)
-	require_NoError(t, err)
-	defer peerStore.Close()
-	require_NoError(t, peerStore.SaveAcc(accOldPub, pqJWT))
-	require_NoError(t, peerStore.delete(accOldPub, base+10, nil))
-	var pqTombPacks []string
-	require_NoError(t, peerStore.packWalk(100, true, func(p string) {
-		pqTombPacks = append(pqTombPacks, p)
-	}))
-	require_True(t, len(pqTombPacks) > 0)
-
-	rejoinDir := t.TempDir()
-	rejoinStore, err := NewExpiringDirJWTStore(rejoinDir, false, true, RenameDeleted, 0, 100, false, 0, nil)
-	require_NoError(t, err)
-	require_NoError(t, rejoinStore.SaveAcc(accOldPub, oldJWT))
-	for _, p := range pqTombPacks {
-		require_NoError(t, rejoinStore.Merge(p))
-	}
-	// Rejoined node must reject classical downgrade immediately and after restart.
-	require_Error(t, rejoinStore.save(accOldPub, downJWT), errAccountPublicKeyDowngrade)
-	require_Error(t, rejoinStore.saveIfNewer(accOldPub, downJWT), errAccountPublicKeyDowngrade)
-	rejoinStore.Close()
-
-	reopened, err := NewExpiringDirJWTStore(rejoinDir, false, true, RenameDeleted, 0, 100, false, 0, nil)
-	require_NoError(t, err)
-	defer reopened.Close()
-	require_Error(t, reopened.save(accOldPub, downJWT), errAccountPublicKeyDowngrade)
-
-	// Case 2: Equal-timestamp classical tombstone is upgraded by incoming PQ tombstone.
-	classicalTombStore, err := NewExpiringDirJWTStore(t.TempDir(), false, true, RenameDeleted, 0, 100, false, 0, nil)
-	require_NoError(t, err)
-	defer classicalTombStore.Close()
-	require_NoError(t, classicalTombStore.SaveAcc(accOldPub, oldJWT))
-	require_NoError(t, classicalTombStore.delete(accOldPub, base+10, nil))
-	var classicalTombPacks []string
-	require_NoError(t, classicalTombStore.packWalk(100, true, func(p string) {
-		classicalTombPacks = append(classicalTombPacks, p)
-	}))
-	require_True(t, len(classicalTombPacks) > 0)
-
-	freshDir := t.TempDir()
-	freshStore, err := NewExpiringDirJWTStore(freshDir, false, true, RenameDeleted, 0, 100, false, 0, nil)
-	require_NoError(t, err)
-	for _, p := range classicalTombPacks {
-		require_NoError(t, freshStore.Merge(p))
-	}
-	for _, p := range pqTombPacks {
-		require_NoError(t, freshStore.Merge(p))
-	}
-	require_Error(t, freshStore.save(accOldPub, downJWT), errAccountPublicKeyDowngrade)
-	freshStore.Close()
-
-	freshReopened, err := NewExpiringDirJWTStore(freshDir, false, true, RenameDeleted, 0, 100, false, 0, nil)
-	require_NoError(t, err)
-	defer freshReopened.Close()
-	require_Error(t, freshReopened.save(accOldPub, downJWT), errAccountPublicKeyDowngrade)
-}
-
-func TestDirStorePQDowngradeRatchetOnExpiryAndLRUEviction(t *testing.T) {
-	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
-	require_NoError(t, err)
-	accOld, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
-	require_NoError(t, err)
-	accOldPub, _ := accOld.PublicKey()
-	accP1, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
-	require_NoError(t, err)
-	accP1Pub, _ := accP1.PublicKey()
-
-	makePQJWT := func(exp int64) string {
-		ac := jwt.NewAccountClaims(accOldPub)
-		ac.Name = "MIG"
-		ac.PublicKey = accP1Pub
-		ac.Expires = exp
-		tok, err := ac.Encode(opPQ)
-		require_NoError(t, err)
-		return tok
-	}
-	makeClassicalJWT := func() string {
-		ac := jwt.NewAccountClaims(accOldPub)
-		ac.Name = "DOWN"
-		ac.IssuedAt = time.Now().UTC().Unix() + 60
-		tok, err := ac.Encode(opPQ)
-		require_NoError(t, err)
-		return tok
-	}
-
-	// 1. RenameDeleted with expiring PQ JWT writes a PQ tombstone that survives restart.
-	dirRename := t.TempDir()
-	sRename, err := NewExpiringDirJWTStore(dirRename, false, true, RenameDeleted, 0, 100, false, 50*time.Millisecond, nil)
-	require_NoError(t, err)
-	require_NoError(t, sRename.SaveAcc(accOldPub, makePQJWT(time.Now().UTC().Unix()+1)))
-	checkFor(t, 4*time.Second, 50*time.Millisecond, func() error {
-		if _, err := sRename.LoadAcc(accOldPub); err == nil {
-			return fmt.Errorf("expected expired JWT to be removed")
-		}
-		return nil
-	})
-	downJWT := makeClassicalJWT()
-	require_Error(t, sRename.save(accOldPub, downJWT), errAccountPublicKeyDowngrade)
-	sRename.Close()
-
-	sRenameReopened, err := NewExpiringDirJWTStore(dirRename, false, true, RenameDeleted, 0, 100, false, 0, nil)
-	require_NoError(t, err)
-	defer sRenameReopened.Close()
-	require_Error(t, sRenameReopened.save(accOldPub, downJWT), errAccountPublicKeyDowngrade)
-
-	// 2. HardDelete (CACHE TTL expiry) retains in-memory PQ ratchet while running.
-	dirTTL := t.TempDir()
-	sTTL, err := NewExpiringDirJWTStore(dirTTL, false, false, HardDelete, 100*time.Millisecond, 100, false, 50*time.Millisecond, nil)
-	require_NoError(t, err)
-	defer sTTL.Close()
-	require_NoError(t, sTTL.SaveAcc(accOldPub, makePQJWT(0)))
-	// Poll disk without calling LoadAcc so we do not refresh the TTL access timestamp.
-	checkFor(t, 3*time.Second, 50*time.Millisecond, func() error {
-		if _, err := os.Stat(filepath.Join(dirTTL, accOldPub+fileExtension)); !os.IsNotExist(err) {
-			return fmt.Errorf("expected TTL-expired JWT file to be removed")
-		}
-		return nil
-	})
-	_, err = sTTL.LoadAcc(accOldPub)
-	require_Error(t, err)
-	require_Error(t, sTTL.save(accOldPub, downJWT), errAccountPublicKeyDowngrade)
-	require_Error(t, sTTL.saveIfNewer(accOldPub, downJWT), errAccountPublicKeyDowngrade)
-
-	// 3. CACHE LRU eviction retains in-memory PQ ratchet while running.
-	sLRU, err := NewExpiringDirJWTStore(t.TempDir(), false, false, HardDelete, 0, 1, true, 0, nil)
-	require_NoError(t, err)
-	defer sLRU.Close()
-	require_NoError(t, sLRU.SaveAcc(accOldPub, makePQJWT(0)))
-
-	accOther, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
-	require_NoError(t, err)
-	accOtherPub, _ := accOther.PublicKey()
-	accOtherID, _ := accOther.ID()
-	otherJWT, err := jwt.NewAccountClaims(accOtherPub).Encode(opPQ)
-	require_NoError(t, err)
-	require_NoError(t, sLRU.SaveAcc(accOtherID, otherJWT))
-
-	// First account was evicted by limit=1, yet classical downgrade must still be rejected.
-	_, err = sLRU.LoadAcc(accOldPub)
-	require_Error(t, err)
-	require_Error(t, sLRU.save(accOldPub, downJWT), errAccountPublicKeyDowngrade)
-	require_Error(t, sLRU.saveIfNewer(accOldPub, downJWT), errAccountPublicKeyDowngrade)
-}
-
-func TestDirStoreMergePrefersPQOverNewerClassicalIAT(t *testing.T) {
-	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
-	require_NoError(t, err)
-	accOld, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
-	require_NoError(t, err)
-	accOldPub, _ := accOld.PublicKey()
-	accP1, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
-	require_NoError(t, err)
-	accP1Pub, _ := accP1.PublicKey()
-
-	base := time.Now().UTC().Unix()
-	acPQ := jwt.NewAccountClaims(accOldPub)
-	acPQ.Name = "PQ"
-	acPQ.PublicKey = accP1Pub
-	acPQ.IssuedAt = base
-	pqJWT, err := acPQ.Encode(opPQ)
-	require_NoError(t, err)
-
-	acClassicalNewer := jwt.NewAccountClaims(accOldPub)
-	acClassicalNewer.Name = "CLASSICAL-NEWER"
-	acClassicalNewer.IssuedAt = base + 30
-	classicalJWT, err := acClassicalNewer.Encode(opPQ)
-	require_NoError(t, err)
-
-	// Node A has classical JWT with newer iat; merging Node B's PQ JWT (older iat) must upgrade to PQ.
-	storeA, err := NewExpiringDirJWTStore(t.TempDir(), false, true, RenameDeleted, 0, 100, false, 0, nil)
-	require_NoError(t, err)
-	defer storeA.Close()
-	storeB, err := NewExpiringDirJWTStore(t.TempDir(), false, true, RenameDeleted, 0, 100, false, 0, nil)
-	require_NoError(t, err)
-	defer storeB.Close()
-
-	require_NoError(t, storeA.SaveAcc(accOldPub, classicalJWT))
-	require_NoError(t, storeB.SaveAcc(accOldPub, pqJWT))
-
-	packB, err := storeB.Pack(-1)
-	require_NoError(t, err)
-	require_NoError(t, storeA.Merge(packB))
-	gotA, err := storeA.LoadAcc(accOldPub)
-	require_NoError(t, err)
-	require_Equal(t, gotA, pqJWT)
-
-	// Reverse direction: Node B rejects classical downgrade even though classical iat is newer.
-	require_Error(t, storeB.saveIfNewer(accOldPub, classicalJWT), errAccountPublicKeyDowngrade)
-	gotB, err := storeB.LoadAcc(accOldPub)
-	require_NoError(t, err)
-	require_Equal(t, gotB, pqJWT)
 }

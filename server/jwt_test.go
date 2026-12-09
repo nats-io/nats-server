@@ -9937,7 +9937,7 @@ func TestJWTPQ2ColdSysBootstrapPolicy(t *testing.T) {
 	require_Error(t, err)
 }
 
-func TestJWTPQ2DowngradeRatchetAndPQOnlyAllowedAlgs(t *testing.T) {
+func TestJWTPQ2PrincipalRollbackAndPQOnlyAllowedAlgs(t *testing.T) {
 	opPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	opPQPub, _ := opPQ.PublicKey()
 	oc := jwt.NewOperatorClaims(opPQPub)
@@ -10004,17 +10004,18 @@ func TestJWTPQ2DowngradeRatchetAndPQOnlyAllowedAlgs(t *testing.T) {
 	}
 	require_Error(t, err)
 
-	// Attempting to downgrade PublicKey != "" back to "" must be rejected.
-	acDown := jwt.NewAccountClaims(accOldPub)
-	acDown.Name = "MIG"
-	acDownJWT, err := acDown.Encode(opPQ)
+	// Operator-signed rollback clearing PublicKey back to "" is accepted
+	// (nats-server trusts operator-signed account JWTs; allowed_algorithms
+	// enforces PQ-only client/issuer policy).
+	acBack := jwt.NewAccountClaims(accOldPub)
+	acBack.Name = "MIG"
+	acBackJWT, err := acBack.Encode(opPQ)
 	require_NoError(t, err)
 
 	acc, err := s.LookupAccount(accOldPub)
 	require_NoError(t, err)
-	err = s.updateAccountWithClaimJWT(acc, acDownJWT)
-	require_Error(t, err, errAccountPublicKeyDowngrade)
-	require_Equal(t, acc.principalPublicKey(), accP1Pub)
+	require_NoError(t, s.updateAccountWithClaimJWT(acc, acBackJWT))
+	require_Equal(t, acc.principalPublicKey(), accOldPub)
 }
 
 func TestJWTPQ2ReviewerAuditRegressions(t *testing.T) {
