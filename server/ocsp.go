@@ -987,14 +987,15 @@ func ocspStatusString(n int) string {
 func validOCSPResponse(r *ocsp.Response, skew time.Duration) error {
 	// Time validation not handled by ParseResponse.
 	// https://tools.ietf.org/html/rfc6960#section-4.2.2.1
-	if !r.NextUpdate.IsZero() && r.NextUpdate.Before(time.Now()) {
+	now := time.Now()
+	if !r.NextUpdate.IsZero() && r.NextUpdate.Before(now) {
 		t := r.NextUpdate.Format(time.RFC3339Nano)
-		return fmt.Errorf("invalid ocsp NextUpdate, is past time: %s", t)
+		return fmt.Errorf("invalid ocsp NextUpdate, is past time: %s (now %s)", t, now.UTC().Format(time.RFC3339Nano))
 	}
 	// Allow for the OCSP responder's clock being ahead of ours.
-	if r.ThisUpdate.After(time.Now().Add(skew)) {
+	if r.ThisUpdate.After(now.Add(skew)) {
 		t := r.ThisUpdate.Format(time.RFC3339Nano)
-		return fmt.Errorf("invalid ocsp ThisUpdate, is future time: %s", t)
+		return fmt.Errorf("invalid ocsp ThisUpdate, is future time: %s (now %s, allowed clock skew %v)", t, now.UTC().Format(time.RFC3339Nano), skew)
 	}
 
 	return nil

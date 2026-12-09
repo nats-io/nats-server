@@ -4277,7 +4277,7 @@ func TestOCSPResponderClockAhead(t *testing.T) {
 		OverrideURLs:     []string{fmt.Sprintf("http://%s", ln.Addr())},
 		AllowedClockSkew: &noSkew,
 	}
-	if _, err := server.NewServer(&opts); err == nil || !strings.Contains(err.Error(), "ThisUpdate") {
+	if _, err := server.NewServer(&opts); err == nil || !strings.Contains(err.Error(), "allowed clock skew 0s") {
 		t.Fatalf("Expected ThisUpdate error, got: %v", err)
 	}
 
