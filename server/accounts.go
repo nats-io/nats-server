@@ -94,26 +94,25 @@ type Account struct {
 	jsLimits     map[string]JetStreamAccountLimits
 	nrgAccount   string
 	limits
-	expired               atomic.Bool
-	incomplete            bool
-	signingKeys           map[string]jwt.Scope
-	signingKeyPubs        map[string]string
-	signerGen             uint64
-	principalID           string
-	principalPub          string
-	strictSigningKeyUsage bool
-	extAuth               *jwt.ExternalAuthorization
-	srv                   *Server // server this account is registered with (possibly nil)
-	lds                   string  // loop detection subject for leaf nodes
-	siReply               []byte  // service reply prefix, will form wildcard subscription.
-	siReplyOnce           sync.Once
-	eventIds              *nuid.NUID
-	eventIdsMu            sync.Mutex
-	defaultPerms          *Permissions
-	tags                  jwt.TagList
-	nameTag               string
-	lastLimErr            int64
-	routePoolIdx          int
+	expired        atomic.Bool
+	incomplete     bool
+	signingKeys    map[string]jwt.Scope
+	signingKeyPubs map[string]string
+	signerGen      uint64
+	principalID    string
+	principalPub   string
+	extAuth        *jwt.ExternalAuthorization
+	srv            *Server // server this account is registered with (possibly nil)
+	lds            string  // loop detection subject for leaf nodes
+	siReply        []byte  // service reply prefix, will form wildcard subscription.
+	siReplyOnce    sync.Once
+	eventIds       *nuid.NUID
+	eventIdsMu     sync.Mutex
+	defaultPerms   *Permissions
+	tags           jwt.TagList
+	nameTag        string
+	lastLimErr     int64
+	routePoolIdx   int
 	// If the trace destination is specified and a message with a traceParentHdr
 	// is received, and has the least significant bit of the last token set to 1,
 	// then if traceDestSampling is > 0 and < 100, a random value will be selected
@@ -3568,11 +3567,7 @@ func (a *Account) hasIssuerWithGen(issuer string) (jwt.Scope, bool, uint64) {
 func (a *Account) checkIssuerStillValid(issuer string, gen uint64) bool {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	if a.signerGen == gen {
-		return true
-	}
-	_, ok := a.hasIssuerNoLock(issuer)
-	return ok
+	return a.signerGen == gen
 }
 
 func (a *Account) getSignerGen() uint64 {
@@ -3812,7 +3807,6 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 	// with parallel ID -> full pubkey map for PQ verification)
 	a.principalID = ac.PrincipalID()
 	a.principalPub = ac.PrincipalPublicKey()
-	a.strictSigningKeyUsage = ac.StrictSigningKeyUsage
 
 	a.signingKeys = nil
 	a.signingKeyPubs = nil
