@@ -9509,6 +9509,97 @@ func TestReloadTrustedOperatorUpdatesVarzAndAllowsUnrelatedReloadWhenExpired(t *
 	require_Equal(t, v.TrustedOperatorsClaim[0].Name, "OP-RENEWED")
 }
 
+func TestCheckReloadExpiredOperator(t *testing.T) {
+	dir := t.TempDir()
+	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPub, err := opKP.PublicKey()
+	require_NoError(t, err)
+
+	otherOpKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	otherOpPub, err := otherOpKP.PublicKey()
+	require_NoError(t, err)
+
+	writeOp := func(name string, kp nkeys.KeyPair, pub, claimName string, exp time.Time) string {
+		oc := jwt.NewOperatorClaims(pub)
+		oc.Name = claimName
+		oc.Expires = exp.Unix()
+		tok, err := oc.Encode(kp)
+		require_NoError(t, err)
+		p := filepath.Join(dir, name)
+		require_NoError(t, os.WriteFile(p, []byte(tok), 0600))
+		return p
+	}
+
+	now := time.Now().UTC()
+	opExpired := writeOp("op_expired.jwt", opKP, opPub, "OP-EXPIRED", now.Add(-time.Minute))
+	opRenewed := writeOp("op_renewed.jwt", opKP, opPub, "OP-RENEWED", now.Add(time.Hour))
+	opStillExpired := writeOp("op_still_expired.jwt", opKP, opPub, "OP-STILL-EXPIRED", now.Add(-30*time.Second))
+	opOther := writeOp("op_other.jwt", otherOpKP, otherOpPub, "OP-OTHER", now.Add(time.Hour))
+
+	writeConf := func(name string, maxPayload int, opFile string) string {
+		p := filepath.Join(dir, name)
+		cfg := fmt.Sprintf("port: -1\nmax_payload: %d\noperator: %q\nresolver: MEMORY\n", maxPayload, opFile)
+		require_NoError(t, os.WriteFile(p, []byte(cfg), 0600))
+		return p
+	}
+
+	curConf := writeConf("cur.conf", 1024*1024, opExpired)
+	unrelatedConf := writeConf("unrelated.conf", 2*1024*1024, opExpired)
+	renewConf := writeConf("renew.conf", 1024*1024, opRenewed)
+	stillExpiredConf := writeConf("still_expired.conf", 1024*1024, opStillExpired)
+	otherOpConf := writeConf("other_op.conf", 1024*1024, opOther)
+
+	runCLI := func(args ...string) error {
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		_, err := ConfigureOptions(fs, args, func() {}, func() {}, func() {})
+		return err
+	}
+
+	checkBoth := func(t *testing.T, nextConf string) (error, error) {
+		t.Helper()
+		curOpts, err := ProcessConfigFile(curConf)
+		require_NoError(t, err)
+		newOpts, err := ProcessConfigFile(nextConf)
+		require_NoError(t, err)
+		return CheckReload(curOpts, newOpts), runCLI("-t", "-c", curConf, "--test_reload", nextConf)
+	}
+
+	t.Run("check-config-without-test-reload-rejects-expired", func(t *testing.T) {
+		err := runCLI("-t", "-c", curConf)
+		require_Error(t, err)
+		require_Contains(t, err.Error(), "claim is expired")
+	})
+
+	t.Run("unrelated-reload-while-expired", func(t *testing.T) {
+		errAPI, errCLI := checkBoth(t, unrelatedConf)
+		require_NoError(t, errAPI)
+		require_NoError(t, errCLI)
+	})
+
+	t.Run("operator-renewal-while-expired", func(t *testing.T) {
+		errAPI, errCLI := checkBoth(t, renewConf)
+		require_NoError(t, errAPI)
+		require_NoError(t, errCLI)
+	})
+
+	t.Run("changed-operator-still-expired-rejected", func(t *testing.T) {
+		errAPI, errCLI := checkBoth(t, stillExpiredConf)
+		require_Error(t, errAPI)
+		require_Contains(t, errAPI.Error(), "claim is expired")
+		require_Error(t, errCLI)
+		require_Contains(t, errCLI.Error(), "claim is expired")
+	})
+
+	t.Run("operator-subject-change-requires-restart", func(t *testing.T) {
+		errAPI, errCLI := checkBoth(t, otherOpConf)
+		require_Error(t, errAPI, ErrConfigReloadNotSupported)
+		require_Error(t, errCLI, ErrConfigReloadNotSupported)
+	})
+}
+
 func TestReloadDirResolverFetchTimeoutRejectedAndProcessConfigFileClosesOnError(t *testing.T) {
 	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	require_NoError(t, err)

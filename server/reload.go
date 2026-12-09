@@ -2070,7 +2070,7 @@ func prepareReloadOptions(curOpts, newOpts *Options) *Options {
 // Both options are changed by the check and should not be re-used.
 func CheckReload(curOpts, newOpts *Options) error {
 	setBaselineOptions(curOpts)
-	if err := validateOptions(curOpts); err != nil {
+	if err := validateOptionsWithOperatorTimeCheck(curOpts, false); err != nil {
 		return err
 	}
 	return checkReload(curOpts, newOpts)
