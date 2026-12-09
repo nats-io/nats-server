@@ -8401,3 +8401,31 @@ func TestConfigReloadFeatureFlagsLogging(t *testing.T) {
 	checkNoticeContains(t, l, "Reloaded: feature_flags js_ack_fc_v2 = false")
 	checkNoticeContains(t, l, "Reloaded: feature_flags, unsupported: js_ack_fc_v3")
 }
+
+// diffOptions used to reflect.DeepEqual() the account resolver, but the
+// resolver parsed from the new config has internal state (locks, goroutines)
+// that is concurrently modified, which caused a data race on every reload.
+func TestConfigReloadDirAccResolverNoDeepEqualRace(t *testing.T) {
+	for _, typ := range []string{"cache", "full"} {
+		t.Run(typ, func(t *testing.T) {
+			skp, _ := nkeys.CreateAccount()
+			spub, _ := skp.PublicKey()
+			ttl := _EMPTY_
+			if typ == "cache" {
+				ttl = `ttl: "1h"`
+			}
+			conf := createConfFile(t, []byte(fmt.Sprintf(`
+				listen: 127.0.0.1:-1
+				operator: %s
+				system_account: %s
+				resolver: { type: %s, dir: '%s', %s }
+			`, ojwt, spub, typ, t.TempDir(), ttl)))
+			s, _ := RunServerWithConfig(conf)
+			defer s.Shutdown()
+
+			for range 10 {
+				require_NoError(t, s.Reload())
+			}
+		})
+	}
+}

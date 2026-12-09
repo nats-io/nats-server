@@ -1815,8 +1815,11 @@ func diffOptions(s *Server, oldOpts, newOpts *Options) ([]option, error) {
 
 		// accounts and users (referencing accounts) will always differ as accounts
 		// contain internal state, say locks etc..., so we don't bother here.
-		// This also avoids races with atomic stats counters
-		if optName != "accounts" && optName != "users" {
+		// This also avoids races with atomic stats counters.
+		// The same applies to the account resolver: the one parsed from the
+		// new config may already be running goroutines that modify its state
+		// (for instance, the expiration loop of a DirJWTStore).
+		if optName != "accounts" && optName != "users" && optName != "accountresolver" {
 			if changed := !reflect.DeepEqual(oldValue, newValue); !changed {
 				// Check to make sure we are running JetStream if we think we should be.
 				if optName == "jetstream" && newValue.(bool) {
@@ -1945,6 +1948,11 @@ func diffOptions(s *Server, oldOpts, newOpts *Options) ([]option, error) {
 		case "accounts":
 			diffOpts = append(diffOpts, &accountsOption{})
 		case "resolver", "accountresolver", "accountsresolver":
+			// No deep-equal check was done above, so nothing to do if
+			// there was no resolver before and there is none now.
+			if oldValue == nil && newValue == nil {
+				continue
+			}
 			// We can't move from no resolver to one. So check for that.
 			if (oldValue == nil && newValue != nil) ||
 				(oldValue != nil && newValue == nil) {
