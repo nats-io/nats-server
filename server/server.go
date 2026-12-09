@@ -2332,6 +2332,9 @@ func (s *Server) SetSystemAccount(accName string) error {
 	if racc := s.registerAccount(acc); racc != nil {
 		return nil
 	}
+	acc.mu.Lock()
+	acc.claimJWT = jwt
+	acc.mu.Unlock()
 	return s.setSystemAccount(acc)
 }
 
@@ -2785,6 +2788,7 @@ func (s *Server) fetchAccount(name string) (*Account, error) {
 	var needImportSubs bool
 
 	acc.mu.Lock()
+	acc.claimJWT = claimJWT
 	if len(acc.imports.services) > 0 {
 		if acc.ic == nil {
 			acc.ic = s.createInternalAccountClient()

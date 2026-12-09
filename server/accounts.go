@@ -4381,6 +4381,11 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 func (s *Server) buildInternalAccount(ac *jwt.AccountClaims, rawClaimJWT string) *Account {
 	acc := NewAccount(ac.Subject)
 	acc.Issuer = ac.Issuer
+	if rawClaimJWT != _EMPTY_ {
+		if ut, err := jwt.ParseUnverified(rawClaimJWT); err == nil {
+			acc.claimAlg = ut.Algorithm()
+		}
+	}
 	// Set this here since we are placing in s.tmpAccounts below and may be
 	// referenced by an route RS+, etc.
 	s.setAccountSublist(acc)
@@ -4392,8 +4397,10 @@ func (s *Server) buildInternalAccount(ac *jwt.AccountClaims, rawClaimJWT string)
 		return v.(*Account)
 	}
 
-	// Update based on claims and store rawClaimJWT/claimAlg atomically before registration.
-	_ = s.updateAccountClaimsWithRefresh(acc, ac, rawClaimJWT, true)
+	// Update based on claims. Note that claimJWT is intentionally committed
+	// after registerAccount in fetchAccount so concurrent callers racing on
+	// tmpAccounts still run updateAccountWithClaimJWT once registered (#5589).
+	s.UpdateAccountClaims(acc, ac)
 
 	return acc
 }
