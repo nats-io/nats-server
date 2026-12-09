@@ -2800,7 +2800,7 @@ func TestLeafNodeRouteParseLSUnsub(t *testing.T) {
 func TestLeafNodeOperatorBadCfg(t *testing.T) {
 	sysAcc, err := nkeys.CreateAccount()
 	require_NoError(t, err)
-	sysAccPk, err := sysAcc.PublicKey()
+	sysAccPk, err := sysAcc.ID()
 	require_NoError(t, err)
 	tmpDir := t.TempDir()
 
@@ -2844,7 +2844,7 @@ func TestLeafNodeOperatorBadCfg(t *testing.T) {
 			name: "Operator remote account NKeys",
 			errorText: "operator mode requires account nkeys in remotes. " +
 				"Please add an `account` key to each remote in your `leafnodes` section, to assign it to an account. " +
-				"Each account value should be a 56 character public key, starting with the letter 'A'",
+				"Each account value should be a valid account NKey ID starting with the letter 'A'",
 			cfg: `remotes: [{url: u}]`,
 		},
 	}
@@ -10494,6 +10494,8 @@ func TestLeafNodeCredFormatting(t *testing.T) {
 	require_NoError(t, err)
 	sysPK, err := sysKP.PublicKey()
 	require_NoError(t, err)
+	sysID, err := sysKP.ID()
+	require_NoError(t, err)
 
 	sys := jwt.NewAccountClaims(sysPK)
 	sys.Name = "SYS"
@@ -10503,6 +10505,8 @@ func TestLeafNodeCredFormatting(t *testing.T) {
 	aKP, err := nkeys.CreateAccount()
 	require_NoError(t, err)
 	aPK, err := aKP.PublicKey()
+	require_NoError(t, err)
+	aID, err := aKP.ID()
 	require_NoError(t, err)
 
 	ac := jwt.NewAccountClaims(aPK)
@@ -10528,7 +10532,7 @@ func TestLeafNodeCredFormatting(t *testing.T) {
 			%s: %s
 		}
 		leaf { listen: 127.0.0.1:-1 }
-	`, oJWT, sysPK, sysPK, sysJWT, aPK, aJWT)
+	`, oJWT, sysID, sysID, sysJWT, aID, aJWT)
 	conf := createConfFile(t, []byte(stmpl))
 	s, o := RunServerWithConfig(conf)
 	defer s.Shutdown()
