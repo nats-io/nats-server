@@ -2147,6 +2147,47 @@ func (ru *recoveryUpdates) addOrUpdateConsumer(ca *consumerAssignment) {
 	ru.updateConsumers[skey][key] = ca
 }
 
+// processRecoveredConsumerAssignments applies the consumer assignments staged during
+// meta recovery, which are keyed by stream. Creating a consumer needs its stream's lock,
+// which the stream holds while it applies entries to catch up. Processing all consumers
+// serially makes every stream's consumers wait behind the slowest stream to catch up,
+// so instead each stream's consumers are processed serially in their own task.
+// Returns once all have been processed, so no later meta entry is applied before them.
+func (js *jetStream) processRecoveredConsumerAssignments(updates map[string]map[string]*consumerAssignment) {
+	processStreamConsumersParallel(updates, min(64, js.srv.diskIOSemaphore().cap()), js.processConsumerAssignment)
+}
+
+// processStreamConsumersParallel calls fn for every consumer assignment, with the assignments
+// of a single stream processed serially and different streams processed in parallel using
+// up to mp workers (at least GOMAXPROCS). It returns when fn has returned for all of them.
+func processStreamConsumersParallel(updates map[string]map[string]*consumerAssignment, mp int, fn func(ca *consumerAssignment)) {
+	if len(updates) == 0 {
+		return
+	}
+	// Not worth spinning up workers for a single stream.
+	if len(updates) == 1 {
+		for _, cas := range updates {
+			for _, ca := range cas {
+				fn(ca)
+			}
+		}
+		return
+	}
+	tq := parallelTaskQueue(mp)
+	defer close(tq)
+	var wg sync.WaitGroup
+	wg.Add(len(updates))
+	for _, cas := range updates {
+		tq <- func() {
+			defer wg.Done()
+			for _, ca := range cas {
+				fn(ca)
+			}
+		}
+	}
+	wg.Wait()
+}
+
 // Called after recovery of the cluster on startup to check for any orphans.
 // Streams and consumers are recovered from disk, and the meta layer's mappings
 // should clean them up, but under crash scenarios there could be orphans.
@@ -2514,12 +2555,8 @@ func (js *jetStream) monitorCluster(n RaftNode, qch, stopped chan struct{}) {
 						for _, sa := range ru.updateStreams {
 							js.processUpdateStreamAssignment(sa)
 						}
-						// Now consumers.
-						for _, cas := range ru.updateConsumers {
-							for _, ca := range cas {
-								js.processConsumerAssignment(ca)
-							}
-						}
+						// Now consumers, in parallel across streams.
+						js.processRecoveredConsumerAssignments(ru.updateConsumers)
 					}
 					// Signals we have replayed all of our metadata.
 					wasMetaRecovering := js.isMetaRecovering()
