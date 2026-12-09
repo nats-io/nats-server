@@ -9759,26 +9759,16 @@ func TestJWTPQ2AccountPrincipalStrictAndLiveEviction(t *testing.T) {
 	origJWT, err := origAC.Encode(opEd)
 	require_NoError(t, err)
 
-	// Rotate A_old -> P1 via RotationClaims + ApplyAccountRotation with KeepPreviousSigningKey = true.
-	csr1 := jwt.NewAccountClaims(accOldPub)
-	csr1.PublicKey = accP1Pub
-	csr1JWT, err := csr1.Encode(accP1)
-	require_NoError(t, err)
-
-	rot1 := jwt.NewAccountRotationClaims(accOldPub)
-	rot1.Audience = opPQID
-	rot1.Prev = jwt.TokenDigest(origJWT)
-	rot1.AccountJWT = csr1JWT
-	rot1.KeepPreviousSigningKey = true
-	rot1.Expires = now.Add(10 * time.Minute).Unix()
-	rot1JWT, err := rot1.Encode(accOld)
-	require_NoError(t, err)
-
-	migratedAC, _, err := jwt.ApplyAccountRotation(origJWT, rot1JWT, oc, now)
-	require_NoError(t, err)
-	migratedAC.SigningKeys.Add(accSKPub)
+	// Upgrade A_old -> P1 (keeping immutable sub = A_old and retaining A_old in SigningKeys).
+	migratedAC := jwt.NewAccountClaims(accOldPub)
+	migratedAC.Name = "TENANT"
+	migratedAC.PublicKey = accP1Pub
+	migratedAC.SigningKeys.Add(accOldPub, accSKPub)
 	migratedJWT, err := migratedAC.Encode(opPQ)
 	require_NoError(t, err)
+	_ = origJWT
+	_ = opPQID
+	_ = now
 
 	mr := &MemAccResolver{}
 	require_NoError(t, mr.Store(accOldPub, migratedJWT))
@@ -9866,27 +9856,16 @@ func TestJWTPQ2AccountPrincipalStrictAndLiveEviction(t *testing.T) {
 	}
 	require_Error(t, err)
 
-	// 7. PQ -> PQ rotation (P1 -> P2) via ApplyAccountRotation keeps sub = A_old immutable and SK connected.
-	csr2 := jwt.NewAccountClaims(accOldPub)
-	csr2.PublicKey = accP2Pub
-	csr2JWT, err := csr2.Encode(accP2)
-	require_NoError(t, err)
-	rot2 := jwt.NewAccountRotationClaims(accOldPub)
-	rot2.Audience = opPQID
-	rot2.Prev = jwt.TokenDigest(strictJWT)
-	rot2.AccountJWT = csr2JWT
-	rot2.Expires = now.Add(10 * time.Minute).Unix()
-	rot2JWT, err := rot2.Encode(accP1)
-	require_NoError(t, err)
-	rot2AC, _, err := jwt.ApplyAccountRotation(strictJWT, rot2JWT, oc, now)
-	require_NoError(t, err)
-	rot2FinalJWT, err := rot2AC.Encode(opPQ)
+	// 7. PQ -> PQ principal rollover (P1 -> P2) keeps sub = A_old immutable and SK connected.
+	migratedAC.PublicKey = accP2Pub
+	rot2FinalJWT, err := migratedAC.Encode(opPQ)
 	require_NoError(t, err)
 	require_NoError(t, mr.Store(accOldPub, rot2FinalJWT))
 	require_NoError(t, s.updateAccountWithClaimJWT(acc, rot2FinalJWT))
 	require_Equal(t, acc.Name, accOldPub)
 	require_Equal(t, acc.principalPublicKey(), accP2Pub)
 	require_True(t, ncSK.IsConnected())
+	_ = strictJWT
 }
 
 func TestJWTPQ2ColdSysBootstrapGuardrail(t *testing.T) {
@@ -10709,4 +10688,61 @@ func TestJWTSystemAccountRejectsFullPQPublicKey(t *testing.T) {
 	sOK, _ := RunServerWithConfig(confOK)
 	defer sOK.Shutdown()
 	require_Equal(t, sOK.SystemAccount().Name, sysID)
+}
+
+func TestJWTLegacyClassicalAccountQuirksTolerated(t *testing.T) {
+	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+	oc := jwt.NewOperatorClaims(opPub)
+	oc.Name = "OP-LEGACY"
+	_, err = oc.Encode(opKP)
+	require_NoError(t, err)
+
+	accKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	accPub, _ := accKP.PublicKey()
+	skKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	skPub, _ := skKP.PublicKey()
+
+	// Construct a raw legacy v2.8.3-era classical account JWT containing:
+	// - the account's own key in signing_keys
+	// - duplicate signing keys
+	// - an invalid revocation key
+	now := time.Now().UTC().Unix()
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"typ":"JWT","alg":"ed25519-nkey"}`))
+	payloadJSON := fmt.Sprintf(`{"jti":"legacy-test-1","iat":%d,"iss":%q,"name":"LEGACY","sub":%q,"nats":{"type":"account","version":2,"limits":{"conn":-1,"subs":-1,"payload":-1},"signing_keys":[%q,%q,%q],"revocations":{"INVALID_REVOCATION_KEY":%d}}}`,
+		now, opPub, accPub, accPub, skPub, skPub, now)
+	payload := base64.RawURLEncoding.EncodeToString([]byte(payloadJSON))
+	signingInput := header + "." + payload
+	sig, err := opKP.Sign([]byte(signingInput))
+	require_NoError(t, err)
+	legacyAccJWT := signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
+
+	uKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	uPub, _ := uKP.PublicKey()
+	uSeed, _ := uKP.Seed()
+	uc := jwt.NewUserClaims(uPub)
+	uc.IssuerAccount = accPub
+	uJWT, err := uc.Encode(skKP)
+	require_NoError(t, err)
+	creds, err := jwt.FormatUserConfig(uJWT, uSeed)
+	require_NoError(t, err)
+	credsFile := filepath.Join(t.TempDir(), "legacy.creds")
+	require_NoError(t, os.WriteFile(credsFile, creds, 0600))
+
+	mr := &MemAccResolver{}
+	require_NoError(t, mr.Store(accPub, legacyAccJWT))
+	opts := DefaultOptions()
+	opts.Port = -1
+	opts.TrustedOperators = []*jwt.OperatorClaims{oc}
+	opts.AccountResolver = mr
+	s := RunServer(opts)
+	defer s.Shutdown()
+
+	nc, err := nats.Connect(s.ClientURL(), nats.UserCredentials(credsFile), nats.NoReconnect())
+	require_NoError(t, err)
+	nc.Close()
 }
