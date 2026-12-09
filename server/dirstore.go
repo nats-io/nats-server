@@ -707,54 +707,56 @@ func (store *DirJWTStore) saveIfNewer(publicKey string, theJWT string) error {
 	store.Lock()
 	var verifiedUntrusted []byte
 	for {
-		if _, err := os.Stat(path); err == nil {
-			var newUT, existingUT *jwt.UnverifiedToken
-			if newUT, err = jwt.ParseGenericUnverified(theJWT); err != nil {
+		existing, err := store.readFile(path)
+		if errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		if err != nil {
+			store.Unlock()
+			return err
+		}
+		if string(existing) == theJWT {
+			store.Unlock()
+			return nil
+		}
+		newUT, err := jwt.ParseGenericUnverified(theJWT)
+		if err != nil {
+			store.Unlock()
+			return err
+		}
+		newJWT := newUT.UnverifiedClaims().Claims()
+		if existingUT, err := jwt.ParseGenericUnverified(string(existing)); err == nil {
+			existingJWT := existingUT.UnverifiedClaims().Claims()
+			if newJWT.Subject != publicKey {
 				store.Unlock()
-				return err
+				return fmt.Errorf("jwt subject nkey and provided nkey do not match")
 			}
-			newJWT := newUT.UnverifiedClaims().Claims()
-			if existing, err := store.readFile(path); err != nil {
+			if existingJWT.Subject != newJWT.Subject {
 				store.Unlock()
-				return err
-			} else if string(existing) == theJWT {
-				store.Unlock()
-				return nil
-			} else if existingUT, err = jwt.ParseGenericUnverified(string(existing)); err != nil {
-				// skip if it can't be decoded
-			} else {
-				existingJWT := existingUT.UnverifiedClaims().Claims()
-				if newJWT.Subject != publicKey {
+				return fmt.Errorf("subject of existing and new jwt do not match")
+			}
+			existingWins := existingJWT.IssuedAt > newJWT.IssuedAt ||
+				(existingJWT.IssuedAt == newJWT.IssuedAt && string(existing) >= theJWT)
+			if existingWins {
+				verifyFn := store.verify
+				if verifyFn == nil {
 					store.Unlock()
-					return fmt.Errorf("jwt subject nkey and provided nkey do not match")
+					return nil
 				}
-				if existingJWT.Subject != newJWT.Subject {
+				if verifiedUntrusted == nil || !bytes.Equal(verifiedUntrusted, existing) {
+					// Verify outside store.Lock() to preserve lock ordering
+					// (verifyFn acquires Server.mu).
 					store.Unlock()
-					return fmt.Errorf("subject of existing and new jwt do not match")
-				}
-				existingWins := existingJWT.IssuedAt > newJWT.IssuedAt ||
-					(existingJWT.IssuedAt == newJWT.IssuedAt && string(existing) >= theJWT)
-				if existingWins {
-					verifyFn := store.verify
-					if verifyFn == nil {
-						store.Unlock()
+					_, verr := verifyFn(string(existing))
+					if verr == nil {
 						return nil
 					}
-					if verifiedUntrusted == nil || !bytes.Equal(verifiedUntrusted, existing) {
-						// Verify outside store.Lock() to preserve lock ordering
-						// (verifyFn acquires Server.mu).
-						store.Unlock()
-						_, verr := verifyFn(string(existing))
-						if verr == nil {
-							return nil
-						}
-						verifiedUntrusted = existing
-						store.Lock()
-						continue
-					}
-					// Existing on-disk JWT is untrusted/invalid under current policy;
-					// overwrite it with the verified incoming JWT.
+					verifiedUntrusted = existing
+					store.Lock()
+					continue
 				}
+				// Existing on-disk JWT is untrusted/invalid under current policy;
+				// overwrite it with the verified incoming JWT.
 			}
 		}
 		break
