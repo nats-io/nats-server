@@ -745,7 +745,7 @@ func (s *Server) isAccountAllowedByPolicy(acc *Account) bool {
 	claimAlg := acc.claimAlg
 	claimJWT := acc.claimJWT
 	acc.mu.RUnlock()
-	if aIssuer != _EMPTY_ && !s.isTrustedIssuer(aIssuer) {
+	if aIssuer != _EMPTY_ && !s.isTrustedIssuerIgnoringExpiry(aIssuer) {
 		return false
 	}
 	if claimAlg == _EMPTY_ && claimJWT != _EMPTY_ {
@@ -789,6 +789,8 @@ func (s *Server) enforceAllowedAlgorithmsAfterReload() {
 			claimJWT := acc.claimJWT
 			acc.mu.RUnlock()
 			if claimJWT != _EMPTY_ {
+				// Re-enabling a previously expired account still requires full verification
+				// (including an active non-expired operator), failing safe when expired.
 				if ac, _, err := s.verifyAccountClaims(claimJWT); err == nil && ac != nil {
 					// Skip if a newer claim update landed after our snapshot.
 					acc.mu.RLock()
@@ -3030,7 +3032,7 @@ func (s *Server) reloadAuthorization(closeCallouts bool) {
 		checkJetStream = s.getJetStream() != nil
 	} else if opts.AccountResolver != nil {
 		prevResolver := s.accResolver
-		if err := s.configureResolver(); err != nil {
+		if err := s.configureResolverWithReload(true); err != nil {
 			s.accResolver = prevResolver
 			s.Errorf("Reloaded: failed to configure account resolver: %v", err)
 		} else if _, ok := s.accResolver.(*MemAccResolver); ok {
@@ -3046,17 +3048,30 @@ func (s *Server) reloadAuthorization(closeCallouts bool) {
 					return true
 				}
 				accName := acc.GetName()
+				acc.mu.RLock()
+				curJWT := acc.claimJWT
+				incomplete := acc.incomplete
+				acc.mu.RUnlock()
 				// Release server lock for following actions
 				s.mu.Unlock()
-				accClaims, claimJWT, _ := s.fetchAccountClaims(accName)
-				if accClaims != nil {
-					if err := s.updateAccountWithClaimJWT(acc, claimJWT); err != nil {
-						s.Noticef("Reloaded: deleting account [bad claims]: %q", accName)
-						s.accounts.Delete(k)
-					}
-				} else {
+				claimJWT, fetchErr := s.fetchRawAccountClaims(accName)
+				if fetchErr != nil || claimJWT == _EMPTY_ {
 					s.Noticef("Reloaded: deleting account [removed]: %q", accName)
 					s.accounts.Delete(k)
+				} else if curJWT != _EMPTY_ && curJWT == claimJWT && !incomplete && !acc.IsExpired() && s.isAccountAllowedByPolicy(acc) {
+					// Account claim is unchanged and its issuer is still configured and permitted by policy;
+					// preserve it even if the trusted operator JWT expired in flight.
+				} else {
+					accClaims, verifiedJWT, _ := s.verifyAccountClaims(claimJWT)
+					if accClaims != nil && accClaims.Subject == accName {
+						if err := s.updateAccountWithClaimJWT(acc, verifiedJWT); err != nil {
+							s.Noticef("Reloaded: deleting account [bad claims]: %q", accName)
+							s.accounts.Delete(k)
+						}
+					} else {
+						s.Noticef("Reloaded: deleting account [removed]: %q", accName)
+						s.accounts.Delete(k)
+					}
 				}
 				// Regrab server lock.
 				s.mu.Lock()
@@ -3143,7 +3158,7 @@ func (s *Server) reloadAuthorization(closeCallouts bool) {
 		callout := c.kind == CLIENT && s.trustedKeys == nil && c.isAuthorizedByCallout()
 		// Disconnect any unauthorized clients.
 		// Ignore internal clients and clients already authorized by callout.
-		if (c.kind == CLIENT || c.kind == LEAF) && !callout && !s.isClientAuthorized(c) {
+		if (c.kind == CLIENT || c.kind == LEAF) && !callout && !s.isClientAuthorizedWithReload(c, true) {
 			c.authViolation()
 			continue
 		}

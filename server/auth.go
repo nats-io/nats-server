@@ -436,6 +436,10 @@ func (s *Server) checkAuthentication(c *client) bool {
 // isClientAuthorized will check the client against the proper authorization method and data.
 // This could be nkey, token, or username/password based.
 func (s *Server) isClientAuthorized(c *client) bool {
+	return s.isClientAuthorizedWithReload(c, false)
+}
+
+func (s *Server) isClientAuthorizedWithReload(c *client, isReload bool) bool {
 	opts := s.getOpts()
 
 	// Check custom auth first, then jwts, then nkeys, then
@@ -445,7 +449,7 @@ func (s *Server) isClientAuthorized(c *client) bool {
 		return false
 	}
 
-	if opts.CustomClientAuthentication == nil && !s.processClientOrLeafAuthentication(c, opts) {
+	if opts.CustomClientAuthentication == nil && !s.processClientOrLeafAuthentication(c, opts, isReload) {
 		return false
 	}
 
@@ -657,7 +661,7 @@ func processUserPermissionsTemplate(lim jwt.UserPermissionLimits, ujwt *jwt.User
 	return lim, nil
 }
 
-func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options) (authorized bool) {
+func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options, isReload bool) (authorized bool) {
 	var (
 		nkey *NkeyUser
 		ujwt string
@@ -1041,7 +1045,11 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options) (au
 		accClaimAlg := acc.claimAlg
 		accClaimJWT := acc.claimJWT
 		acc.mu.RUnlock()
-		if !s.isTrustedIssuer(aissuer) {
+		trusted := s.isTrustedIssuer(aissuer)
+		if !trusted && isReload {
+			trusted = s.isTrustedIssuerIgnoringExpiry(aissuer)
+		}
+		if !trusted {
 			c.Debugf("Account JWT not signed by trusted operator")
 			return false
 		}

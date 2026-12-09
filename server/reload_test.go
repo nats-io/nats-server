@@ -9816,3 +9816,98 @@ func TestReloadMultiOperatorUnsortedAfterExpiry(t *testing.T) {
 		require_NoError(t, s.Reload())
 	}
 }
+
+func TestReloadPreservesLiveClientsAndPreloadsWhenOperatorExpired(t *testing.T) {
+	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	sysPub, _ := sysKP.PublicKey()
+	sysID, _ := sysKP.ID()
+	accKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	accPub, _ := accKP.PublicKey()
+	accID, _ := accKP.ID()
+
+	sysJWT, err := jwt.NewAccountClaims(sysPub).Encode(opKP)
+	require_NoError(t, err)
+	accJWT, err := jwt.NewAccountClaims(accPub).Encode(opKP)
+	require_NoError(t, err)
+	uPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	uPQPub, _ := uPQ.PublicKey()
+	uPQJWT, err := jwt.NewUserClaims(uPQPub).Encode(accKP)
+	require_NoError(t, err)
+	userOpt := nats.UserJWT(
+		func() (string, error) { return uPQJWT, nil },
+		func(nonce []byte) ([]byte, error) { return uPQ.SignWithContext(nonce, nkeys.ContextClientAuthNonceV1) },
+	)
+
+	for _, full := range []bool{false, true} {
+		name := "memory"
+		if full {
+			name = "full"
+		}
+		t.Run(name, func(t *testing.T) {
+			exp := time.Now().Add(2 * time.Second).Unix()
+			oc := jwt.NewOperatorClaims(opPub)
+			oc.Name = "OP-EXP"
+			oc.SystemAccount = sysID
+			oc.Expires = exp
+			opJWT, err := oc.Encode(opKP)
+			require_NoError(t, err)
+
+			jwtDir := t.TempDir()
+			render := func(pi, allowed string) []byte {
+				extra := ""
+				if allowed != "" {
+					extra = "allowed_algorithms: " + allowed + "\n"
+				}
+				resolverBlock := "resolver: MEMORY\n"
+				if full {
+					resolverBlock = fmt.Sprintf("resolver: { type: full, dir: %q }\n", jwtDir)
+				}
+				return fmt.Appendf(nil, `
+					listen: 127.0.0.1:-1
+					operator: %q
+					system_account: %q
+					ping_interval: %q
+					%s%s
+					resolver_preload: {
+						%s: %q
+						%s: %q
+					}
+				`, opJWT, sysID, pi, extra, resolverBlock, sysID, sysJWT, accID, accJWT)
+			}
+
+			conf := createConfFile(t, render("2m", ""))
+			defer removeFile(t, conf)
+			s, _ := RunServerWithConfig(conf)
+			defer s.Shutdown()
+
+			nc := natsConnect(t, s.ClientURL(), userOpt, nats.NoReconnect())
+			defer nc.Close()
+			natsFlush(t, nc)
+
+			for time.Now().Unix() <= exp {
+				time.Sleep(100 * time.Millisecond)
+			}
+
+			// New connections must be rejected while operator is expired.
+			_, err = nats.Connect(s.ClientURL(), userOpt, nats.NoReconnect())
+			require_Error(t, err)
+
+			// Unrelated reload and allowed_algorithms reload allowing ML-DSA-44 must keep existing client connected.
+			changeCurrentConfigContentWithNewContent(t, conf, render("3m", ""))
+			require_NoError(t, s.Reload())
+			require_False(t, nc.IsClosed())
+			natsFlush(t, nc)
+
+			changeCurrentConfigContentWithNewContent(t, conf, render("3m", `["ML-DSA-44"]`))
+			require_NoError(t, s.Reload())
+			require_False(t, nc.IsClosed())
+			natsFlush(t, nc)
+		})
+	}
+}

@@ -1629,7 +1629,12 @@ func (s *Server) configureAccounts(reloading bool) (map[string]struct{}, error) 
 // properly formed but do not enforce expiration etc.
 // Lock is held on entry, but may be released/reacquired during this call.
 func (s *Server) configureResolver() error {
+	return s.configureResolverWithReload(false)
+}
+
+func (s *Server) configureResolverWithReload(isReload bool) error {
 	opts := s.getOpts()
+	prevResolver := s.accResolver
 	// On config reload, preserve an already-started DirAccResolver/CacheDirAccResolver
 	// pointing to the same directory so its server pointer, verifier, and callbacks
 	// stay attached (closing the unstarted duplicate parsed from the config file).
@@ -1691,9 +1696,61 @@ func (s *Server) configureResolver() error {
 				}
 				dar.Unlock()
 			}
-			entries, err := validateResolverPreloads(opts.resolverPreloads, s.resolveOperatorKey, s.verifyOptions(), s.Warnf)
-			if err != nil {
-				return err
+			var (
+				entries []resolverPreloadEntry
+				err     error
+			)
+			if isReload && prevResolver != nil {
+				// On reload, unchanged preloads that were already stored in prevResolver
+				// are verified without failing on operator exp/nbf so unrelated reloads
+				// do not drop existing accounts while the operator is expired. New or
+				// modified preloads still enforce operator exp/nbf.
+				// For directory resolvers, check local disk only (LoadAcc) to avoid
+				// blocking reload on network Fetch timeouts for newly added preloads.
+				fetchLocalPrev := func(id string) (string, error) {
+					switch pr := prevResolver.(type) {
+					case *DirAccResolver:
+						return pr.LoadAcc(id)
+					case *CacheDirAccResolver:
+						return pr.LoadAcc(id)
+					default:
+						return prevResolver.Fetch(id)
+					}
+				}
+				unchanged := make(map[string]string)
+				changed := make(map[string]string)
+				for k, v := range opts.resolverPreloads {
+					if prevJWT, ferr := fetchLocalPrev(canonicalKeyID(k)); ferr == nil && prevJWT == v {
+						unchanged[k] = v
+					} else {
+						changed[k] = v
+					}
+				}
+				if len(unchanged) > 0 {
+					e, verr := validateResolverPreloads(unchanged, s.resolveOperatorKeyIgnoringExpiry, s.verifyOptions(), s.Warnf)
+					if verr != nil {
+						return verr
+					}
+					// Only re-store unchanged preloads when switching to a fresh resolver
+					// (e.g. MemAccResolver). When keeping an existing DirAccResolver /
+					// CacheDirAccResolver (ar == prevResolver), unchanged entries are
+					// already persisted on disk and ar.Store would re-run strict expiry checks.
+					if ar != prevResolver {
+						entries = append(entries, e...)
+					}
+				}
+				if len(changed) > 0 {
+					if e, verr := validateResolverPreloads(changed, s.resolveOperatorKey, s.verifyOptions(), s.Warnf); verr != nil {
+						return verr
+					} else {
+						entries = append(entries, e...)
+					}
+				}
+			} else {
+				entries, err = validateResolverPreloads(opts.resolverPreloads, s.resolveOperatorKey, s.verifyOptions(), s.Warnf)
+				if err != nil {
+					return err
+				}
 			}
 			for _, e := range entries {
 				if err := ar.Store(e.key, e.jwt); err != nil {
@@ -2025,6 +2082,10 @@ func (s *Server) authCalloutSigner(classical bool) (nkeys.KeyPair, string, error
 const operatorExpiryErrInterval = int64(time.Minute / time.Second)
 
 func (s *Server) resolveOperatorKeyLocked(issuerID string) (string, bool) {
+	return s.resolveOperatorKeyWithTimeCheckLocked(issuerID, true)
+}
+
+func (s *Server) resolveOperatorKeyWithTimeCheckLocked(issuerID string, checkTime bool) (string, bool) {
 	if issuerID == _EMPTY_ {
 		return _EMPTY_, false
 	}
@@ -2033,7 +2094,7 @@ func (s *Server) resolveOperatorKeyLocked(issuerID string) (string, bool) {
 	if entries, ok := s.trustedKeyMap[issuerID]; ok && len(entries) > 0 {
 		for i := range entries {
 			e := &entries[i]
-			if !e.isActive(now) {
+			if checkTime && !e.isActive(now) {
 				inactiveEntry = e
 				continue
 			}
@@ -2055,7 +2116,7 @@ func (s *Server) resolveOperatorKeyLocked(issuerID string) (string, bool) {
 			}
 		}
 	}
-	if inactiveEntry != nil {
+	if checkTime && inactiveEntry != nil {
 		if last := s.lastOpExpErr.Load(); (last == 0 || now-last >= operatorExpiryErrInterval) && s.lastOpExpErr.CompareAndSwap(last, now) {
 			if inactiveEntry.expires > 0 && now >= inactiveEntry.expires {
 				s.Errorf("Trusted operator %q JWT expired at %s; reload a renewed operator JWT to recover",
@@ -2073,6 +2134,12 @@ func (s *Server) resolveOperatorKey(issuerID string) (string, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.resolveOperatorKeyLocked(issuerID)
+}
+
+func (s *Server) resolveOperatorKeyIgnoringExpiry(issuerID string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.resolveOperatorKeyWithTimeCheckLocked(issuerID, false)
 }
 
 func (s *Server) addTrustedKeyEntryLocked(pubKey, opSubject string, opSubjAlg nkeys.Alg, opJWTAlg string, notBefore, expires int64) {
@@ -2117,6 +2184,20 @@ func (s *Server) isTrustedIssuer(issuer string) bool {
 		return true
 	}
 	_, ok := s.resolveOperatorKeyLocked(issuer)
+	return ok
+}
+
+// isTrustedIssuerIgnoringExpiry checks that the issuer is a configured trusted
+// operator key permitted by allowed_algorithms, without failing solely because
+// the operator JWT expired in flight. Used for preserving already-loaded
+// accounts and existing live connections across unrelated config reloads.
+func (s *Server) isTrustedIssuerIgnoringExpiry(issuer string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.trustedKeys == nil && issuer == _EMPTY_ {
+		return true
+	}
+	_, ok := s.resolveOperatorKeyWithTimeCheckLocked(issuer, false)
 	return ok
 }
 
