@@ -1305,13 +1305,11 @@ func (c *client) overMaxControlLineLimit(arg []byte, mcl int32) error {
 // allow 1 MiB pre-auth frames); they use max(mcl*16, mccl).
 func (c *client) overMaxConnectLineLimit(arg []byte, mcl, mccl int32) error {
 	if mccl <= 0 {
-		mccl = max(MAX_CONNECT_LINE_SIZE, mcl)
+		mccl = mcl
 	}
 	effective := int64(mccl)
 	if c.kind != CLIENT {
-		if nonClient := int64(mcl) * 16; nonClient > effective {
-			effective = nonClient
-		}
+		effective = max(effective, int64(mcl)*16)
 	}
 	if int64(len(arg)) > effective {
 		err := NewErrorCtx(ErrMaxControlLine, "State %d, max_connect_line %d, Buffer len %d (snip: %s...)",

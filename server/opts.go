@@ -6321,7 +6321,11 @@ func setBaselineOptions(opts *Options) {
 		opts.MaxControlLine = MAX_CONTROL_LINE_SIZE
 	}
 	if opts.MaxConnectLine <= 0 {
-		opts.MaxConnectLine = max(MAX_CONNECT_LINE_SIZE, opts.MaxControlLine)
+		if opts.MaxControlLine >= MAX_CONTROL_LINE_SIZE && optsNeedsLargeConnectLine(opts) {
+			opts.MaxConnectLine = max(MAX_CONNECT_LINE_SIZE, opts.MaxControlLine)
+		} else {
+			opts.MaxConnectLine = opts.MaxControlLine
+		}
 	}
 	if opts.MaxPayload == 0 {
 		opts.MaxPayload = MAX_PAYLOAD_SIZE
@@ -6397,6 +6401,42 @@ func setBaselineOptions(opts *Options) {
 	if opts.JetStreamLimits.DefaultMaxConsumers == 0 {
 		opts.JetStreamLimits.DefaultMaxConsumers = JSDefaultMaxConsumersPerStream
 	}
+}
+
+// optsNeedsLargeConnectLine reports whether the server configuration uses
+// operator mode, auth callout, or any post-quantum NKey/XKey/algorithm that
+// requires larger CONNECT frames than the classical 4 KiB control-line default.
+func optsNeedsLargeConnectLine(opts *Options) bool {
+	if opts == nil {
+		return false
+	}
+	if len(opts.TrustedOperators) > 0 || len(opts.TrustedKeys) > 0 {
+		return true
+	}
+	if opts.AuthCallout != nil {
+		return true
+	}
+	for _, alg := range opts.AllowedAlgorithms {
+		if sa, ok := lookupSupportedAlgorithm(alg); ok && sa.nkeyAlg.IsPostQuantum() {
+			return true
+		}
+	}
+	for _, nk := range opts.Nkeys {
+		if nk != nil && nkeys.Algorithm(nk.Nkey).IsPostQuantum() {
+			return true
+		}
+	}
+	if opts.LeafNode.Nkey != _EMPTY_ && nkeys.Algorithm(opts.LeafNode.Nkey).IsPostQuantum() {
+		return true
+	}
+	if opts.Proxies != nil {
+		for _, p := range opts.Proxies.Trusted {
+			if p != nil && nkeys.Algorithm(p.Key).IsPostQuantum() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func getDefaultAuthTimeout(tls *tls.Config, tlsTimeout float64) float64 {

@@ -767,7 +767,11 @@ func (c *client) initClient() {
 	}
 	c.mccl = int32(opts.MaxConnectLine)
 	if c.mccl <= 0 {
-		c.mccl = max(MAX_CONNECT_LINE_SIZE, c.mcl)
+		if c.mcl >= MAX_CONTROL_LINE_SIZE && optsNeedsLargeConnectLine(opts) {
+			c.mccl = max(MAX_CONNECT_LINE_SIZE, c.mcl)
+		} else {
+			c.mccl = c.mcl
+		}
 	}
 
 	c.subs = make(map[string]*subscription)
