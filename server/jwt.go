@@ -239,10 +239,7 @@ func firstBlockingValidationIssue(vr *jwt.ValidationResults, includeTimeChecks b
 	return nil
 }
 
-// validateTrustedOperators will check that we do not have conflicts with
-// assigned trusted keys and trusted operators. If operators are defined we
-// will expand the trusted keys in options.
-func validateTrustedOperators(o *Options) error {
+func validateTrustedOperatorsWithTimeCheck(o *Options, checkTime bool) error {
 	if len(o.TrustedOperators) == 0 {
 		// if we have no operator, default sentinel shouldn't be set
 		if o.DefaultSentinel != _EMPTY_ {
@@ -334,7 +331,7 @@ func validateTrustedOperators(o *Options) error {
 		opCopy.OperatorServiceURLs = nil
 		vr := jwt.CreateValidationResults()
 		opCopy.Validate(vr)
-		if issue := firstBlockingValidationIssue(vr, true); issue != nil {
+		if issue := firstBlockingValidationIssue(vr, checkTime); issue != nil {
 			return fmt.Errorf("operator %s is not valid: %v", opc.Subject, issue)
 		}
 		if _, ok := allowedKeyAlgs[nkeys.Algorithm(opc.Issuer)]; !ok {

@@ -2086,7 +2086,13 @@ func checkReloadOptions(s *Server, curOpts, newOpts *Options) ([]option, error) 
 	// effects of calling validateOptions(), in that some default values
 	// may be set, etc... but that should be ok since the current options
 	// went through the same process on startup/previous reload.
-	if err := validateOptions(newOpts); err != nil {
+	// Allow unrelated reloads (e.g. TLS cert rotation) to proceed when the
+	// trusted operators themselves are unchanged, even if an operator is expired.
+	checkOperatorTime := true
+	if curOpts != nil && len(curOpts.TrustedOperators) > 0 && reflect.DeepEqual(curOpts.TrustedOperators, newOpts.TrustedOperators) {
+		checkOperatorTime = false
+	}
+	if err := validateOptionsWithOperatorTimeCheck(newOpts, checkOperatorTime); err != nil {
 		return nil, err
 	}
 	if err := validateResolverPreloadsForOpts(newOpts); err != nil {

@@ -9167,6 +9167,65 @@ func TestReloadPQ2SanjayAuditRegressions(t *testing.T) {
 	_ = now
 }
 
+func TestReloadTrustedOperatorUpdatesVarzAndAllowsUnrelatedReloadWhenExpired(t *testing.T) {
+	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+
+	// 1. Short-lived operator (expires in 2s).
+	ocExp := jwt.NewOperatorClaims(opPub)
+	ocExp.Name = "OP-SHORT"
+	ocExp.Expires = time.Now().Add(2 * time.Second).Unix()
+	opExpJWT, err := ocExp.Encode(opKP)
+	require_NoError(t, err)
+
+	opFile := filepath.Join(t.TempDir(), "op.jwt")
+	require_NoError(t, os.WriteFile(opFile, []byte(opExpJWT), 0600))
+	conf := filepath.Join(t.TempDir(), "srv.conf")
+	writeConf := func(port int, maxPayload int) {
+		cfg := fmt.Sprintf(`
+			port: %d
+			max_payload: %d
+			operator: %q
+			resolver: MEMORY
+		`, port, maxPayload, opFile)
+		require_NoError(t, os.WriteFile(conf, []byte(cfg), 0600))
+	}
+	writeConf(-1, 1024*1024)
+
+	s, opts := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	// Wait until operator is expired.
+	checkFor(t, 5*time.Second, 100*time.Millisecond, func() error {
+		if time.Now().UTC().Unix() < ocExp.Expires {
+			return fmt.Errorf("waiting for operator expiry")
+		}
+		return nil
+	})
+
+	// Unrelated reload (changing max_payload) with the unchanged expired operator must SUCCEED.
+	writeConf(opts.Port, 2*1024*1024)
+	require_NoError(t, s.Reload())
+	require_Equal(t, s.getOpts().MaxPayload, int32(2*1024*1024))
+
+	// Renew operator with a new JWT and verify /varz reflects the updated operator JWT & claim.
+	ocRenew := jwt.NewOperatorClaims(opPub)
+	ocRenew.Name = "OP-RENEWED"
+	ocRenew.Expires = time.Now().Add(time.Hour).Unix()
+	opRenewJWT, err := ocRenew.Encode(opKP)
+	require_NoError(t, err)
+	require_NoError(t, os.WriteFile(opFile, []byte(opRenewJWT), 0600))
+	require_NoError(t, s.Reload())
+
+	v, err := s.Varz(nil)
+	require_NoError(t, err)
+	require_Len(t, len(v.TrustedOperatorsJwt), 1)
+	require_Equal(t, v.TrustedOperatorsJwt[0], opRenewJWT)
+	require_Len(t, len(v.TrustedOperatorsClaim), 1)
+	require_Equal(t, v.TrustedOperatorsClaim[0].Name, "OP-RENEWED")
+}
+
 func TestReloadDirResolverFetchTimeoutRejectedAndProcessConfigFileClosesOnError(t *testing.T) {
 	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	require_NoError(t, err)
