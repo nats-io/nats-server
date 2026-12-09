@@ -2050,20 +2050,13 @@ func (s *Server) resolveOperatorKeyLocked(issuerID string) (string, bool) {
 		}
 	}
 	if inactiveEntry != nil {
-		for {
-			last := s.lastOpExpErr.Load()
-			if last > 0 && now-last < operatorExpiryErrInterval {
-				break
-			}
-			if s.lastOpExpErr.CompareAndSwap(last, now) {
-				if inactiveEntry.expires > 0 && now >= inactiveEntry.expires {
-					s.Errorf("Trusted operator %q JWT expired at %s; reload a renewed operator JWT to recover",
-						inactiveEntry.opSubject, time.Unix(inactiveEntry.expires, 0).UTC().Format(time.RFC3339))
-				} else if inactiveEntry.notBefore > 0 && inactiveEntry.notBefore > now {
-					s.Errorf("Trusted operator %q JWT is not valid before %s",
-						inactiveEntry.opSubject, time.Unix(inactiveEntry.notBefore, 0).UTC().Format(time.RFC3339))
-				}
-				break
+		if last := s.lastOpExpErr.Load(); (last == 0 || now-last >= operatorExpiryErrInterval) && s.lastOpExpErr.CompareAndSwap(last, now) {
+			if inactiveEntry.expires > 0 && now >= inactiveEntry.expires {
+				s.Errorf("Trusted operator %q JWT expired at %s; reload a renewed operator JWT to recover",
+					inactiveEntry.opSubject, time.Unix(inactiveEntry.expires, 0).UTC().Format(time.RFC3339))
+			} else if inactiveEntry.notBefore > 0 && inactiveEntry.notBefore > now {
+				s.Errorf("Trusted operator %q JWT is not valid before %s",
+					inactiveEntry.opSubject, time.Unix(inactiveEntry.notBefore, 0).UTC().Format(time.RFC3339))
 			}
 		}
 	}
@@ -2146,10 +2139,6 @@ func (s *Server) processTrustedKeys() bool {
 					if ut, err := jwt.ParseUnverified(rawJWT); err == nil {
 						opJWTAlg = ut.Algorithm()
 					}
-				}
-				if claim.Expires > 0 {
-					s.Warnf("Trusted operator %q (%s) has an expiration at %s; renew and reload before expiry to avoid authentication outage",
-						claim.Name, claim.Subject, time.Unix(claim.Expires, 0).UTC().Format(time.RFC3339))
 				}
 				if !claim.StrictSigningKeyUsage {
 					pub := claim.SubjectPublicKey()
@@ -2904,6 +2893,8 @@ func (s *Server) Start() {
 			s.Noticef("  Expires : Never")
 		default:
 			s.Noticef("  Expires : %v", time.Unix(opc.Expires, 0))
+			s.Warnf("Trusted operator %q (%s) has an expiration at %s; renew and reload before expiry to avoid authentication outage",
+				opc.Name, opc.Subject, time.Unix(opc.Expires, 0).UTC().Format(time.RFC3339))
 		}
 	}
 	if hasOperators && opts.SystemAccount == _EMPTY_ {

@@ -863,7 +863,14 @@ func (t *trustedOperatorsOption) Apply(server *Server) {
 		return
 	}
 	server.lastOpExpErr.Store(0)
+	opts := server.getOpts()
 	server.mu.Unlock()
+	for _, claim := range opts.TrustedOperators {
+		if claim.Expires > 0 {
+			server.Warnf("Trusted operator %q (%s) has an expiration at %s; renew and reload before expiry to avoid authentication outage",
+				claim.Name, claim.Subject, time.Unix(claim.Expires, 0).UTC().Format(time.RFC3339))
+		}
+	}
 	server.Noticef("Reloaded: trusted operators")
 }
 
