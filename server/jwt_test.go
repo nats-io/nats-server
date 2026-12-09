@@ -10641,3 +10641,18 @@ func TestJWTActivationNegativeSignerChecks(t *testing.T) {
 		})
 	}
 }
+
+func TestJWTTrustedEmptySliceNotOperatorMode(t *testing.T) {
+	conf := createConfFile(t, []byte(`
+		port: -1
+		trusted: []
+	`))
+	defer removeFile(t, conf)
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	require_False(t, s.isOperatorMode())
+	nc, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+	require_NoError(t, err)
+	nc.Close()
+}

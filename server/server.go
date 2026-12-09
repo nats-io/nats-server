@@ -2125,7 +2125,7 @@ func (s *Server) processTrustedKeys() bool {
 	opts := s.getOpts()
 	if trustedKeys != _EMPTY_ && !s.initStampedTrustedKeys() {
 		return false
-	} else if opts.TrustedKeys != nil || len(opts.TrustedOperators) > 0 {
+	} else if len(opts.TrustedKeys) > 0 || len(opts.TrustedOperators) > 0 {
 		for _, key := range opts.TrustedKeys {
 			if !nkeys.IsValidPublicOperatorKey(key) {
 				return false
