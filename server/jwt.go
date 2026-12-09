@@ -163,21 +163,11 @@ func ReadOperatorJWT(jwtfile string) (*jwt.OperatorClaims, error) {
 }
 
 func readOperatorJWT(jwtfile string) (string, *jwt.OperatorClaims, error) {
-	opJWT, _, claim, err := readOperatorOrRotationJWT(jwtfile)
-	return opJWT, claim, err
-}
-
-// readOperatorOrRotationJWT reads either a standalone OperatorClaims JWT or an
-// off-runtime operator RotationClaims JWT (used for SIGHUP operator rotation).
-// When a RotationClaims JWT is provided, it returns the embedded OperatorClaims
-// raw JWT as opJWT, the outer RotationClaims JWT as rotJWT, and the decoded
-// embedded *jwt.OperatorClaims.
-func readOperatorOrRotationJWT(jwtfile string) (string, string, *jwt.OperatorClaims, error) {
 	contents, err := os.ReadFile(jwtfile)
 	if err != nil {
 		// Check to see if the JWT has been inlined.
 		if !strings.HasPrefix(jwtfile, jwtPrefix) {
-			return "", "", nil, err
+			return "", nil, err
 		}
 		// We may have an inline jwt here.
 		contents = []byte(jwtfile)
@@ -186,35 +176,13 @@ func readOperatorOrRotationJWT(jwtfile string) (string, string, *jwt.OperatorCla
 
 	theJWT, err := jwt.ParseDecoratedJWT(contents)
 	if err != nil {
-		return "", "", nil, err
+		return "", nil, err
 	}
-	ut, err := jwt.ParseUnverified(theJWT)
+	opc, err := jwt.DecodeOperatorClaims(theJWT)
 	if err != nil {
-		return "", "", nil, err
+		return "", nil, err
 	}
-	switch ut.Type() {
-	case jwt.OperatorClaim:
-		opc, err := jwt.DecodeOperatorClaims(theJWT)
-		if err != nil {
-			return "", "", nil, err
-		}
-		return theJWT, "", opc, nil
-	case jwt.RotationClaim:
-		rc, err := jwt.DecodeRotationClaims(theJWT)
-		if err != nil {
-			return "", "", nil, err
-		}
-		if rc.OperatorJWT == _EMPTY_ || rc.AccountJWT != _EMPTY_ {
-			return "", "", nil, errors.New("rotation JWT does not contain an operator JWT")
-		}
-		opc, err := jwt.DecodeOperatorClaims(rc.OperatorJWT)
-		if err != nil {
-			return "", "", nil, fmt.Errorf("invalid embedded operator JWT in rotation request: %w", err)
-		}
-		return rc.OperatorJWT, theJWT, opc, nil
-	default:
-		return "", "", nil, fmt.Errorf("expected operator or rotation JWT, got %q", ut.Type())
-	}
+	return theJWT, opc, nil
 }
 
 // Just wipe slice with 'x', for clearing contents of nkey seed file.

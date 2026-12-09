@@ -850,7 +850,6 @@ func (s *Server) revalidateAllTokenImports() {
 
 type trustedOperatorsOption struct {
 	noopOption
-	rotated bool
 }
 
 func (t *trustedOperatorsOption) Apply(server *Server) {
@@ -862,11 +861,7 @@ func (t *trustedOperatorsOption) Apply(server *Server) {
 	}
 	server.lastOpExpErr.Store(0)
 	server.mu.Unlock()
-	if t.rotated {
-		server.Noticef("Reloaded: rotated trusted operator via verified RotationClaims")
-	} else {
-		server.Noticef("Reloaded: trusted operators")
-	}
+	server.Noticef("Reloaded: trusted operators")
 }
 
 // enforceTrustedOperatorsAfterReload refreshes loaded accounts (strictness changes,
@@ -962,43 +957,28 @@ func findOperatorRawJWT(opts *Options, subject string) string {
 	return _EMPTY_
 }
 
-func findOperatorRotationJWT(opts *Options, oldSubject string) string {
-	if opts == nil || oldSubject == _EMPTY_ {
-		return _EMPTY_
-	}
-	for _, rot := range opts.operatorRotationJWT {
-		if rot == _EMPTY_ {
-			continue
-		}
-		if ut, err := jwt.ParseUnverified(rot); err == nil && ut.Type() == jwt.RotationClaim && ut.Subject() == oldSubject {
-			return rot
-		}
-	}
-	return _EMPTY_
-}
-
 // validateTrustedOperatorsReload checks whether a TrustedOperators reload from
-// oldOpts to newOpts is allowed. Same-subject updates require identical SystemAccount.
-// Subject changes (O_old -> O_new) are allowed iff proven by a valid RotationClaims
-// JWT verified via jwt.VerifyOperatorRotation against the active raw operator JWT.
-func validateTrustedOperatorsReload(oldOpts, newOpts *Options) (rotated bool, err error) {
+// oldOpts to newOpts is allowed. Same-subject updates require identical
+// SystemAccount and a valid self-signed JWT verified against the active
+// operator's public key; changing operator subjects requires a restart.
+func validateTrustedOperatorsReload(oldOpts, newOpts *Options) error {
 	oldOps := oldOpts.TrustedOperators
 	newOps := newOpts.TrustedOperators
 	if len(oldOps) == 0 || len(oldOps) != len(newOps) {
-		return false, errors.New("operator count changed")
+		return errors.New("operator count changed")
 	}
 
 	oldSeen := make(map[string]struct{}, len(oldOps))
 	for _, op := range oldOps {
 		if _, dup := oldSeen[op.Subject]; dup {
-			return false, fmt.Errorf("duplicate operator subject %q in current config", op.Subject)
+			return fmt.Errorf("duplicate operator subject %q in current config", op.Subject)
 		}
 		oldSeen[op.Subject] = struct{}{}
 	}
 	newBySubj := make(map[string]*jwt.OperatorClaims, len(newOps))
 	for _, op := range newOps {
 		if _, dup := newBySubj[op.Subject]; dup {
-			return false, fmt.Errorf("duplicate operator subject %q in new config", op.Subject)
+			return fmt.Errorf("duplicate operator subject %q in new config", op.Subject)
 		}
 		newBySubj[op.Subject] = op
 	}
@@ -1008,83 +988,46 @@ func validateTrustedOperatorsReload(oldOpts, newOpts *Options) (rotated bool, er
 		verifyOpts = []jwt.VerifyOption{jwt.WithAllowedAlgorithms(newOpts.AllowedAlgorithms...)}
 	}
 
-	var unmatchedOld []*jwt.OperatorClaims
 	matchedNew := make(map[string]struct{}, len(newOps))
 	for _, oldOp := range oldOps {
-		if newOp, ok := newBySubj[oldOp.Subject]; ok {
-			if canonicalKeyID(oldOp.SystemAccount) != canonicalKeyID(newOp.SystemAccount) {
-				return false, fmt.Errorf("system_account changed for operator %q", oldOp.Subject)
-			}
-			if !newOp.IsSelfSigned() {
-				return false, fmt.Errorf("updated operator %q must be self-signed", newOp.Subject)
-			}
-			// Verify any changed same-subject operator directly against the active operator's public key.
-			if !reflect.DeepEqual(oldOp, newOp) {
-				oldPub := oldOp.SubjectPublicKey()
-				if oldPub == _EMPTY_ {
-					return false, fmt.Errorf("missing active operator public key for %q", oldOp.Subject)
-				}
-				if newOp.SubjectPublicKey() != oldPub {
-					return false, fmt.Errorf("operator public key changed for %q without rotation", oldOp.Subject)
-				}
-				newRaw := findOperatorRawJWT(newOpts, newOp.Subject)
-				if newRaw == _EMPTY_ {
-					return false, fmt.Errorf("missing raw operator JWT for updated operator %q", newOp.Subject)
-				}
-				decoded, verr := jwt.DecodeWithKey(newRaw, oldPub, verifyOpts...)
-				if verr != nil {
-					return false, fmt.Errorf("updated operator %q failed verification against active key: %w", newOp.Subject, verr)
-				}
-				decodedOp, ok := decoded.(*jwt.OperatorClaims)
-				if !ok || !reflect.DeepEqual(decodedOp, newOp) {
-					return false, fmt.Errorf("updated operator %q claims do not match verified JWT", newOp.Subject)
-				}
-			}
-			matchedNew[newOp.Subject] = struct{}{}
-		} else {
-			unmatchedOld = append(unmatchedOld, oldOp)
-		}
-	}
-	if len(unmatchedOld) == 0 {
-		if len(matchedNew) != len(newOps) {
-			return false, errors.New("unmatched operators in new config")
-		}
-		return false, nil
-	}
-
-	now := time.Now().UTC()
-	for _, oldOp := range unmatchedOld {
-		oldRaw := findOperatorRawJWT(oldOpts, oldOp.Subject)
-		if oldRaw == _EMPTY_ {
-			return false, fmt.Errorf("missing active operator JWT for %q", oldOp.Subject)
-		}
-		rotJWT := findOperatorRotationJWT(newOpts, oldOp.Subject)
-		if rotJWT == _EMPTY_ {
-			return false, fmt.Errorf("operator subject change from %q requires a verified RotationClaims JWT", oldOp.Subject)
-		}
-		verifiedOp, rc, err := jwt.VerifyOperatorRotation(oldRaw, rotJWT, now, verifyOpts...)
-		if err != nil {
-			return false, fmt.Errorf("operator rotation verification failed for %q: %w", oldOp.Subject, err)
-		}
-		newOp, ok := newBySubj[verifiedOp.Subject]
+		newOp, ok := newBySubj[oldOp.Subject]
 		if !ok {
-			return false, fmt.Errorf("verified rotated operator %q not present in new config", verifiedOp.Subject)
-		}
-		if findOperatorRawJWT(newOpts, verifiedOp.Subject) != rc.OperatorJWT || !reflect.DeepEqual(newOp, verifiedOp) {
-			return false, fmt.Errorf("rotated operator %q claims do not match verified RotationClaims", verifiedOp.Subject)
-		}
-		if _, dup := matchedNew[newOp.Subject]; dup {
-			return false, fmt.Errorf("duplicate rotated operator target %q", newOp.Subject)
+			return fmt.Errorf("operator subject change from %q requires a server restart", oldOp.Subject)
 		}
 		if canonicalKeyID(oldOp.SystemAccount) != canonicalKeyID(newOp.SystemAccount) {
-			return false, fmt.Errorf("operator rotation cannot change system_account")
+			return fmt.Errorf("system_account changed for operator %q", oldOp.Subject)
+		}
+		if !newOp.IsSelfSigned() {
+			return fmt.Errorf("updated operator %q must be self-signed", newOp.Subject)
+		}
+		// Verify any changed same-subject operator directly against the active operator's public key.
+		if !reflect.DeepEqual(oldOp, newOp) {
+			oldPub := oldOp.SubjectPublicKey()
+			if oldPub == _EMPTY_ {
+				return fmt.Errorf("missing active operator public key for %q", oldOp.Subject)
+			}
+			if newOp.SubjectPublicKey() != oldPub {
+				return fmt.Errorf("operator public key changed for %q", oldOp.Subject)
+			}
+			newRaw := findOperatorRawJWT(newOpts, newOp.Subject)
+			if newRaw == _EMPTY_ {
+				return fmt.Errorf("missing raw operator JWT for updated operator %q", newOp.Subject)
+			}
+			decoded, verr := jwt.DecodeWithKey(newRaw, oldPub, verifyOpts...)
+			if verr != nil {
+				return fmt.Errorf("updated operator %q failed verification against active key: %w", newOp.Subject, verr)
+			}
+			decodedOp, ok := decoded.(*jwt.OperatorClaims)
+			if !ok || !reflect.DeepEqual(decodedOp, newOp) {
+				return fmt.Errorf("updated operator %q claims do not match verified JWT", newOp.Subject)
+			}
 		}
 		matchedNew[newOp.Subject] = struct{}{}
 	}
 	if len(matchedNew) != len(newOps) {
-		return false, errors.New("unmatched operators in new config")
+		return errors.New("unmatched operators in new config")
 	}
-	return true, nil
+	return nil
 }
 
 // maxPayloadOption implements the option interface for the `max_payload`
@@ -2355,11 +2298,10 @@ func diffOptions(s *Server, oldOpts, newOpts *Options) ([]option, error) {
 		case "maxconnectline":
 			diffOpts = append(diffOpts, &maxConnectLineOption{newValue: newValue.(int32)})
 		case "trustedoperators":
-			rotated, err := validateTrustedOperatorsReload(oldOpts, newOpts)
-			if err != nil {
+			if err := validateTrustedOperatorsReload(oldOpts, newOpts); err != nil {
 				return nil, fmt.Errorf("%w for %s: %v", ErrConfigReloadNotSupported, field.Name, err)
 			}
-			diffOpts = append(diffOpts, &trustedOperatorsOption{rotated: rotated})
+			diffOpts = append(diffOpts, &trustedOperatorsOption{})
 		case "allowedalgorithms":
 			diffOpts = append(diffOpts, &allowedAlgorithmsOption{newValue: newValue.([]string)})
 		case "maxpayload":
