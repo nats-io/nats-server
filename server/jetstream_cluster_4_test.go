@@ -13521,17 +13521,52 @@ func TestJetStreamClusterConsumerAssignmentNormalizedOnApply(t *testing.T) {
 	})
 }
 
-func TestJetStreamClusterProcessStreamConsumersParallelIsolatesBlockedStream(t *testing.T) {
-	const streams, perStream = 9, 3
-	updates := make(map[string]map[string]*consumerAssignment, streams)
-	for i := range streams {
+func TestJetStreamClusterProcessRecoveredConsumersNoStarvationAndShutdown(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	sjs := s.getJetStream()
+	acc := s.GlobalAccount()
+
+	// Exceed the previous 64-worker pool cap to verify blocked streams cannot starve unblocked ones.
+	const blockedStreams, unblockedStreams, perStream = 65, 5, 3
+	const totalLocal = blockedStreams + unblockedStreams
+	for i := range totalLocal {
+		_, err := acc.addStream(&StreamConfig{
+			Name:     fmt.Sprintf("S%d", i),
+			Subjects: []string{fmt.Sprintf("s%d", i)},
+			Storage:  MemoryStorage,
+		})
+		require_NoError(t, err)
+	}
+
+	ru := &recoveryUpdates{
+		removeConsumers: make(map[string]map[string]*consumerAssignment),
+		updateConsumers: make(map[string]map[string]*consumerAssignment),
+	}
+	ci := &ClientInfo{Account: globalAccountName}
+	for i := range totalLocal {
 		stream := fmt.Sprintf("S%d", i)
-		cas := make(map[string]*consumerAssignment, perStream)
 		for j := range perStream {
-			name := fmt.Sprintf("C%d", j)
-			cas[name] = &consumerAssignment{Stream: stream, Name: name}
+			ru.addOrUpdateConsumer(&consumerAssignment{
+				Client: ci,
+				Stream: stream,
+				Name:   fmt.Sprintf("C%d", j),
+			})
 		}
-		updates[stream] = cas
+	}
+	// Remote stream (not hosted locally) should run inline without blocking.
+	ru.addOrUpdateConsumer(&consumerAssignment{Client: ci, Stream: "REMOTE", Name: "CR"})
+	// Staged add followed by remove should prune the empty stream bucket.
+	removedCA := &consumerAssignment{Client: ci, Stream: "REMOVED", Name: "C0", Created: time.Now().UTC()}
+	ru.addOrUpdateConsumer(removedCA)
+	ru.removeConsumer(removedCA, nil)
+	_, hasEmptyBucket := ru.updateConsumers[removedCA.streamRecoveryKey()]
+	require_False(t, hasEmptyBucket)
+
+	blockedSet := make(map[string]struct{}, blockedStreams)
+	for i := range blockedStreams {
+		blockedSet[fmt.Sprintf("S%d", i)] = struct{}{}
 	}
 
 	release := make(chan struct{})
@@ -13545,8 +13580,7 @@ func TestJetStreamClusterProcessStreamConsumersParallelIsolatesBlockedStream(t *
 			t.Errorf("Consumers of stream %q processed concurrently", ca.Stream)
 		}
 		mu.Unlock()
-		// The first stream stays blocked, like it would on its stream lock.
-		if ca.Stream == "S0" {
+		if _, isBlocked := blockedSet[ca.Stream]; isBlocked {
 			<-release
 		}
 		mu.Lock()
@@ -13555,38 +13589,52 @@ func TestJetStreamClusterProcessStreamConsumersParallelIsolatesBlockedStream(t *
 		mu.Unlock()
 	}
 
-	finished := make(chan struct{})
+	finished := make(chan bool, 1)
 	go func() {
-		processStreamConsumersParallel(updates, 4, fn)
-		close(finished)
+		finished <- sjs.processRecoveredConsumers(ru.updateConsumers, nil, nil, fn)
 	}()
 
-	// All other streams must complete while the first is blocked.
 	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
 		mu.Lock()
 		defer mu.Unlock()
-		for i := 1; i < streams; i++ {
+		if done["REMOTE"] != 1 {
+			return fmt.Errorf("remote stream processed %d of 1", done["REMOTE"])
+		}
+		for i := blockedStreams; i < totalLocal; i++ {
 			if stream := fmt.Sprintf("S%d", i); done[stream] != perStream {
 				return fmt.Errorf("stream %q processed %d of %d", stream, done[stream], perStream)
 			}
 		}
 		return nil
 	})
-	select {
-	case <-finished:
-		t.Fatal("Returned before the blocked stream was processed")
-	default:
-	}
+	require_NoChanRead(t, finished, 50*time.Millisecond)
 
 	close(release)
-	select {
-	case <-finished:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Did not return after the blocked stream was released")
-	}
+	require_True(t, require_ChanRead(t, finished, 5*time.Second))
 	mu.Lock()
-	defer mu.Unlock()
-	require_Equal(t, done["S0"], perStream)
+	for i := range blockedStreams {
+		require_Equal(t, done[fmt.Sprintf("S%d", i)], perStream)
+	}
+	mu.Unlock()
+
+	// Closing qch must unblock processRecoveredConsumers without waiting on a stuck stream.
+	qch := make(chan struct{})
+	stuck := make(chan struct{})
+	entered := make(chan struct{})
+	single := map[string]map[string]*consumerAssignment{
+		"S0": {"C0": {Client: ci, Stream: "S0", Name: "C0"}},
+	}
+	shutdownFinished := make(chan bool, 1)
+	go func() {
+		shutdownFinished <- sjs.processRecoveredConsumers(single, qch, nil, func(_ *consumerAssignment) {
+			close(entered)
+			<-stuck
+		})
+	}()
+	require_ChanRead(t, entered, 5*time.Second)
+	close(qch)
+	require_False(t, require_ChanRead(t, shutdownFinished, 5*time.Second))
+	close(stuck)
 }
 
 func TestJetStreamClusterMetaRecoveryConsumersNotBlockedByStreamLock(t *testing.T) {
@@ -13596,7 +13644,7 @@ func TestJetStreamClusterMetaRecoveryConsumersNotBlockedByStreamLock(t *testing.
 	nc, js := jsClientConnect(t, c.randomServer())
 	defer nc.Close()
 
-	const streams = 5
+	const streams, perStream = 5, 2
 	for i := range streams {
 		_, err := js.AddStream(&nats.StreamConfig{
 			Name:     fmt.Sprintf("S%d", i),
@@ -13613,30 +13661,36 @@ func TestJetStreamClusterMetaRecoveryConsumersNotBlockedByStreamLock(t *testing.
 	ourID := sjs.cluster.meta.ID()
 	sjs.mu.RUnlock()
 
-	// Stage a new R1 consumer on this server for every stream, as meta recovery would.
 	updates := make(map[string]map[string]*consumerAssignment, streams)
 	for i := range streams {
 		stream := fmt.Sprintf("S%d", i)
-		sa := sjs.streamAssignment(globalAccountName, stream)
-		require_NotNil(t, sa)
 		sjs.mu.RLock()
-		client := sa.Client
+		sa := sjs.streamAssignment(globalAccountName, stream)
+		var client *ClientInfo
+		if sa != nil {
+			client = sa.Client
+		}
 		sjs.mu.RUnlock()
-		name := fmt.Sprintf("C%d", i)
-		updates[stream] = map[string]*consumerAssignment{name: {
-			Client:  client,
-			Created: time.Now().UTC(),
-			Name:    name,
-			Stream:  stream,
-			Config:  &ConsumerConfig{Durable: name, AckPolicy: AckExplicit},
-			Group:   &raftGroup{Name: fmt.Sprintf("C-TEST-%d", i), Peers: []string{ourID}, Storage: FileStorage},
-		}}
+		require_NotNil(t, sa)
+
+		cas := make(map[string]*consumerAssignment, perStream)
+		for j := range perStream {
+			name := fmt.Sprintf("C%d_%d", i, j)
+			cas[name] = &consumerAssignment{
+				Client:  client,
+				Created: time.Now().UTC(),
+				Name:    name,
+				Stream:  stream,
+				Config:  &ConsumerConfig{Durable: name, AckPolicy: AckExplicit},
+				Group:   &raftGroup{Name: fmt.Sprintf("C-TEST-%d-%d", i, j), Peers: []string{ourID}, Storage: FileStorage},
+			}
+		}
+		updates[stream] = cas
 	}
 
 	sjs.setMetaRecovering()
 	defer sjs.clearMetaRecovering()
 
-	// Hold the first stream's lock, like a stream that is applying entries to catch up.
 	blocked, err := acc.lookupStream("S0")
 	require_NoError(t, err)
 	blocked.mu.Lock()
@@ -13647,37 +13701,63 @@ func TestJetStreamClusterMetaRecoveryConsumersNotBlockedByStreamLock(t *testing.
 		}
 	}()
 
-	finished := make(chan struct{})
+	finished := make(chan bool, 1)
 	go func() {
-		sjs.processRecoveredConsumerAssignments(updates)
-		close(finished)
+		finished <- sjs.processRecoveredConsumers(updates, nil, nil, sjs.processConsumerAssignment)
 	}()
 
-	// The consumers of the other streams must not wait for the blocked stream.
 	checkFor(t, 5*time.Second, 20*time.Millisecond, func() error {
 		for i := 1; i < streams; i++ {
 			mset, err := acc.lookupStream(fmt.Sprintf("S%d", i))
 			if err != nil {
 				return err
 			}
-			if mset.lookupConsumer(fmt.Sprintf("C%d", i)) == nil {
-				return fmt.Errorf("consumer C%d not created yet", i)
+			for j := range perStream {
+				if mset.lookupConsumer(fmt.Sprintf("C%d_%d", i, j)) == nil {
+					return fmt.Errorf("consumer C%d_%d not created yet", i, j)
+				}
 			}
 		}
 		return nil
 	})
-	select {
-	case <-finished:
-		t.Fatal("Returned before the blocked stream's consumer was created")
-	default:
-	}
+	require_NoChanRead(t, finished, 50*time.Millisecond)
 
 	blocked.mu.Unlock()
 	unlocked = true
-	select {
-	case <-finished:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Did not return after the stream lock was released")
+	require_True(t, require_ChanRead(t, finished, 5*time.Second))
+	for j := range perStream {
+		require_NotNil(t, blocked.lookupConsumer(fmt.Sprintf("C0_%d", j)))
 	}
-	require_NotNil(t, blocked.lookupConsumer("C0"))
+
+	// Verify consumer removals during recovery are also not blocked by another stream's lock.
+	blocked.mu.Lock()
+	unlocked = false
+
+	removeFinished := make(chan bool, 1)
+	go func() {
+		removeFinished <- sjs.processRecoveredConsumers(updates, nil, nil, sjs.processConsumerRemoval)
+	}()
+
+	checkFor(t, 5*time.Second, 20*time.Millisecond, func() error {
+		for i := 1; i < streams; i++ {
+			mset, err := acc.lookupStream(fmt.Sprintf("S%d", i))
+			if err != nil {
+				return err
+			}
+			for j := range perStream {
+				if mset.lookupConsumer(fmt.Sprintf("C%d_%d", i, j)) != nil {
+					return fmt.Errorf("consumer C%d_%d not removed yet", i, j)
+				}
+			}
+		}
+		return nil
+	})
+	require_NoChanRead(t, removeFinished, 50*time.Millisecond)
+
+	blocked.mu.Unlock()
+	unlocked = true
+	require_True(t, require_ChanRead(t, removeFinished, 5*time.Second))
+	for j := range perStream {
+		require_True(t, blocked.lookupConsumer(fmt.Sprintf("C0_%d", j)) == nil)
+	}
 }

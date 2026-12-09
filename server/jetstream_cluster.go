@@ -2135,7 +2135,12 @@ func (ru *recoveryUpdates) removeConsumer(ca, cur *consumerAssignment) {
 	if _, ok := ru.removeConsumers[skey][key]; !ok {
 		ru.removeConsumers[skey][key] = ca
 	}
-	delete(consumers, key)
+	if consumers != nil {
+		delete(consumers, key)
+		if len(consumers) == 0 {
+			delete(ru.updateConsumers, skey)
+		}
+	}
 }
 
 func (ru *recoveryUpdates) addOrUpdateConsumer(ca *consumerAssignment) {
@@ -2147,45 +2152,129 @@ func (ru *recoveryUpdates) addOrUpdateConsumer(ca *consumerAssignment) {
 	ru.updateConsumers[skey][key] = ca
 }
 
-// processRecoveredConsumerAssignments applies the consumer assignments staged during
-// meta recovery, which are keyed by stream. Creating a consumer needs its stream's lock,
-// which the stream holds while it applies entries to catch up. Processing all consumers
-// serially makes every stream's consumers wait behind the slowest stream to catch up,
-// so instead each stream's consumers are processed serially in their own task.
-// Returns once all have been processed, so no later meta entry is applied before them.
-func (js *jetStream) processRecoveredConsumerAssignments(updates map[string]map[string]*consumerAssignment) {
-	processStreamConsumersParallel(updates, min(64, js.srv.diskIOSemaphore().cap()), js.processConsumerAssignment)
-}
-
-// processStreamConsumersParallel calls fn for every consumer assignment, with the assignments
-// of a single stream processed serially and different streams processed in parallel using
-// up to mp workers (at least GOMAXPROCS). It returns when fn has returned for all of them.
-func processStreamConsumersParallel(updates map[string]map[string]*consumerAssignment, mp int, fn func(ca *consumerAssignment)) {
+// processRecoveredConsumers applies the consumer assignments staged during meta
+// recovery, which are keyed by stream. Creating or removing a consumer needs its
+// stream's lock, which the stream holds while applying entries to catch up.
+// Processing all streams serially makes every stream's consumers wait behind the
+// slowest stream to catch up, so each local stream's consumers are processed
+// serially in their own goroutine while remote streams are processed inline.
+// Returns true once all have been processed, or false if interrupted by shutdown.
+func (js *jetStream) processRecoveredConsumers(
+	updates map[string]map[string]*consumerAssignment,
+	qch, rqch <-chan struct{},
+	fn func(ca *consumerAssignment),
+) bool {
+	if js.isShuttingDown() {
+		return false
+	}
+	s := js.server()
+	if s == nil {
+		return false
+	}
+	select {
+	case <-qch:
+		return false
+	case <-rqch:
+		return false
+	case <-s.quitCh:
+		return false
+	default:
+	}
 	if len(updates) == 0 {
-		return
+		return true
 	}
-	// Not worth spinning up workers for a single stream.
-	if len(updates) == 1 {
-		for _, cas := range updates {
-			for _, ca := range cas {
-				fn(ca)
-			}
-		}
-		return
-	}
-	tq := parallelTaskQueue(mp)
-	defer close(tq)
-	var wg sync.WaitGroup
-	wg.Add(len(updates))
+
+	hasResolver := s.AccountResolver() != nil
+	var remaining atomic.Int64
+	remaining.Store(1)
+	done := make(chan struct{})
+	aborted := false
+
 	for _, cas := range updates {
-		tq <- func() {
-			defer wg.Done()
+		if len(cas) == 0 {
+			continue
+		}
+		if js.isShuttingDown() {
+			aborted = true
+			break
+		}
+
+		// Remote streams have no local stream lock to block on, so process them
+		// inline to avoid goroutine churn in large clusters.
+		var accName, stream string
+		for _, ca := range cas {
+			accName, stream = ca.Client.serviceAccount(), ca.Stream
+			break
+		}
+		var needsGoroutine bool
+		if acc, err := s.LookupAccount(accName); err != nil || acc.IsExpired() {
+			needsGoroutine = hasResolver
+		} else if mset, _ := acc.lookupStream(stream); mset != nil {
+			needsGoroutine = true
+		}
+
+		if !needsGoroutine {
 			for _, ca := range cas {
+				if js.isShuttingDown() {
+					aborted = true
+					break
+				}
 				fn(ca)
 			}
+			if aborted {
+				break
+			}
+			continue
+		}
+
+		remaining.Add(1)
+		started := s.startGoRoutine(func() {
+			defer s.grWG.Done()
+			defer func() {
+				if remaining.Add(-1) == 0 {
+					close(done)
+				}
+			}()
+			for _, ca := range cas {
+				if js.isShuttingDown() {
+					return
+				}
+				fn(ca)
+			}
+		})
+		if !started {
+			remaining.Add(-1)
+			aborted = true
+			break
 		}
 	}
-	wg.Wait()
+
+	if remaining.Add(-1) == 0 {
+		close(done)
+	}
+	if aborted {
+		return false
+	}
+
+	select {
+	case <-qch:
+		return false
+	case <-rqch:
+		return false
+	case <-s.quitCh:
+		return false
+	default:
+	}
+	select {
+	case <-done:
+		return !js.isShuttingDown()
+	case <-qch:
+		return false
+	case <-rqch:
+		return false
+	case <-s.quitCh:
+		return false
+	}
 }
 
 // Called after recovery of the cluster on startup to check for any orphans.
@@ -2538,11 +2627,10 @@ func (js *jetStream) monitorCluster(n RaftNode, qch, stopped chan struct{}) {
 				}
 				if ce == nil {
 					if ru != nil {
-						// Process any removes that are still valid after recovery.
-						for _, cas := range ru.removeConsumers {
-							for _, ca := range cas {
-								js.processConsumerRemoval(ca)
-							}
+						// Process any removes that are still valid after recovery, in parallel across streams.
+						if !js.processRecoveredConsumers(ru.removeConsumers, qch, rqch, js.processConsumerRemoval) {
+							aq.recycle(&ces)
+							return
 						}
 						for _, sa := range ru.removeStreams {
 							js.processStreamRemoval(sa)
@@ -2556,7 +2644,14 @@ func (js *jetStream) monitorCluster(n RaftNode, qch, stopped chan struct{}) {
 							js.processUpdateStreamAssignment(sa)
 						}
 						// Now consumers, in parallel across streams.
-						js.processRecoveredConsumerAssignments(ru.updateConsumers)
+						if !js.processRecoveredConsumers(ru.updateConsumers, qch, rqch, js.processConsumerAssignment) {
+							aq.recycle(&ces)
+							return
+						}
+					}
+					if js.isShuttingDown() {
+						aq.recycle(&ces)
+						return
 					}
 					// Signals we have replayed all of our metadata.
 					wasMetaRecovering := js.isMetaRecovering()
