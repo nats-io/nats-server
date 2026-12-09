@@ -666,6 +666,19 @@ func (store *DirJWTStore) save(publicKey string, theJWT string) error {
 	return err
 }
 
+func (store *DirJWTStore) readFile(path string) ([]byte, error) {
+	rel, err := filepath.Rel(store.directory, path)
+	if err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(store.directory)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return root.ReadFile(rel)
+}
+
 // Assumes the lock is NOT held, and only updates if the jwt is new, or the one on disk is older
 // When changed, invokes jwt changed callback
 func (store *DirJWTStore) saveIfNewer(publicKey string, theJWT string) error {
@@ -692,36 +705,61 @@ func (store *DirJWTStore) saveIfNewer(publicKey string, theJWT string) error {
 	}
 	// Compare under the lock, so a concurrent save or delete can't be overwritten.
 	store.Lock()
-	if _, err := os.Stat(path); err == nil {
-		var newUT, existingUT *jwt.UnverifiedToken
-		if newUT, err = jwt.ParseGenericUnverified(theJWT); err != nil {
+	var verifiedUntrusted []byte
+	for {
+		existing, err := store.readFile(path)
+		if errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		if err != nil {
+			store.Unlock()
+			return err
+		}
+		if string(existing) == theJWT {
+			store.Unlock()
+			return nil
+		}
+		newUT, err := jwt.ParseGenericUnverified(theJWT)
+		if err != nil {
 			store.Unlock()
 			return err
 		}
 		newJWT := newUT.UnverifiedClaims().Claims()
-		if existing, err := os.ReadFile(path); err != nil {
-			store.Unlock()
-			return err
-		} else if existingUT, err = jwt.ParseGenericUnverified(string(existing)); err != nil {
-			// skip if it can't be decoded
-		} else {
+		if existingUT, err := jwt.ParseGenericUnverified(string(existing)); err == nil {
 			existingJWT := existingUT.UnverifiedClaims().Claims()
-			if existingJWT.IssuedAt > newJWT.IssuedAt {
-				store.Unlock()
-				return nil
-			} else if existingJWT.IssuedAt == newJWT.IssuedAt && string(existing) >= theJWT {
-				// Keep the same JWT on all servers, if issued in the same second.
-				// The ID can't decide, it doesn't cover the account claims.
-				store.Unlock()
-				return nil
-			} else if newJWT.Subject != publicKey {
+			if newJWT.Subject != publicKey {
 				store.Unlock()
 				return fmt.Errorf("jwt subject nkey and provided nkey do not match")
-			} else if existingJWT.Subject != newJWT.Subject {
+			}
+			if existingJWT.Subject != newJWT.Subject {
 				store.Unlock()
 				return fmt.Errorf("subject of existing and new jwt do not match")
 			}
+			existingWins := existingJWT.IssuedAt > newJWT.IssuedAt ||
+				(existingJWT.IssuedAt == newJWT.IssuedAt && string(existing) >= theJWT)
+			if existingWins {
+				verifyFn := store.verify
+				if verifyFn == nil {
+					store.Unlock()
+					return nil
+				}
+				if verifiedUntrusted == nil || !bytes.Equal(verifiedUntrusted, existing) {
+					// Verify outside store.Lock() to preserve lock ordering
+					// (verifyFn acquires Server.mu).
+					store.Unlock()
+					_, verr := verifyFn(string(existing))
+					if verr == nil {
+						return nil
+					}
+					verifiedUntrusted = existing
+					store.Lock()
+					continue
+				}
+				// Existing on-disk JWT is untrusted/invalid under current policy;
+				// overwrite it with the verified incoming JWT.
+			}
 		}
+		break
 	}
 	// Don't bring back an account that was deleted after this JWT was issued.
 	if deleted, err := store.isDeleted(path, incomingAC.IssuedAt); err != nil || deleted {
