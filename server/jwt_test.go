@@ -9759,26 +9759,16 @@ func TestJWTPQ2AccountPrincipalStrictAndLiveEviction(t *testing.T) {
 	origJWT, err := origAC.Encode(opEd)
 	require_NoError(t, err)
 
-	// Rotate A_old -> P1 via RotationClaims + ApplyAccountRotation with KeepPreviousSigningKey = true.
-	csr1 := jwt.NewAccountClaims(accOldPub)
-	csr1.PublicKey = accP1Pub
-	csr1JWT, err := csr1.Encode(accP1)
-	require_NoError(t, err)
-
-	rot1 := jwt.NewAccountRotationClaims(accOldPub)
-	rot1.Audience = opPQID
-	rot1.Prev = jwt.TokenDigest(origJWT)
-	rot1.AccountJWT = csr1JWT
-	rot1.KeepPreviousSigningKey = true
-	rot1.Expires = now.Add(10 * time.Minute).Unix()
-	rot1JWT, err := rot1.Encode(accOld)
-	require_NoError(t, err)
-
-	migratedAC, _, err := jwt.ApplyAccountRotation(origJWT, rot1JWT, oc, now)
-	require_NoError(t, err)
-	migratedAC.SigningKeys.Add(accSKPub)
+	// Upgrade A_old -> P1 (keeping immutable sub = A_old and retaining A_old in SigningKeys).
+	migratedAC := jwt.NewAccountClaims(accOldPub)
+	migratedAC.Name = "TENANT"
+	migratedAC.PublicKey = accP1Pub
+	migratedAC.SigningKeys.Add(accOldPub, accSKPub)
 	migratedJWT, err := migratedAC.Encode(opPQ)
 	require_NoError(t, err)
+	_ = origJWT
+	_ = opPQID
+	_ = now
 
 	mr := &MemAccResolver{}
 	require_NoError(t, mr.Store(accOldPub, migratedJWT))
@@ -9866,27 +9856,16 @@ func TestJWTPQ2AccountPrincipalStrictAndLiveEviction(t *testing.T) {
 	}
 	require_Error(t, err)
 
-	// 7. PQ -> PQ rotation (P1 -> P2) via ApplyAccountRotation keeps sub = A_old immutable and SK connected.
-	csr2 := jwt.NewAccountClaims(accOldPub)
-	csr2.PublicKey = accP2Pub
-	csr2JWT, err := csr2.Encode(accP2)
-	require_NoError(t, err)
-	rot2 := jwt.NewAccountRotationClaims(accOldPub)
-	rot2.Audience = opPQID
-	rot2.Prev = jwt.TokenDigest(strictJWT)
-	rot2.AccountJWT = csr2JWT
-	rot2.Expires = now.Add(10 * time.Minute).Unix()
-	rot2JWT, err := rot2.Encode(accP1)
-	require_NoError(t, err)
-	rot2AC, _, err := jwt.ApplyAccountRotation(strictJWT, rot2JWT, oc, now)
-	require_NoError(t, err)
-	rot2FinalJWT, err := rot2AC.Encode(opPQ)
+	// 7. PQ -> PQ principal rollover (P1 -> P2) keeps sub = A_old immutable and SK connected.
+	migratedAC.PublicKey = accP2Pub
+	rot2FinalJWT, err := migratedAC.Encode(opPQ)
 	require_NoError(t, err)
 	require_NoError(t, mr.Store(accOldPub, rot2FinalJWT))
 	require_NoError(t, s.updateAccountWithClaimJWT(acc, rot2FinalJWT))
 	require_Equal(t, acc.Name, accOldPub)
 	require_Equal(t, acc.principalPublicKey(), accP2Pub)
 	require_True(t, ncSK.IsConnected())
+	_ = strictJWT
 }
 
 func TestJWTPQ2ColdSysBootstrapPolicy(t *testing.T) {

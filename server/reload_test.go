@@ -8592,24 +8592,22 @@ func TestReloadPQAllowedAlgorithmsParentChainAndProxyKey(t *testing.T) {
 	}
 }
 
-func TestReloadPQOperatorRotation(t *testing.T) {
-	now := time.Now().UTC()
-
-	// Classical O_old -> PQ O_new (ML-DSA-44) -> PQ O_new2 (ML-DSA-65)
+func TestReloadPQOperatorSameSubjectAndRejectSubjectChange(t *testing.T) {
+	// Classical O_old -> PQ O_new (ML-DSA-44) subject change requires a restart,
+	// while same-subject operator updates (adding/removing signing keys) succeed live on SIGHUP.
 	opOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	opOldPub, _ := opOld.PublicKey()
+	opOldSK, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	opOldSKPub, _ := opOldSK.PublicKey()
 	opNew, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	opNewPub, _ := opNew.PublicKey()
-	opNew2, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA65)
-	opNew2Pub, _ := opNew2.PublicKey()
 
 	sysKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	sysPub, _ := sysKP.PublicKey()
 	accKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	accPub, _ := accKP.PublicKey()
-	accPQKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
-	accPQPub, _ := accPQKP.PublicKey()
-	accPQID, _ := accPQKP.ID()
+	acc2KP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	acc2Pub, _ := acc2KP.PublicKey()
 
 	curOp := jwt.NewOperatorClaims(opOldPub)
 	curOp.Name = "OP"
@@ -8665,7 +8663,7 @@ func TestReloadPQOperatorRotation(t *testing.T) {
 	require_NoError(t, err)
 	defer ncOld.Close()
 
-	// Build O_new retaining O_old in SigningKeys and preserving SystemAccount.
+	// 1. Changing operator subject (O_old -> O_new) on SIGHUP is rejected (requires restart).
 	nextOp := jwt.NewOperatorClaims(opNewPub)
 	nextOp.Name = "OP"
 	nextOp.SystemAccount = sysPub
@@ -8673,93 +8671,50 @@ func TestReloadPQOperatorRotation(t *testing.T) {
 	nextOpJWT, err := nextOp.Encode(opNew)
 	require_NoError(t, err)
 
-	// 1. Plain O_new JWT (without RotationClaims) MUST be rejected by SIGHUP reload!
 	require_NoError(t, os.WriteFile(opFile, []byte(nextOpJWT), 0600))
 	require_Error(t, s.Reload(), ErrConfigReloadNotSupported)
 
-	// 2. Forged / expired / wrong-prev RotationClaims MUST be rejected!
-	rotBadPrev := jwt.NewOperatorRotationClaims(opOldPub)
-	rotBadPrev.Prev = jwt.TokenDigest("wrong-prev")
-	rotBadPrev.OperatorJWT = nextOpJWT
-	rotBadPrev.Expires = now.Add(15 * time.Minute).Unix()
-	rotBadPrevJWT, err := rotBadPrev.Encode(opOld)
-	require_NoError(t, err)
-	require_NoError(t, os.WriteFile(opFile, []byte(rotBadPrevJWT), 0600))
-	require_Error(t, s.Reload(), ErrConfigReloadNotSupported)
-
-	// 3. Valid RotationClaims (O_old -> O_new) SUCCEEDS live!
-	rot1 := jwt.NewOperatorRotationClaims(opOldPub)
-	rot1.Prev = jwt.TokenDigest(curOpJWT)
-	rot1.OperatorJWT = nextOpJWT
-	rot1.Expires = now.Add(15 * time.Minute).Unix()
-	rot1JWT, err := rot1.Encode(opOld)
+	// 2. Same-subject operator update (adding a signing key) succeeds live on SIGHUP.
+	updatedOp := jwt.NewOperatorClaims(opOldPub)
+	updatedOp.Name = "OP"
+	updatedOp.SystemAccount = sysPub
+	updatedOp.SigningKeys.Add(opOldSKPub)
+	updatedOpJWT, err := updatedOp.Encode(opOld)
 	require_NoError(t, err)
 
-	accPQAC := jwt.NewAccountClaims(accPQPub)
-	accPQAC.Name = "NEW_PQ"
-	accPQJWT, err := accPQAC.Encode(opNew)
+	acc2AC := jwt.NewAccountClaims(acc2Pub)
+	acc2AC.Name = "ACC2"
+	acc2JWT, err := acc2AC.Encode(opOldSK)
 	require_NoError(t, err)
 
-	require_NoError(t, os.WriteFile(opFile, []byte(rot1JWT), 0600))
-	require_NoError(t, os.WriteFile(confFile, []byte(renderConf(fmt.Sprintf("%s: %s", accPQID, accPQJWT))), 0600))
+	require_NoError(t, os.WriteFile(opFile, []byte(updatedOpJWT), 0600))
+	require_NoError(t, os.WriteFile(confFile, []byte(renderConf(fmt.Sprintf("%s: %s", acc2Pub, acc2JWT))), 0600))
 	require_NoError(t, s.Reload())
-
-	// Existing O_old client stays connected (O_old is in O_new.SigningKeys),
-	// AND brand-new PQ account signed by O_new works immediately!
 	require_True(t, ncOld.IsConnected())
 
-	uPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
-	uPQPub, _ := uPQ.PublicKey()
-	uPQSeed, _ := uPQ.Seed()
-	uPQJWT, err := jwt.NewUserClaims(uPQPub).Encode(accPQKP)
+	u2, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	u2Pub, _ := u2.PublicKey()
+	u2Seed, _ := u2.Seed()
+	u2JWT, err := jwt.NewUserClaims(u2Pub).Encode(acc2KP)
 	require_NoError(t, err)
-	uPQCreds, err := jwt.FormatUserConfigWithKey(uPQJWT, uPQSeed, accPQPub)
+	u2Creds, err := jwt.FormatUserConfig(u2JWT, u2Seed)
 	require_NoError(t, err)
-	uPQFile := filepath.Join(confDir, "upq.creds")
-	require_NoError(t, os.WriteFile(uPQFile, uPQCreds, 0600))
+	u2File := filepath.Join(confDir, "u2.creds")
+	require_NoError(t, os.WriteFile(u2File, u2Creds, 0600))
+	nc2, err := nats.Connect(s.ClientURL(), nats.UserCredentials(u2File), nats.NoReconnect())
+	require_NoError(t, err)
+	defer nc2.Close()
 
-	ncPQ, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, uPQFile), nats.NoReconnect())
-	require_NoError(t, err)
-	defer ncPQ.Close()
-
-	// Server can immediately produce a PQ callout signer even though s.kp started Ed25519!
-	pqCalloutKP, _, err := s.authCalloutSigner(false)
-	require_NoError(t, err)
-	require_True(t, pqCalloutKP.Algorithm().IsPostQuantum())
-
-	// 4. Idempotent second Reload() with same rotation file succeeds!
+	// 3. Removing the signing key on SIGHUP evicts nc2 while keeping ncOld connected.
+	require_NoError(t, os.WriteFile(opFile, []byte(curOpJWT), 0600))
 	require_NoError(t, s.Reload())
-
-	// 5. PQ -> PQ operator rotation (O_new -> O_new2 ML-DSA-65) via RotationClaims also succeeds!
-	nextOp2 := jwt.NewOperatorClaims(opNew2Pub)
-	nextOp2.Name = "OP"
-	nextOp2.SystemAccount = sysPub
-	nextOp2.SigningKeys.Add(opNewPub)
-	nextOp2JWT, err := nextOp2.Encode(opNew2)
-	require_NoError(t, err)
-
-	rot2 := jwt.NewOperatorRotationClaims(opNewPub)
-	rot2.Prev = jwt.TokenDigest(nextOpJWT)
-	rot2.OperatorJWT = nextOp2JWT
-	rot2.Expires = now.Add(15 * time.Minute).Unix()
-	rot2JWT, err := rot2.Encode(opNew)
-	require_NoError(t, err)
-	require_NoError(t, os.WriteFile(opFile, []byte(rot2JWT), 0600))
-	require_NoError(t, s.Reload())
-
-	// O_old was NOT in O_new2.SigningKeys -> ncOld is evicted, while ncPQ (signed by O_new) stays connected!
 	checkFor(t, 2*time.Second, 25*time.Millisecond, func() error {
-		if ncOld.IsConnected() {
-			return errors.New("client under removed O_old still connected after O_new2 rotation")
+		if nc2.IsConnected() {
+			return errors.New("client under removed operator signing key still connected")
 		}
 		return nil
 	})
-	require_True(t, ncPQ.IsConnected())
-
-	// 6. Step 4: swap config to standalone O_new2 JWT (same subject) -> reloads cleanly!
-	require_NoError(t, os.WriteFile(opFile, []byte(nextOp2JWT), 0600))
-	require_NoError(t, s.Reload())
-	require_True(t, ncPQ.IsConnected())
+	require_True(t, ncOld.IsConnected())
 }
 
 func TestReloadPQ2AuditRegressions(t *testing.T) {
@@ -9191,33 +9146,23 @@ func TestReloadPQ2SanjayAuditRegressions(t *testing.T) {
 	err = sDir.Reload()
 	require_Error(t, err, ErrConfigReloadNotSupported)
 
-	// P1 #8: Programmatic ReloadOptions tampering with rotated operator claims MUST fail.
-	ocOld := jwt.NewOperatorClaims(opOldPub)
-	ocOld.Name = "OP"
-	ocOld.SystemAccount = sysID
-	opOldJWT, err := ocOld.Encode(opOld)
-	require_NoError(t, err)
-	rot := jwt.NewOperatorRotationClaims(opOldPub)
-	rot.Prev = jwt.TokenDigest(opOldJWT)
-	rot.OperatorJWT = opNewWithOldJWT
-	rot.Expires = now.Add(10 * time.Minute).Unix()
-	rotJWT, err := rot.Encode(opOld)
-	require_NoError(t, err)
-
+	// Programmatic ReloadOptions tampering with same-subject operator claims must fail.
 	tampered := *ocNewWithOld
 	tampered.SigningKeys = jwt.StringList{} // stripped O_old!
 	oldOpts := &Options{
-		TrustedOperators: []*jwt.OperatorClaims{ocOld},
-		operatorJWT:      []string{opOldJWT},
+		TrustedOperators: []*jwt.OperatorClaims{ocNewWithOld},
+		operatorJWT:      []string{opNewWithOldJWT},
 	}
 	newOpts := &Options{
-		TrustedOperators:    []*jwt.OperatorClaims{&tampered},
-		operatorJWT:         []string{opNewWithOldJWT},
-		operatorRotationJWT: []string{rotJWT},
+		TrustedOperators: []*jwt.OperatorClaims{&tampered},
+		operatorJWT:      []string{opNewWithOldJWT},
 	}
-	_, err = validateTrustedOperatorsReload(oldOpts, newOpts)
+	err = validateTrustedOperatorsReload(oldOpts, newOpts)
 	require_Error(t, err)
+	_ = opOld
+	_ = opOldPub
 	_ = opNewID
+	_ = now
 }
 
 func TestReloadUntrustedOperatorAndDisallowedAlgsInvalidateImports(t *testing.T) {

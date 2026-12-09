@@ -2477,24 +2477,14 @@ func TestJetStreamJWTPQImmutableAccountIdentity(t *testing.T) {
 	require_NoError(t, err)
 	ncPQBorn.Close()
 
-	// Rotate A_old -> P1 via ApplyAccountRotation (sub stays A_old forever — zero JetStream migration!).
-	csr := jwt.NewAccountClaims(accOldPub)
-	csr.PublicKey = accP1Pub
-	csrJWT, err := csr.Encode(accP1)
-	require_NoError(t, err)
-	rot := jwt.NewAccountRotationClaims(accOldPub)
-	rot.Audience = opPQID
-	rot.Prev = jwt.TokenDigest(acOldJWT)
-	rot.AccountJWT = csrJWT
-	rot.Expires = now.Add(10 * time.Minute).Unix()
-	rotJWT, err := rot.Encode(accOld)
-	require_NoError(t, err)
-
-	nextAC, _, err := jwt.ApplyAccountRotation(acOldJWT, rotJWT, oc, now)
-	require_NoError(t, err)
-	rotatedJWT, err := nextAC.Encode(opPQ)
+	// Roll A_old -> P1 directly (sub stays A_old forever — zero JetStream migration!).
+	acOld.PublicKey = accP1Pub
+	rotatedJWT, err := acOld.Encode(opPQ)
 	require_NoError(t, err)
 	require_NoError(t, mr.Store(accOldPub, rotatedJWT))
+	_ = opPQID
+	_ = acOldJWT
+	_ = now
 
 	acc, err := s.LookupAccount(accOldPub)
 	require_NoError(t, err)

@@ -2918,12 +2918,6 @@ func (s *Server) Start() {
 				opc.Name, opc.Subject, time.Unix(opc.Expires, 0).UTC().Format(time.RFC3339))
 		}
 	}
-	for _, rot := range opts.operatorRotationJWT {
-		if rot != _EMPTY_ {
-			s.Warnf("Operator loaded from rotation JWT; replace operator config with the standalone operator JWT")
-			break
-		}
-	}
 	if hasOperators && opts.SystemAccount == _EMPTY_ {
 		s.Warnf("Trusted Operators should utilize a System Account")
 	}
