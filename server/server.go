@@ -1026,10 +1026,9 @@ func NewServer(opts *Options) (*Server, error) {
 			if a == nil {
 				sac := NewAccount(opts.SystemAccount)
 				sac.Issuer = getSystemAccountIssuer(opts.TrustedOperators, opts.SystemAccount)
-				// Guardrail 3: keep classical-only Ed25519 operator cold SYS bootstrap
-				// backwards-compatible; for PQ operators, strict signing, or Ed25519
-				// disallowed, leave sac.signingKeys empty so cold placeholders never
-				// silently authorize A_old.
+				// Keep classical-only Ed25519 operator cold SYS bootstrap backwards-compatible;
+				// for PQ operators, strict signing, or Ed25519 disallowed, leave sac.signingKeys
+				// empty so cold placeholders never silently authorize legacy signing keys.
 				if s.allowColdSysBootstrapKey(opts) {
 					sac.signingKeys = map[string]jwt.Scope{opts.SystemAccount: nil}
 				}
@@ -1951,9 +1950,9 @@ func (s *Server) serverXKeyFor(remotePubXKey string) (nkeys.KeyPair, string) {
 	return s.xkp, s.xpub
 }
 
-// allowColdSysBootstrapKey implements Guardrail 3: keep classical-only Ed25519
-// cold-node SYS bootstrap backwards-compatible while leaving sac.signingKeys
-// empty for PQ operators, Operator.StrictSigningKeyUsage, or Ed25519 disallowed.
+// allowColdSysBootstrapKey keeps classical-only Ed25519 cold-node SYS bootstrap
+// backwards-compatible while leaving sac.signingKeys empty for PQ operators,
+// Operator.StrictSigningKeyUsage, or Ed25519 disallowed.
 func (s *Server) allowColdSysBootstrapKey(opts *Options) bool {
 	if opts == nil || nkeys.Algorithm(opts.SystemAccount) != nkeys.AlgEd25519 {
 		return false

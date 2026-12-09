@@ -5464,7 +5464,7 @@ func TestAuthCalloutPQDualXKeyAndCutover(t *testing.T) {
 	require_NoError(t, err)
 	nc2.Close()
 
-	// Guardrail 1: outer response signed by P1 WITHOUT IssuerAccount = A_old MUST be rejected!
+	// Outer response signed by P1 without IssuerAccount = A_old must be rejected.
 	mu.Lock()
 	respSigner = accP1
 	respIssAccount = ""
@@ -5475,7 +5475,7 @@ func TestAuthCalloutPQDualXKeyAndCutover(t *testing.T) {
 	}
 	require_Error(t, err)
 
-	// Guardrail 1: outer response signed by a scoped UserScope signing key MUST be rejected!
+	// Outer response signed by a scoped UserScope signing key must be rejected.
 	mu.Lock()
 	respSigner = accScopedSK
 	respIssAccount = accOldPub

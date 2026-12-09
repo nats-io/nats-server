@@ -9868,7 +9868,7 @@ func TestJWTPQ2AccountPrincipalStrictAndLiveEviction(t *testing.T) {
 	_ = strictJWT
 }
 
-func TestJWTPQ2ColdSysBootstrapGuardrail(t *testing.T) {
+func TestJWTPQ2ColdSysBootstrapPolicy(t *testing.T) {
 	sysKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	sysPub, _ := sysKP.PublicKey()
 
@@ -9972,7 +9972,7 @@ func TestJWTPQ2PrincipalRollbackAndPQOnlyAllowedAlgs(t *testing.T) {
 	s := RunServer(opts)
 	defer s.Shutdown()
 
-	// Guardrail 1: Migrated account JWT loads cleanly on PQ-only server; PQ user connects, Ed25519 user is rejected.
+	// Migrated account JWT loads cleanly on PQ-only server; PQ user connects, Ed25519 user is rejected.
 	uPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
 	uPQPub, _ := uPQ.PublicKey()
 	uPQSeed, _ := uPQ.Seed()
