@@ -1873,8 +1873,9 @@ func (c *client) processLeafnodeInfo(info *Info) {
 		resumeConnect = true
 	}
 
-	// Check if we have the remote account information and if so make sure it's stored.
-	if info.RemoteAccount != _EMPTY_ {
+	// If we solicited the connection, save the remote account from INFO.
+	// We use it to set the account in the client info header on requests.
+	if didSolicit && info.RemoteAccount != _EMPTY_ {
 		if c.acc == nil {
 			c.mu.Unlock()
 			c.sendErr("Authorization Violation")

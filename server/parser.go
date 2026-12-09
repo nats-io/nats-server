@@ -205,10 +205,12 @@ func (c *client) parse(buf []byte) error {
 							}
 						}
 					case LEAF:
-						// Compressed inbound leaf-node negotiation may require INFO
-						// before CONNECT. Without compression, leaf connections must
-						// still start with CONNECT.
-						ok = (b == 'I' || b == 'i') && needsCompression(s.getOpts().LeafNode.Compression.Mode)
+						// Allow only the compression negotiation INFO before CONNECT.
+						if (b == 'I' || b == 'i') && needsCompression(s.getOpts().LeafNode.Compression.Mode) {
+							c.mu.Lock()
+							ok = !c.flags.isSet(compressionNegotiated)
+							c.mu.Unlock()
+						}
 					}
 					if !ok {
 						goto authErr
