@@ -1775,8 +1775,8 @@ func (c *client) processLeafnodeInfo(info *Info) {
 		// **  Not if "no advertise" is enabled.
 		// *** Not if leafnode's "no advertise" is enabled.
 		//
-		// Reject a cluster that contains spaces.
-		if info.Cluster != _EMPTY_ && strings.Contains(info.Cluster, " ") {
+		// Reject a cluster that contains protocol whitespace.
+		if strings.ContainsAny(info.Cluster, " \t\r\n") {
 			c.mu.Unlock()
 			c.sendErrAndErr(ErrClusterNameHasSpaces.Error())
 			c.closeConnection(ProtocolViolation)
@@ -2356,8 +2356,8 @@ func (c *client) processLeafNodeConnect(s *Server, arg []byte, lang string) erro
 		return err
 	}
 
-	// Reject a cluster that contains spaces.
-	if proto.Cluster != _EMPTY_ && strings.Contains(proto.Cluster, " ") {
+	// Reject a cluster that contains protocol whitespace.
+	if strings.ContainsAny(proto.Cluster, " \t\r\n") {
 		c.sendErrAndErr(ErrClusterNameHasSpaces.Error())
 		c.closeConnection(ProtocolViolation)
 		return ErrClusterNameHasSpaces
