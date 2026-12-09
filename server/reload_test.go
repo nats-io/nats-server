@@ -9167,6 +9167,220 @@ func TestReloadPQ2SanjayAuditRegressions(t *testing.T) {
 	_ = now
 }
 
+func TestReloadUntrustedOperatorAndDisallowedAlgsInvalidateImports(t *testing.T) {
+	// Verify that SIGHUP dropping an exporter's operator OR tightening allowed_algorithms
+	// marks the exporter account expired and immediately stops cross-account public
+	// stream and service exports/imports from routing messages.
+	for _, mode := range []string{"drop_operator", "tighten_allowed_algorithms"} {
+		t.Run(mode, func(t *testing.T) {
+			opOld, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+			require_NoError(t, err)
+			opOldPub, _ := opOld.PublicKey()
+
+			opNew, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+			require_NoError(t, err)
+			opNewPub, _ := opNew.PublicKey()
+
+			sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+			require_NoError(t, err)
+			sysPub, _ := sysKP.PublicKey()
+			sysID, _ := sysKP.ID()
+
+			ocNewWithOld := jwt.NewOperatorClaims(opNewPub)
+			ocNewWithOld.Name = "OP"
+			ocNewWithOld.SystemAccount = sysID
+			ocNewWithOld.SigningKeys.Add(opOldPub)
+			opWithOldJWT, err := ocNewWithOld.Encode(opNew)
+			require_NoError(t, err)
+
+			ocNewOnly := jwt.NewOperatorClaims(opNewPub)
+			ocNewOnly.Name = "OP"
+			ocNewOnly.SystemAccount = sysID
+			opNewOnlyJWT, err := ocNewOnly.Encode(opNew)
+			require_NoError(t, err)
+
+			sysAC := jwt.NewAccountClaims(sysPub)
+			sysAC.Name = "SYS"
+			sysJWT, err := sysAC.Encode(opNew)
+			require_NoError(t, err)
+
+			// Exporter signed by opOld (classical Ed25519) with PUBLIC stream + service exports.
+			expKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+			require_NoError(t, err)
+			expPub, _ := expKP.PublicKey()
+			expAC := jwt.NewAccountClaims(expPub)
+			expAC.Name = "EXP"
+			expAC.Exports.Add(&jwt.Export{Name: "pub-stream", Subject: "pub.stream.>", Type: jwt.Stream})
+			expAC.Exports.Add(&jwt.Export{Name: "pub-svc", Subject: "pub.svc", Type: jwt.Service})
+			expJWT, err := expAC.Encode(opOld)
+			require_NoError(t, err)
+
+			// Importer signed by opNew (ML-DSA-44) importing both public exports.
+			impKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+			require_NoError(t, err)
+			impPub, _ := impKP.PublicKey()
+			impID, _ := impKP.ID()
+			impAC := jwt.NewAccountClaims(impPub)
+			impAC.Name = "IMP"
+			impAC.Imports.Add(&jwt.Import{Name: "pub-stream", Subject: "pub.stream.>", Account: expPub, Type: jwt.Stream})
+			impAC.Imports.Add(&jwt.Import{Name: "pub-svc", Subject: "pub.svc", Account: expPub, Type: jwt.Service})
+			impJWT, err := impAC.Encode(opNew)
+			require_NoError(t, err)
+
+			expUser, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+			require_NoError(t, err)
+			expUserPub, _ := expUser.PublicKey()
+			expUserSeed, _ := expUser.Seed()
+			expUserJWT, err := jwt.NewUserClaims(expUserPub).Encode(expKP)
+			require_NoError(t, err)
+			expCreds, err := jwt.FormatUserConfig(expUserJWT, expUserSeed)
+			require_NoError(t, err)
+			expCredsFile := filepath.Join(t.TempDir(), "exp.creds")
+			require_NoError(t, os.WriteFile(expCredsFile, expCreds, 0600))
+
+			impUser, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+			require_NoError(t, err)
+			impUserPub, _ := impUser.PublicKey()
+			impUserSeed, _ := impUser.Seed()
+			impUserJWT, err := jwt.NewUserClaims(impUserPub).Encode(impKP)
+			require_NoError(t, err)
+			impCreds, err := jwt.FormatUserConfigWithKey(impUserJWT, impUserSeed, impPub)
+			require_NoError(t, err)
+			impCredsFile := filepath.Join(t.TempDir(), "imp.creds")
+			require_NoError(t, os.WriteFile(impCredsFile, impCreds, 0600))
+
+			opFile := filepath.Join(t.TempDir(), "op.jwt")
+			require_NoError(t, os.WriteFile(opFile, []byte(opWithOldJWT), 0600))
+
+			resolverDir := t.TempDir()
+			conf := filepath.Join(t.TempDir(), "srv.conf")
+			writeConf := func(port int, algsLine string) {
+				cfg := fmt.Sprintf(`
+					port: %d
+					%s
+					operator: %q
+					resolver: {
+						type: full
+						dir: %q
+					}
+					resolver_preload: {
+						%s: %s
+						%s: %s
+						%s: %s
+					}
+				`, port, algsLine, opFile, resolverDir, sysID, sysJWT, expPub, expJWT, impID, impJWT)
+				require_NoError(t, os.WriteFile(conf, []byte(cfg), 0600))
+			}
+			writeConf(-1, "")
+
+			s, opts := RunServerWithConfig(conf)
+			defer s.Shutdown()
+
+			ncExp, err := nats.Connect(s.ClientURL(), nats.UserCredentials(expCredsFile), nats.NoReconnect())
+			require_NoError(t, err)
+			defer ncExp.Close()
+
+			ncImp, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, impCredsFile), nats.NoReconnect())
+			require_NoError(t, err)
+			defer ncImp.Close()
+
+			// Before reload: both public stream and service imports work.
+			subImp, err := ncImp.SubscribeSync("pub.stream.test")
+			require_NoError(t, err)
+			require_NoError(t, ncImp.Flush())
+
+			_, err = ncExp.Subscribe("pub.svc", func(m *nats.Msg) {
+				_ = m.Respond([]byte("ok"))
+			})
+			require_NoError(t, err)
+			require_NoError(t, ncExp.Flush())
+
+			require_NoError(t, ncExp.Publish("pub.stream.test", []byte("before")))
+			msg, err := subImp.NextMsg(2 * time.Second)
+			require_NoError(t, err)
+			require_Equal(t, string(msg.Data), "before")
+
+			resp, err := ncImp.Request("pub.svc", []byte("ping"), 2*time.Second)
+			require_NoError(t, err)
+			require_Equal(t, string(resp.Data), "ok")
+
+			// Capture live exporter account reference before reload.
+			expAcc, err := s.LookupAccount(expPub)
+			require_NoError(t, err)
+
+			// Trigger SIGHUP reload.
+			if mode == "drop_operator" {
+				require_NoError(t, os.WriteFile(opFile, []byte(opNewOnlyJWT), 0600))
+				writeConf(opts.Port, "")
+			} else {
+				writeConf(opts.Port, `allowed_algorithms: ["ML-DSA-44"]`)
+			}
+			require_NoError(t, s.Reload())
+
+			// Exporter account must be marked expired (and no longer resolvable),
+			// and importer must have zero active imports.
+			require_True(t, expAcc.expired.Load())
+			_, err = s.LookupAccount(expPub)
+			require_Error(t, err)
+
+			impAcc, err := s.LookupAccount(impID)
+			require_NoError(t, err)
+			impAcc.mu.RLock()
+			var validStreams, validServices int
+			for _, im := range impAcc.imports.streams {
+				if im != nil && im.acc == expAcc && !im.invalid {
+					validStreams++
+				}
+			}
+			for _, sis := range impAcc.imports.services {
+				for _, si := range sis {
+					if si != nil && si.acc == expAcc && !si.invalid {
+						validServices++
+					}
+				}
+			}
+			impAcc.mu.RUnlock()
+			require_Equal(t, validStreams, 0)
+			require_Equal(t, validServices, 0)
+
+			// Service request from importer must now get no responders / timeout.
+			_, err = ncImp.Request("pub.svc", []byte("after"), 300*time.Millisecond)
+			require_Error(t, err)
+
+			// When allowed_algorithms is widened back via SIGHUP (without changing
+			// operator:), expAcc.expired must clear and both stream & service imports
+			// must work again immediately.
+			if mode == "tighten_allowed_algorithms" {
+				writeConf(opts.Port, `allowed_algorithms: ["ML-DSA-44", "ed25519-nkey"]`)
+				require_NoError(t, s.Reload())
+
+				require_False(t, expAcc.expired.Load())
+				_, err = s.LookupAccount(expPub)
+				require_NoError(t, err)
+
+				ncExp2, err := nats.Connect(s.ClientURL(), nats.UserCredentials(expCredsFile), nats.NoReconnect())
+				require_NoError(t, err)
+				defer ncExp2.Close()
+
+				_, err = ncExp2.Subscribe("pub.svc", func(m *nats.Msg) {
+					_ = m.Respond([]byte("restored"))
+				})
+				require_NoError(t, err)
+				require_NoError(t, ncExp2.Flush())
+
+				require_NoError(t, ncExp2.Publish("pub.stream.test", []byte("restored-stream")))
+				msg, err := subImp.NextMsg(2 * time.Second)
+				require_NoError(t, err)
+				require_Equal(t, string(msg.Data), "restored-stream")
+
+				resp, err := ncImp.Request("pub.svc", []byte("ping2"), 2*time.Second)
+				require_NoError(t, err)
+				require_Equal(t, string(resp.Data), "restored")
+			}
+		})
+	}
+}
+
 func TestReloadColdSysDoesNotCloseInternalClients(t *testing.T) {
 	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	require_NoError(t, err)
