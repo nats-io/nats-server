@@ -4270,10 +4270,21 @@ func TestOCSPResponderClockAhead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// With no clock skew allowed, the response is rejected.
+	noSkew := time.Duration(0)
 	opts.OCSPConfig = &server.OCSPConfig{
-		Mode:         server.OCSPModeAlways,
-		OverrideURLs: []string{fmt.Sprintf("http://%s", ln.Addr())},
+		Mode:             server.OCSPModeAlways,
+		OverrideURLs:     []string{fmt.Sprintf("http://%s", ln.Addr())},
+		AllowedClockSkew: &noSkew,
 	}
+	if _, err := server.NewServer(&opts); err == nil || !strings.Contains(err.Error(), "ThisUpdate") {
+		t.Fatalf("Expected ThisUpdate error, got: %v", err)
+	}
+
+	// The default allows it. The failed NewServer turned Port -1 into 0;
+	// reset it, or this one would take the default port.
+	opts.OCSPConfig.AllowedClockSkew = nil
+	opts.Port = -1
 	srv, err := server.NewServer(&opts)
 	if err != nil {
 		t.Fatalf("Expected server to accept the OCSP response, got: %v", err)

@@ -946,6 +946,10 @@ type OCSPConfig struct {
 
 	// OverrideURLs is the http URL endpoint used to get OCSP staples.
 	OverrideURLs []string
+
+	// AllowedClockSkew is the clock difference allowed between this server
+	// and the OCSP responder or peers. Nil means the default of 30 seconds.
+	AllowedClockSkew *time.Duration
 }
 
 // ProxiesConfig represents the options of Proxies.
@@ -1473,6 +1477,26 @@ func (o *Options) processConfigFileLine(k string, v any, errors *[]error, warnin
 				case "url":
 					url := v.(string)
 					ocsp.OverrideURLs = []string{url}
+				case "allowed_clockskew":
+					var skew time.Duration
+					switch vv := v.(type) {
+					case int64:
+						skew = time.Duration(vv) * time.Second
+					case string:
+						var err error
+						if skew, err = time.ParseDuration(vv); err != nil {
+							*errors = append(*errors, &configErr{tk, fmt.Sprintf("error parsing ocsp allowed_clockskew: %v", err)})
+							return
+						}
+					default:
+						*errors = append(*errors, &configErr{tk, fmt.Sprintf("error parsing ocsp allowed_clockskew: unsupported type %T", v)})
+						return
+					}
+					if skew < 0 || skew > maxOCSPAllowedClockSkew {
+						*errors = append(*errors, &configErr{tk, fmt.Sprintf("error parsing ocsp allowed_clockskew: %v is not between 0 and %v", skew, maxOCSPAllowedClockSkew)})
+						return
+					}
+					ocsp.AllowedClockSkew = &skew
 				default:
 					*errors = append(*errors, &configErr{tk, fmt.Sprintf("error parsing ocsp config: unsupported field %T", kk)})
 					return
