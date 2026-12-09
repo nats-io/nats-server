@@ -408,8 +408,10 @@ func getSystemAccountIssuer(operators []*jwt.OperatorClaims, systemAccount strin
 	// operators must use a signing key; all others may use their identity key.
 	accountIssuer := func(op *jwt.OperatorClaims) string {
 		if op.StrictSigningKeyUsage {
-			if len(op.SigningKeys) > 0 {
-				return canonicalKeyID(op.SigningKeys[0])
+			for _, key := range op.SigningKeys {
+				if kid := canonicalKeyID(key); kid != op.Subject {
+					return kid
+				}
 			}
 			return _EMPTY_
 		}
@@ -2235,9 +2237,13 @@ func (s *Server) processTrustedKeys() bool {
 					s.addTrustedKeyEntryLocked(pub, claim.Subject, opSubjAlg, opJWTAlg, claim.NotBefore, claim.Expires)
 				}
 				for _, key := range claim.SigningKeys {
+					kid := canonicalKeyID(key)
+					if claim.StrictSigningKeyUsage && kid == claim.Subject {
+						continue
+					}
 					s.addTrustedKeyEntryLocked(key, claim.Subject, opSubjAlg, opJWTAlg, claim.NotBefore, claim.Expires)
 					if claim.StrictSigningKeyUsage {
-						s.strictSigningKeyUsage[canonicalKeyID(key)] = struct{}{}
+						s.strictSigningKeyUsage[kid] = struct{}{}
 					}
 				}
 			}

@@ -3808,6 +3808,11 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 	a.principalID = ac.PrincipalID()
 	a.principalPub = ac.PrincipalPublicKey()
 
+	pid := a.principalID
+	if pid == _EMPTY_ {
+		pid = a.Name
+	}
+
 	a.signingKeys = nil
 	a.signingKeyPubs = nil
 	strict := opStrict || ac.StrictSigningKeyUsage
@@ -3818,14 +3823,13 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 	signersChanged := false
 	for k, scope := range ac.SigningKeys {
 		kid := canonicalKeyID(k)
+		if strict && kid == pid {
+			continue
+		}
 		a.signingKeys[kid] = scope
 		a.signingKeyPubs[kid] = k
 	}
 	if !strict {
-		pid := a.principalID
-		if pid == _EMPTY_ {
-			pid = a.Name
-		}
 		ppub := a.principalPub
 		if ppub == _EMPTY_ {
 			ppub = pid
@@ -4802,7 +4806,11 @@ func getOperatorKeys(s *Server) (map[string]string, error) {
 				keys[op.Subject] = pub
 			}
 			for _, key := range op.SigningKeys {
-				keys[canonicalKeyID(key)] = key
+				kid := canonicalKeyID(key)
+				if op.StrictSigningKeyUsage && kid == op.Subject {
+					continue
+				}
+				keys[kid] = key
 			}
 		}
 	}

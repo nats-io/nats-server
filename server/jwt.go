@@ -378,7 +378,12 @@ func validateTrustedOperatorsWithTimeCheck(o *Options, checkTime bool) error {
 				o.TrustedKeys = append(o.TrustedKeys, opc.Subject)
 			}
 		}
-		o.TrustedKeys = append(o.TrustedKeys, opc.SigningKeys...)
+		for _, key := range opc.SigningKeys {
+			if opc.StrictSigningKeyUsage && canonicalKeyID(key) == opc.Subject {
+				continue
+			}
+			o.TrustedKeys = append(o.TrustedKeys, key)
+		}
 	}
 	if len(o.TrustedOperators) > 0 && len(o.TrustedKeys) == 0 {
 		return fmt.Errorf("trusted operators produced no usable signing keys")

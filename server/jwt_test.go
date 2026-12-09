@@ -10954,3 +10954,254 @@ func TestJWTLegacyClassicalAccountQuirksTolerated(t *testing.T) {
 	require_NoError(t, err)
 	nc.Close()
 }
+
+func TestJWTStrictSigningKeyRejectsSelfListedAccountIdentityKey(t *testing.T) {
+	signRawJWT := func(t *testing.T, payloadJSON string, signer nkeys.KeyPair) string {
+		t.Helper()
+		header := base64.RawURLEncoding.EncodeToString([]byte(`{"typ":"JWT","alg":"ed25519-nkey"}`))
+		payload := base64.RawURLEncoding.EncodeToString([]byte(payloadJSON))
+		signingInput := header + "." + payload
+		sig, err := signer.Sign([]byte(signingInput))
+		require_NoError(t, err)
+		return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
+	}
+
+	makeUserCreds := func(t *testing.T, dir, name string, signer nkeys.KeyPair, issuerAccount string) string {
+		t.Helper()
+		uKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+		require_NoError(t, err)
+		uPub, _ := uKP.PublicKey()
+		uSeed, _ := uKP.Seed()
+		uc := jwt.NewUserClaims(uPub)
+		uc.IssuerAccount = issuerAccount
+		uJWT, err := uc.Encode(signer)
+		require_NoError(t, err)
+		creds, err := jwt.FormatUserConfig(uJWT, uSeed)
+		require_NoError(t, err)
+		p := filepath.Join(dir, name+".creds")
+		require_NoError(t, os.WriteFile(p, creds, 0600))
+		return p
+	}
+
+	cases := []struct {
+		name           string
+		opStrict       bool
+		accStrict      bool
+		selfListed     bool
+		selfListedRole bool
+	}{
+		{name: "account_strict_not_listed", accStrict: true},
+		{name: "account_strict_self_listed", accStrict: true, selfListed: true},
+		{name: "account_strict_self_listed_scoped", accStrict: true, selfListed: true, selfListedRole: true},
+		{name: "operator_strict_not_listed", opStrict: true},
+		{name: "operator_strict_self_listed", opStrict: true, selfListed: true},
+		{name: "operator_strict_self_listed_scoped", opStrict: true, selfListed: true, selfListedRole: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+			require_NoError(t, err)
+			opPub, _ := opKP.PublicKey()
+			opSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+			require_NoError(t, err)
+			opSKPub, _ := opSK.PublicKey()
+
+			oc := jwt.NewOperatorClaims(opPub)
+			oc.Name = "OP"
+			oc.StrictSigningKeyUsage = tc.opStrict
+			oc.SigningKeys.Add(opSKPub)
+			_, err = oc.Encode(opKP)
+			require_NoError(t, err)
+
+			accKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+			require_NoError(t, err)
+			accPub, _ := accKP.PublicKey()
+			accSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+			require_NoError(t, err)
+			accSKPub, _ := accSK.PublicKey()
+
+			accSigner := opKP
+			accIssuer := opPub
+			if tc.opStrict {
+				accSigner = opSK
+				accIssuer = opSKPub
+			}
+
+			var signingKeysJSON string
+			switch {
+			case tc.selfListed && tc.selfListedRole:
+				signingKeysJSON = fmt.Sprintf(`[{"kind":"user_scope","key":%q,"role":"self"},%q]`, accPub, accSKPub)
+			case tc.selfListed:
+				signingKeysJSON = fmt.Sprintf(`[%q,%q]`, accPub, accSKPub)
+			default:
+				signingKeysJSON = fmt.Sprintf(`[%q]`, accSKPub)
+			}
+
+			now := time.Now().UTC().Unix()
+			accPayload := fmt.Sprintf(
+				`{"jti":"strict-acc-1","iat":%d,"iss":%q,"name":"ACC","sub":%q,"nats":{"type":"account","version":2,"strict_signing_key_usage":%t,"limits":{"conn":-1,"subs":-1,"payload":-1},"signing_keys":%s}}`,
+				now, accIssuer, accPub, tc.accStrict, signingKeysJSON,
+			)
+			accJWT := signRawJWT(t, accPayload, accSigner)
+
+			// Verify jwt.DecodeAccountClaims accepts the crafted JWT (the server must enforce strictness).
+			_, err = jwt.DecodeAccountClaims(accJWT)
+			require_NoError(t, err)
+
+			mr := &MemAccResolver{}
+			require_NoError(t, mr.Store(accPub, accJWT))
+
+			opts := DefaultOptions()
+			opts.Port = -1
+			opts.TrustedOperators = []*jwt.OperatorClaims{oc}
+			opts.AccountResolver = mr
+			s := RunServer(opts)
+			defer s.Shutdown()
+
+			dir := t.TempDir()
+			idDirectCreds := makeUserCreds(t, dir, "id-direct", accKP, _EMPTY_)
+			idIssuerAccCreds := makeUserCreds(t, dir, "id-issuer-acc", accKP, accPub)
+			skCreds := makeUserCreds(t, dir, "sk", accSK, accPub)
+
+			// Users signed by the account identity key must be rejected in all cases.
+			for _, creds := range []string{idDirectCreds, idIssuerAccCreds} {
+				nc, err := nats.Connect(s.ClientURL(), nats.UserCredentials(creds), nats.NoReconnect())
+				if err == nil {
+					nc.Close()
+					t.Fatalf("expected connection with account identity-signed user (%s) to fail under strict signing", creds)
+				}
+			}
+
+			// Users signed by the separate account signing key must still succeed.
+			nc, err := nats.Connect(s.ClientURL(), nats.UserCredentials(skCreds), nats.NoReconnect())
+			require_NoError(t, err)
+			nc.Close()
+		})
+	}
+}
+
+func TestJWTStrictSigningKeyRejectsSelfListedOperatorIdentityKey(t *testing.T) {
+	signRawJWT := func(t *testing.T, payloadJSON string, signer nkeys.KeyPair) string {
+		t.Helper()
+		header := base64.RawURLEncoding.EncodeToString([]byte(`{"typ":"JWT","alg":"ed25519-nkey"}`))
+		payload := base64.RawURLEncoding.EncodeToString([]byte(payloadJSON))
+		signingInput := header + "." + payload
+		sig, err := signer.Sign([]byte(signingInput))
+		require_NoError(t, err)
+		return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
+	}
+
+	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+	opSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opSKPub, _ := opSK.PublicKey()
+
+	now := time.Now().UTC().Unix()
+
+	// Case 1: Strict operator listing ONLY its own identity key in signing_keys has no usable signing keys.
+	onlySelfPayload := fmt.Sprintf(
+		`{"jti":"strict-op-only-self","iat":%d,"iss":%q,"name":"OP","sub":%q,"nats":{"type":"operator","version":2,"strict_signing_key_usage":true,"signing_keys":[%q]}}`,
+		now, opPub, opPub, opPub,
+	)
+	onlySelfJWT := signRawJWT(t, onlySelfPayload, opKP)
+	ocOnlySelf, err := jwt.DecodeOperatorClaims(onlySelfJWT)
+	require_NoError(t, err)
+
+	require_Equal(t, getSystemAccountIssuer([]*jwt.OperatorClaims{ocOnlySelf}, _EMPTY_), _EMPTY_)
+
+	optsBad := DefaultOptions()
+	optsBad.Port = -1
+	optsBad.TrustedOperators = []*jwt.OperatorClaims{ocOnlySelf}
+	optsBad.AccountResolver = &MemAccResolver{}
+	_, err = NewServer(optsBad)
+	require_Error(t, err)
+	require_Contains(t, err.Error(), "no usable signing keys")
+
+	// Case 2: Strict operator listing BOTH its own identity key (first) and a real signing key.
+	// Identity key must be excluded from TrustedKeys, operator keys, system account issuer, and account verification.
+	bothPayload := fmt.Sprintf(
+		`{"jti":"strict-op-both","iat":%d,"iss":%q,"name":"OP","sub":%q,"nats":{"type":"operator","version":2,"strict_signing_key_usage":true,"signing_keys":[%q,%q]}}`,
+		now, opPub, opPub, opPub, opSKPub,
+	)
+	bothJWT := signRawJWT(t, bothPayload, opKP)
+	ocBoth, err := jwt.DecodeOperatorClaims(bothJWT)
+	require_NoError(t, err)
+
+	require_Equal(t, getSystemAccountIssuer([]*jwt.OperatorClaims{ocBoth}, _EMPTY_), opSKPub)
+
+	accKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	accPub, _ := accKP.PublicKey()
+	accSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	accSKPub, _ := accSK.PublicKey()
+
+	accByOpIDClaim := jwt.NewAccountClaims(accPub)
+	accByOpIDClaim.SigningKeys.Add(accSKPub)
+	accByOpIDJWT, err := accByOpIDClaim.Encode(opKP)
+	require_NoError(t, err)
+
+	acc2KP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	acc2Pub, _ := acc2KP.PublicKey()
+	acc2SK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	acc2SKPub, _ := acc2SK.PublicKey()
+
+	accByOpSKClaim := jwt.NewAccountClaims(acc2Pub)
+	accByOpSKClaim.SigningKeys.Add(acc2SKPub)
+	accByOpSKJWT, err := accByOpSKClaim.Encode(opSK)
+	require_NoError(t, err)
+
+	mr := &MemAccResolver{}
+	require_NoError(t, mr.Store(accPub, accByOpIDJWT))
+	require_NoError(t, mr.Store(acc2Pub, accByOpSKJWT))
+
+	opts := DefaultOptions()
+	opts.Port = -1
+	opts.TrustedOperators = []*jwt.OperatorClaims{ocBoth}
+	opts.AccountResolver = mr
+	s := RunServer(opts)
+	defer s.Shutdown()
+
+	opKeys, err := getOperatorKeys(s)
+	require_NoError(t, err)
+	if _, ok := opKeys[opPub]; ok {
+		t.Fatalf("expected strict operator identity key %s to be excluded from getOperatorKeys", opPub)
+	}
+	if _, ok := opKeys[opSKPub]; !ok {
+		t.Fatalf("expected strict operator signing key %s to be present in getOperatorKeys", opSKPub)
+	}
+	require_False(t, s.isTrustedIssuer(opPub))
+	require_True(t, s.isTrustedIssuer(opSKPub))
+
+	makeCreds := func(name string, signer nkeys.KeyPair, accID string) string {
+		uKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+		require_NoError(t, err)
+		uPub, _ := uKP.PublicKey()
+		uSeed, _ := uKP.Seed()
+		uc := jwt.NewUserClaims(uPub)
+		uc.IssuerAccount = accID
+		uJWT, err := uc.Encode(signer)
+		require_NoError(t, err)
+		creds, err := jwt.FormatUserConfig(uJWT, uSeed)
+		require_NoError(t, err)
+		p := filepath.Join(t.TempDir(), name+".creds")
+		require_NoError(t, os.WriteFile(p, creds, 0600))
+		return p
+	}
+
+	// Account signed by the operator's own identity key must be rejected.
+	if nc, err := nats.Connect(s.ClientURL(), nats.UserCredentials(makeCreds("bad-acc", accSK, accPub)), nats.NoReconnect()); err == nil {
+		nc.Close()
+		t.Fatalf("expected connection to account signed by strict operator identity key to fail")
+	}
+
+	// Account signed by the operator's separate signing key must succeed.
+	nc, err := nats.Connect(s.ClientURL(), nats.UserCredentials(makeCreds("good-acc", acc2SK, acc2Pub)), nats.NoReconnect())
+	require_NoError(t, err)
+	nc.Close()
+}
