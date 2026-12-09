@@ -1314,3 +1314,91 @@ func TestDirStoreClassicalAndPQRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+func TestDirStoreSaveIfNewerOverwritesUntrustedDiskJWT(t *testing.T) {
+	opOld, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opNew, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opNewPub, _ := opNew.PublicKey()
+	opNewID, _ := opNew.ID()
+
+	accOld, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	accOldPub, _ := accOld.PublicKey()
+	accP1, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	accP1Pub, _ := accP1.PublicKey()
+
+	// Older trusted O_new-signed PQ JWT (iat = T).
+	acTrustedOld := jwt.NewAccountClaims(accOldPub)
+	acTrustedOld.Name = "TRUSTED-T"
+	acTrustedOld.PublicKey = accP1Pub
+	trustedOldJWT, err := acTrustedOld.Encode(opNew)
+	require_NoError(t, err)
+
+	// Advance iat by >1s so the untrusted O_old JWT and newer trusted O_new JWT have iat > T.
+	time.Sleep(1100 * time.Millisecond)
+
+	acUntrustedNewer := jwt.NewAccountClaims(accOldPub)
+	acUntrustedNewer.Name = "UNTRUSTED-T+1"
+	untrustedNewerJWT, err := acUntrustedNewer.Encode(opOld)
+	require_NoError(t, err)
+
+	acTrustedNewer := jwt.NewAccountClaims(accOldPub)
+	acTrustedNewer.Name = "TRUSTED-T+1"
+	acTrustedNewer.PublicKey = accP1Pub
+	trustedNewerJWT, err := acTrustedNewer.Encode(opNew)
+	require_NoError(t, err)
+
+	// Store starts with the newer untrusted O_old JWT already on disk (simulating a node
+	// returning from a v2.15.3/O_old rollback to a pq2/O_new config that no longer trusts O_old).
+	dir := t.TempDir()
+	seedStore, err := NewExpiringDirJWTStore(dir, false, true, RenameDeleted, 0, 100, false, 0, nil)
+	require_NoError(t, err)
+	require_NoError(t, seedStore.save(accOldPub, untrustedNewerJWT))
+	seedStore.Close()
+
+	// Reopen with a verifier that only trusts O_new.
+	store, err := NewExpiringDirJWTStore(dir, false, true, RenameDeleted, 0, 100, false, 0, nil)
+	require_NoError(t, err)
+	defer store.Close()
+	store.verify = func(claimJWT string) (*jwt.AccountClaims, error) {
+		c, err := jwt.DecodeWithResolver(claimJWT, func(id string) (string, bool) {
+			if id == opNewID {
+				return opNewPub, true
+			}
+			return "", false
+		})
+		if err != nil {
+			return nil, err
+		}
+		return c.(*jwt.AccountClaims), nil
+	}
+
+	// Peer gossip delivers the valid O_new-signed JWT (iat = T) via Merge/saveIfNewer;
+	// it MUST overwrite the newer untrusted O_old-signed JWT (iat = T+1) on disk.
+	peerStore, err := NewExpiringDirJWTStore(t.TempDir(), false, true, RenameDeleted, 0, 100, false, 0, nil)
+	require_NoError(t, err)
+	defer peerStore.Close()
+	require_NoError(t, peerStore.SaveAcc(accOldPub, trustedOldJWT))
+	pack, err := peerStore.Pack(-1)
+	require_NoError(t, err)
+	require_NoError(t, store.Merge(pack))
+
+	got, err := store.load(accOldPub)
+	require_NoError(t, err)
+	require_Equal(t, got, trustedOldJWT)
+
+	// Now save the newer trusted O_new JWT (iat = T+1) and verify an older trusted
+	// O_new JWT (iat = T) does NOT overwrite it.
+	require_NoError(t, store.saveIfNewer(accOldPub, trustedNewerJWT))
+	got, err = store.load(accOldPub)
+	require_NoError(t, err)
+	require_Equal(t, got, trustedNewerJWT)
+
+	require_NoError(t, store.saveIfNewer(accOldPub, trustedOldJWT))
+	got, err = store.load(accOldPub)
+	require_NoError(t, err)
+	require_Equal(t, got, trustedNewerJWT)
+}

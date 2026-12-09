@@ -705,38 +705,59 @@ func (store *DirJWTStore) saveIfNewer(publicKey string, theJWT string) error {
 	}
 	// Compare under the lock, so a concurrent save or delete can't be overwritten.
 	store.Lock()
-	if _, err := os.Stat(path); err == nil {
-		var newUT, existingUT *jwt.UnverifiedToken
-		if newUT, err = jwt.ParseGenericUnverified(theJWT); err != nil {
-			store.Unlock()
-			return err
-		}
-		newJWT := newUT.UnverifiedClaims().Claims()
-		if existing, err := store.readFile(path); err != nil {
-			store.Unlock()
-			return err
-		} else if existingUT, err = jwt.ParseGenericUnverified(string(existing)); err != nil {
-			// skip if it can't be decoded
-		} else {
-			existingJWT := existingUT.UnverifiedClaims().Claims()
-			if newJWT.Subject != publicKey {
+	var verifiedUntrusted []byte
+	for {
+		if _, err := os.Stat(path); err == nil {
+			var newUT, existingUT *jwt.UnverifiedToken
+			if newUT, err = jwt.ParseGenericUnverified(theJWT); err != nil {
 				store.Unlock()
-				return fmt.Errorf("jwt subject nkey and provided nkey do not match")
+				return err
 			}
-			if existingJWT.Subject != newJWT.Subject {
+			newJWT := newUT.UnverifiedClaims().Claims()
+			if existing, err := store.readFile(path); err != nil {
 				store.Unlock()
-				return fmt.Errorf("subject of existing and new jwt do not match")
-			}
-			if existingJWT.IssuedAt > newJWT.IssuedAt {
+				return err
+			} else if string(existing) == theJWT {
 				store.Unlock()
 				return nil
-			} else if existingJWT.IssuedAt == newJWT.IssuedAt && string(existing) >= theJWT {
-				// Keep the same JWT on all servers, if issued in the same second.
-				// The ID can't decide, it doesn't cover the account claims.
-				store.Unlock()
-				return nil
+			} else if existingUT, err = jwt.ParseGenericUnverified(string(existing)); err != nil {
+				// skip if it can't be decoded
+			} else {
+				existingJWT := existingUT.UnverifiedClaims().Claims()
+				if newJWT.Subject != publicKey {
+					store.Unlock()
+					return fmt.Errorf("jwt subject nkey and provided nkey do not match")
+				}
+				if existingJWT.Subject != newJWT.Subject {
+					store.Unlock()
+					return fmt.Errorf("subject of existing and new jwt do not match")
+				}
+				existingWins := existingJWT.IssuedAt > newJWT.IssuedAt ||
+					(existingJWT.IssuedAt == newJWT.IssuedAt && string(existing) >= theJWT)
+				if existingWins {
+					verifyFn := store.verify
+					if verifyFn == nil {
+						store.Unlock()
+						return nil
+					}
+					if verifiedUntrusted == nil || !bytes.Equal(verifiedUntrusted, existing) {
+						// Verify outside store.Lock() to preserve lock ordering
+						// (verifyFn acquires Server.mu).
+						store.Unlock()
+						_, verr := verifyFn(string(existing))
+						if verr == nil {
+							return nil
+						}
+						verifiedUntrusted = existing
+						store.Lock()
+						continue
+					}
+					// Existing on-disk JWT is untrusted/invalid under current policy;
+					// overwrite it with the verified incoming JWT.
+				}
 			}
 		}
+		break
 	}
 	// Don't bring back an account that was deleted after this JWT was issued.
 	if deleted, err := store.isDeleted(path, incomingAC.IssuedAt); err != nil || deleted {
