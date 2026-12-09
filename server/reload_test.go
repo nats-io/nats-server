@@ -546,6 +546,31 @@ func TestConfigReloadDisableTLS(t *testing.T) {
 		t.Fatalf("Error creating client: %v", err)
 	}
 	nc.Close()
+
+	server.Shutdown()
+	server, _, config = runReloadServerWithConfig(t, "./configs/reload/tls_verify_test.conf")
+	defer server.Shutdown()
+
+	check := func(on bool) {
+		t.Helper()
+		server.mu.RLock()
+		info := server.info
+		server.mu.RUnlock()
+		require_Equal(t, on, info.TLSRequired)
+		require_Equal(t, on, info.TLSVerify)
+		varz, err := server.Varz(nil)
+		require_NoError(t, err)
+		require_Equal(t, on, varz.TLSRequired)
+		require_Equal(t, on, varz.TLSVerify)
+	}
+	check(true)
+
+	// Disable TLS.
+	changeCurrentConfigContent(t, config, "./configs/reload/basic.conf")
+	err = server.Reload()
+	require_NoError(t, err)
+
+	check(false)
 }
 
 func TestConfigReloadRotateTLSMultiCert(t *testing.T) {
