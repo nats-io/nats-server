@@ -8749,7 +8749,7 @@ func TestReloadPQ2AuditRegressions(t *testing.T) {
 	ac.Name = "ACC"
 	ac.SigningKeys.Add(accSKPub)
 
-	// Migrated classical->PQ account to also test MEM resolver downgrade ratchet on reload!
+	// Migrated classical->PQ account to also test MEM resolver reload with PQ principal!
 	accOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	accOldPub, _ := accOld.PublicKey()
 	accP1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
@@ -8855,20 +8855,22 @@ func TestReloadPQ2AuditRegressions(t *testing.T) {
 	})
 	require_True(t, ncSK.IsConnected())
 
-	// Reload 2: tighten allowed_algorithms to PQ-only AND attempt classical downgrade of migAC in resolver_preload!
+	// Reload 2: tighten allowed_algorithms to PQ-only and verify:
 	// - Ed25519-activated stream import MUST stop delivering immediately!
-	// - Downgraded migAC preload MUST NOT delete or downgrade the live PQ migAC account!
-	migDownAC := jwt.NewAccountClaims(accOldPub)
-	migDownAC.Name = "MIG"
-	migDownJWT, err := migDownAC.Encode(opSK)
+	// - Operator-signed MEM resolver_preload rollback updates the live account cleanly.
+	migBackAC := jwt.NewAccountClaims(accOldPub)
+	migBackAC.Name = "MIG"
+	migBackAC.SigningKeys.Add(migSKPub)
+	migBackAC.Exports = migAC.Exports
+	migBackJWT, err := migBackAC.Encode(opSK)
 	require_NoError(t, err)
-	require_NoError(t, os.WriteFile(confFile, []byte(render(migDownJWT, `allowed_algorithms: ["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"]`)), 0600))
+	require_NoError(t, os.WriteFile(confFile, []byte(render(migBackJWT, `allowed_algorithms: ["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"]`)), 0600))
 	require_NoError(t, s.Reload())
 
-	// Live PQ migAC is preserved (not deleted, principalPublicKey still accP1Pub)!
+	// Live migAC reflects the operator-signed preload update (not deleted).
 	migLive, err := s.LookupAccount(accOldPub)
 	require_NoError(t, err)
-	require_Equal(t, migLive.principalPublicKey(), accP1Pub)
+	require_Equal(t, migLive.principalPublicKey(), accOldPub)
 
 	// Ed25519-activated stream import no longer delivers!
 	require_NoError(t, ncMig.Publish("ed.msg", []byte("after-tighten")))

@@ -2891,22 +2891,8 @@ func (s *Server) reloadAuthorization(closeCallouts bool) {
 				accClaims, claimJWT, _ := s.fetchAccountClaims(accName)
 				if accClaims != nil {
 					if err := s.updateAccountWithClaimJWT(acc, claimJWT); err != nil {
-						if errors.Is(err, errAccountPublicKeyDowngrade) {
-							// Guardrail 4: never delete a live PQ account or let a downgraded
-							// MEM resolver preload overwrite it; restore the live JWT in the resolver.
-							s.Errorf("Reloaded: rejecting downgraded preload for account %q: %v", accName, err)
-							acc.mu.RLock()
-							liveJWT := acc.claimJWT
-							acc.mu.RUnlock()
-							if liveJWT != _EMPTY_ {
-								if mr, ok := s.AccountResolver().(*MemAccResolver); ok {
-									_ = mr.Store(accName, liveJWT)
-								}
-							}
-						} else {
-							s.Noticef("Reloaded: deleting account [bad claims]: %q", accName)
-							s.accounts.Delete(k)
-						}
+						s.Noticef("Reloaded: deleting account [bad claims]: %q", accName)
+						s.accounts.Delete(k)
 					}
 				} else {
 					s.Noticef("Reloaded: deleting account [removed]: %q", accName)

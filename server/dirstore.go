@@ -43,10 +43,7 @@ const (
 )
 
 // Returned if a delete is ignored, since the JWT was re-issued after it.
-var (
-	errJWTReissued               = errors.New("jwt was re-issued after the delete")
-	errAccountPublicKeyDowngrade = errors.New("cannot downgrade post-quantum account public_key to classical")
-)
+var errJWTReissued = errors.New("jwt was re-issued after the delete")
 
 // validatePathExists checks that the provided path exists and is a dir if requested
 func validatePathExists(path string, dir bool) (string, error) {
@@ -435,16 +432,6 @@ func normalizeDirStoreKey(publicKey string) string {
 	return publicKey
 }
 
-func isAccountPublicKeyDowngrade(existing, incoming *jwt.AccountClaims) bool {
-	if existing == nil || incoming == nil {
-		return false
-	}
-	if existing.PublicKey == _EMPTY_ || !nkeys.Algorithm(existing.PublicKey).IsPostQuantum() {
-		return false
-	}
-	return incoming.PublicKey == _EMPTY_ || !nkeys.Algorithm(incoming.PublicKey).IsPostQuantum()
-}
-
 func (store *DirJWTStore) pathForKey(publicKey string) string {
 	if len(publicKey) < 2 || !nkeys.IsValidID(publicKey) {
 		return _EMPTY_
@@ -563,19 +550,12 @@ func (store *DirJWTStore) delete(publicKey string, deletedAt int64, deleted *jwt
 		// Keep the latest delete.
 		if tomb == nil || tomb.IssuedAt < deletedAt {
 			if deleted == nil {
-				deleted = tomb
-			}
-			if deleted == nil {
 				deleted = &jwt.AccountClaims{}
 			}
-			tombClaims := *deleted
-			if tomb != nil && isAccountPublicKeyDowngrade(tomb, &tombClaims) {
-				tombClaims.PublicKey = tomb.PublicKey
-			}
-			tombClaims.Subject, tombClaims.IssuedAt = publicKey, deletedAt
+			deleted.Subject, deleted.IssuedAt = publicKey, deletedAt
 			// The tombstone has no signature, since a deleted JWT must be re-issued anyway.
 			header, _ := json.Marshal(jwt.Header{Type: jwt.TokenTypeJwt, Algorithm: jwt.AlgorithmNkey})
-			payload, err := json.Marshal(&tombClaims)
+			payload, err := json.Marshal(deleted)
 			if err != nil {
 				return err
 			}
@@ -670,16 +650,7 @@ func (store *DirJWTStore) save(publicKey string, theJWT string) error {
 			return err
 		}
 	}
-	// Monotonic PublicKey downgrade ratchet: never allow clearing a PQ PublicKey back to classical,
-	// including across delete/reissue tombstones (RenameDeleted).
-	if existingAC, err := readUnverified(path); err != nil {
-		store.Unlock()
-		return err
-	} else if isAccountPublicKeyDowngrade(existingAC, incomingAC) {
-		store.Unlock()
-		return errAccountPublicKeyDowngrade
-	}
-	if deleted, err := store.checkTombstone(path, incomingAC); err != nil {
+	if deleted, err := store.isDeleted(path, incomingAC.IssuedAt); err != nil {
 		store.Unlock()
 		return err
 	} else if deleted {
@@ -738,9 +709,6 @@ func (store *DirJWTStore) saveIfNewer(publicKey string, theJWT string) error {
 			if existingJWT.IssuedAt > newJWT.IssuedAt {
 				store.Unlock()
 				return nil
-			} else if isAccountPublicKeyDowngrade(decodeUnverified(string(existing)), incomingAC) {
-				store.Unlock()
-				return errAccountPublicKeyDowngrade
 			} else if existingJWT.IssuedAt == newJWT.IssuedAt && string(existing) >= theJWT {
 				// Keep the same JWT on all servers, if issued in the same second.
 				// The ID can't decide, it doesn't cover the account claims.
@@ -755,14 +723,10 @@ func (store *DirJWTStore) saveIfNewer(publicKey string, theJWT string) error {
 			}
 		}
 	}
-	// Don't bring back an account that was deleted after this JWT was issued,
-	// and preserve the PQ PublicKey downgrade ratchet across tombstones.
-	if deleted, err := store.checkTombstone(path, incomingAC); err != nil {
+	// Don't bring back an account that was deleted after this JWT was issued.
+	if deleted, err := store.isDeleted(path, incomingAC.IssuedAt); err != nil || deleted {
 		store.Unlock()
 		return err
-	} else if deleted {
-		store.Unlock()
-		return nil
 	}
 	cb := store.changed
 	changed, err := store.write(path, publicKey, theJWT)
@@ -775,17 +739,14 @@ func (store *DirJWTStore) saveIfNewer(publicKey string, theJWT string) error {
 	return nil
 }
 
-// checkTombstone checks any tombstone next to path for PQ PublicKey downgrade
-// (Guardrail 4 across RenameDeleted) and whether the tombstone covers incomingAC.
-func (store *DirJWTStore) checkTombstone(path string, incomingAC *jwt.AccountClaims) (bool, error) {
+// isDeleted returns whether the tombstone next to path covers a JWT issued at issuedAt.
+// A tombstone covers JWTs issued at or before the delete.
+func (store *DirJWTStore) isDeleted(path string, issuedAt int64) (bool, error) {
 	tomb, err := readUnverified(path + deletedSuffix)
 	if err != nil || tomb == nil {
 		return false, err
 	}
-	if isAccountPublicKeyDowngrade(tomb, incomingAC) {
-		return false, errAccountPublicKeyDowngrade
-	}
-	return incomingAC != nil && incomingAC.IssuedAt <= tomb.IssuedAt, nil
+	return issuedAt <= tomb.IssuedAt, nil
 }
 
 func xorAssign(lVal *[sha256.Size]byte, rVal [sha256.Size]byte) {

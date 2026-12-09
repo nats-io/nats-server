@@ -1690,7 +1690,7 @@ func (s *Server) configureResolver() error {
 			}
 			for _, e := range entries {
 				if err := ar.Store(e.key, e.jwt); err != nil {
-					if errors.Is(err, errAccountPublicKeyDowngrade) || errors.Is(err, errJWTReissued) {
+					if errors.Is(err, errJWTReissued) {
 						s.Warnf("Skipping preloaded account [%s]: %v", e.origKey, err)
 						continue
 					}
