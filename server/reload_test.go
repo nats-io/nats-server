@@ -8307,3 +8307,97 @@ func testConfigReloadAddsAccountServiceImport(t *testing.T, sysLine string) {
 		t.Fatalf("Service import between two accounts added by the same reload is not working: %v", err)
 	}
 }
+
+func TestConfigReloadFeatureFlags(t *testing.T) {
+	tmpl := `
+		listen: 127.0.0.1:-1
+		jetstream { store_dir: %q }
+		feature_flags { js_ack_fc_v2: %v, js_api_reply_v2: %v }
+		accounts {
+			A { jetstream: enabled, users [{user: a, password: pwd}] }
+			$SYS { users [{user: sys, password: pwd}] }
+		}
+	`
+	storeDir := t.TempDir()
+	conf := createConfFile(t, fmt.Appendf(nil, tmpl, storeDir, true, true))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s, nats.UserInfo("a", "pwd"))
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}})
+	require_NoError(t, err)
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "C", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+	for range 2 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+
+	sub, err := js.PullSubscribe("foo", "C", nats.Bind("TEST", "C"))
+	require_NoError(t, err)
+	fetchAck := func(prefix string) {
+		t.Helper()
+		msgs, err := sub.Fetch(1)
+		require_NoError(t, err)
+		require_True(t, strings.HasPrefix(msgs[0].Reply, prefix))
+		require_NoError(t, msgs[0].AckSync())
+	}
+
+	fetchAck("$JS.ACK._.")
+	require_True(t, strings.HasPrefix(s.infoReplySubject("A", "TEST", "C"), "$JSC.R._."))
+
+	snc := natsConnect(t, s.ClientURL(), nats.UserInfo("sys", "pwd"))
+	defer snc.Close()
+	statsz := natsSubSync(t, snc, fmt.Sprintf(serverStatsSubj, s.ID()))
+	natsFlush(t, snc)
+
+	changeCurrentConfigContentWithNewContent(t, conf, fmt.Appendf(nil, tmpl, storeDir, false, false))
+	require_NoError(t, s.Reload())
+
+	// The existing consumer switches to the v1 ack format.
+	fetchAck("$JS.ACK.TEST.C.")
+	require_Equal(t, len(strings.Split(s.infoReplySubject("A", "TEST", "C"), ".")), 3)
+
+	ci, err := js.ConsumerInfo("TEST", "C")
+	require_NoError(t, err)
+	require_Equal(t, ci.NumAckPending, 0)
+
+	// Statsz reflects the reloaded flags, skipping any sent before the reload.
+	expected := map[string]bool{
+		FeatureFlagJsAckFormatV2:      false,
+		FeatureFlagJsAPIReplyFormatV2: false,
+		FeatureFlagJsSnapshotSources:  true,
+	}
+	checkFor(t, 2*time.Second, 0, func() error {
+		msg := natsNexMsg(t, statsz, time.Second)
+		var m ServerStatsMsg
+		require_NoError(t, json.Unmarshal(msg.Data, &m))
+		if !maps.Equal(m.Server.FeatureFlags, expected) {
+			return fmt.Errorf("expected %v, got %v", expected, m.Server.FeatureFlags)
+		}
+		return nil
+	})
+}
+
+func TestConfigReloadFeatureFlagsLogging(t *testing.T) {
+	conf := createConfFile(t, []byte(`
+		listen: 127.0.0.1:-1
+		feature_flags { js_ack_fc_v2: true }
+	`))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	l := &captureNoticeLogger{}
+	s.SetLogger(l, false, false)
+
+	changeCurrentConfigContentWithNewContent(t, conf, []byte(`
+		listen: 127.0.0.1:-1
+		feature_flags { js_ack_fc_v2: false, js_ack_fc_v3: true }
+	`))
+	require_NoError(t, s.Reload())
+
+	checkNoticeContains(t, l, "Reloaded: feature_flags js_ack_fc_v2 = false")
+	checkNoticeContains(t, l, "Reloaded: feature_flags, unsupported: js_ack_fc_v3")
+}
