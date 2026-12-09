@@ -9749,3 +9749,70 @@ func TestConfigReloadFeatureFlagsLogging(t *testing.T) {
 	checkNoticeContains(t, l, "Reloaded: feature_flags js_ack_fc_v2 = false")
 	checkNoticeContains(t, l, "Reloaded: feature_flags, unsupported: js_ack_fc_v3")
 }
+
+func TestReloadMultiOperatorUnsortedAfterExpiry(t *testing.T) {
+	opEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opEdPub, _ := opEd.PublicKey()
+	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPQPub, _ := opPQ.PublicKey()
+	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	sysPub, _ := sysKP.PublicKey()
+
+	ocEd := jwt.NewOperatorClaims(opEdPub)
+	ocEd.Name = "OP-ED"
+	ocEd.SystemAccount = sysPub
+	opEdJWT, err := ocEd.Encode(opEd)
+	require_NoError(t, err)
+
+	exp := time.Now().Add(2 * time.Second).Unix()
+	ocPQ := jwt.NewOperatorClaims(opPQPub)
+	ocPQ.Name = "OP-PQ-EXP"
+	ocPQ.SystemAccount = sysPub
+	ocPQ.Expires = exp
+	opPQJWT, err := ocPQ.Encode(opPQ)
+	require_NoError(t, err)
+
+	sysJWT, err := jwt.NewAccountClaims(sysPub).Encode(opEd)
+	require_NoError(t, err)
+
+	// Force reverse Issuer order (opposite of imposeOrder).
+	edDec, err := jwt.DecodeOperatorClaims(opEdJWT)
+	require_NoError(t, err)
+	pqDec, err := jwt.DecodeOperatorClaims(opPQJWT)
+	require_NoError(t, err)
+	ops := []string{opEdJWT, opPQJWT}
+	if edDec.Issuer < pqDec.Issuer {
+		ops = []string{opPQJWT, opEdJWT}
+	}
+
+	render := func(pi string) []byte {
+		return fmt.Appendf(nil, `
+			listen: 127.0.0.1:-1
+			operators: [%q, %q]
+			system_account: %q
+			ping_interval: %q
+			resolver: MEMORY
+			resolver_preload: {
+				%s: %q
+			}
+		`, ops[0], ops[1], sysPub, pi, sysPub, sysJWT)
+	}
+
+	conf := createConfFile(t, render("2m"))
+	defer removeFile(t, conf)
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	for time.Now().Unix() <= exp {
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	// Multiple consecutive unrelated reloads must all succeed despite unsorted operators list.
+	for _, pi := range []string{"3m", "4m", "5m"} {
+		changeCurrentConfigContentWithNewContent(t, conf, render(pi))
+		require_NoError(t, s.Reload())
+	}
+}

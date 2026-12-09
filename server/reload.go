@@ -2195,7 +2195,7 @@ func checkReloadOptions(s *Server, curOpts, newOpts *Options) ([]option, error) 
 	// Allow unrelated reloads (e.g. TLS cert rotation) to proceed when the
 	// trusted operators themselves are unchanged, even if an operator is expired.
 	checkOperatorTime := true
-	if curOpts != nil && len(curOpts.TrustedOperators) > 0 && reflect.DeepEqual(curOpts.TrustedOperators, newOpts.TrustedOperators) {
+	if curOpts != nil && len(curOpts.TrustedOperators) > 0 && sameTrustedOperators(curOpts.TrustedOperators, newOpts.TrustedOperators) {
 		checkOperatorTime = false
 	}
 	if err := validateOptionsWithOperatorTimeCheck(newOpts, checkOperatorTime); err != nil {
@@ -2205,6 +2205,44 @@ func checkReloadOptions(s *Server, curOpts, newOpts *Options) ([]option, error) 
 		return nil, err
 	}
 	return diffOptions(s, curOpts, newOpts)
+}
+
+// sameTrustedOperators reports whether a and b contain the same operator claims
+// regardless of slice order, without mutating either slice (imposeOrder sorts
+// TrustedOperators in place during diffOptions).
+func sameTrustedOperators(a, b []*jwt.OperatorClaims) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	sa := append([]*jwt.OperatorClaims(nil), a...)
+	sb := append([]*jwt.OperatorClaims(nil), b...)
+	cmpOp := func(x, y *jwt.OperatorClaims) int {
+		if x == nil || y == nil {
+			if x == y {
+				return 0
+			}
+			if x == nil {
+				return -1
+			}
+			return 1
+		}
+		if c := cmp.Compare(x.Issuer, y.Issuer); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(x.Subject, y.Subject); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(x.IssuedAt, y.IssuedAt); c != 0 {
+			return c
+		}
+		return cmp.Compare(x.ID, y.ID)
+	}
+	slices.SortFunc(sa, cmpOp)
+	slices.SortFunc(sb, cmpOp)
+	return reflect.DeepEqual(sa, sb)
 }
 
 // For the purpose of comparing, impose a order on slice data types where order does not matter
