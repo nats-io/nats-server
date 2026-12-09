@@ -249,9 +249,9 @@ func (t *tlsOption) Apply(server *Server) {
 	server.mu.Lock()
 	tlsRequired := t.newValue != nil
 	server.info.TLSRequired = tlsRequired && !server.getOpts().AllowNonTLS
+	server.info.TLSVerify = tlsRequired && (t.newValue.ClientAuth == tls.RequireAndVerifyClientCert)
 	message := "disabled"
 	if tlsRequired {
-		server.info.TLSVerify = (t.newValue.ClientAuth == tls.RequireAndVerifyClientCert)
 		message = "enabled"
 	}
 	server.mu.Unlock()
