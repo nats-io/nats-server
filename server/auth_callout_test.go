@@ -5879,6 +5879,162 @@ func TestAuthCalloutNegativeSignerChecks(t *testing.T) {
 	})
 }
 
+func TestAuthCalloutAltServerIDSystemRequests(t *testing.T) {
+	// PQ operator -> server primary ID is ML-DSA-44 (NPQ...).
+	// Classical Ed25519 callout account -> server signs callout request with legacy Ed25519 key (N... != s.ID()).
+	// Verify $SYS.REQ.SERVER.<req.Server.ID>.IDZ, VARZ, and KICK all work via the alternate server ID.
+	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPQPub, _ := opPQ.PublicKey()
+
+	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	sysPub, _ := sysKP.PublicKey()
+	sysID, _ := sysKP.ID()
+
+	oc := jwt.NewOperatorClaims(opPQPub)
+	oc.Name = "OP-ALTID"
+	oc.SystemAccount = sysID
+	_, err = oc.Encode(opPQ)
+	require_NoError(t, err)
+
+	sysAC := jwt.NewAccountClaims(sysPub)
+	sysAC.Name = "SYS"
+	sysJWT, err := sysAC.Encode(opPQ)
+	require_NoError(t, err)
+
+	sysUser, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	sysUserPub, _ := sysUser.PublicKey()
+	sysUserSeed, _ := sysUser.Seed()
+	sysUserJWT, err := jwt.NewUserClaims(sysUserPub).Encode(sysKP)
+	require_NoError(t, err)
+	sysCreds, err := jwt.FormatUserConfigWithKey(sysUserJWT, sysUserSeed, sysPub)
+	require_NoError(t, err)
+	sysFile := filepath.Join(t.TempDir(), "sys.creds")
+	require_NoError(t, os.WriteFile(sysFile, sysCreds, 0600))
+
+	// Classical Ed25519 callout account.
+	accEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	accEdPub, _ := accEd.PublicKey()
+	svcEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	svcEdPub, _ := svcEd.PublicKey()
+	svcEdSeed, _ := svcEd.Seed()
+	svcEdJWT, err := jwt.NewUserClaims(svcEdPub).Encode(accEd)
+	require_NoError(t, err)
+	svcEdCreds, err := jwt.FormatUserConfig(svcEdJWT, svcEdSeed)
+	require_NoError(t, err)
+	svcEdFile := filepath.Join(t.TempDir(), "svc.creds")
+	require_NoError(t, os.WriteFile(svcEdFile, svcEdCreds, 0600))
+
+	ac := jwt.NewAccountClaims(accEdPub)
+	ac.Name = "AUTH-ED"
+	ac.Authorization.AuthUsers.Add(svcEdPub)
+	ac.Authorization.AllowedAccounts.Add(accEdPub)
+	acJWT, err := ac.Encode(opPQ)
+	require_NoError(t, err)
+
+	sentEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	sentEdPub, _ := sentEd.PublicKey()
+	sentUC := jwt.NewUserClaims(sentEdPub)
+	sentUC.BearerToken = true
+	sentJWT, err := sentUC.Encode(accEd)
+	require_NoError(t, err)
+
+	mr := &MemAccResolver{}
+	require_NoError(t, mr.Store(sysID, sysJWT))
+	require_NoError(t, mr.Store(accEdPub, acJWT))
+
+	opts := DefaultOptions()
+	opts.Port = -1
+	opts.TrustedOperators = []*jwt.OperatorClaims{oc}
+	opts.AccountResolver = mr
+	opts.DefaultSentinel = sentJWT
+	s := RunServer(opts)
+	defer s.Shutdown()
+
+	svcNC, err := nats.Connect(s.ClientURL(), nats.UserCredentials(svcEdFile))
+	require_NoError(t, err)
+	defer svcNC.Close()
+
+	var mu sync.Mutex
+	var altServerID string
+	var clientCID uint64
+
+	_, err = svcNC.Subscribe(AuthCalloutSubject, func(m *nats.Msg) {
+		ut, uerr := jwt.ParseUnverified(string(m.Data))
+		if uerr != nil {
+			return
+		}
+		req, ok := ut.UnverifiedClaims().(*jwt.AuthorizationRequestClaims)
+		if !ok {
+			return
+		}
+		mu.Lock()
+		altServerID = req.Server.ID
+		clientCID = req.ClientInformation.ID
+		mu.Unlock()
+		uc := jwt.NewUserClaims(req.UserNkey)
+		uJWT, _ := uc.Encode(accEd)
+		rc := jwt.NewAuthorizationResponseClaims(req.UserNkey)
+		rc.Audience = req.Server.ID
+		rc.Jwt = uJWT
+		rJWT, _ := rc.Encode(accEd)
+		_ = m.Respond([]byte(rJWT))
+	})
+	require_NoError(t, err)
+	require_NoError(t, svcNC.Flush())
+
+	closedCh := make(chan struct{}, 1)
+	clientNC, err := nats.Connect(s.ClientURL(), nats.NoReconnect(), nats.ClosedHandler(func(_ *nats.Conn) {
+		select {
+		case closedCh <- struct{}{}:
+		default:
+		}
+	}))
+	require_NoError(t, err)
+	defer clientNC.Close()
+
+	mu.Lock()
+	gotAltID := altServerID
+	gotCID := clientCID
+	mu.Unlock()
+	require_NotEqual(t, gotAltID, "")
+	require_NotEqual(t, gotAltID, s.ID())
+	require_True(t, gotCID > 0)
+
+	sysNC, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, sysFile))
+	require_NoError(t, err)
+	defer sysNC.Close()
+
+	// $SYS.REQ.SERVER.<altID>.IDZ returns this server's canonical ID.
+	resp, err := sysNC.Request(fmt.Sprintf("$SYS.REQ.SERVER.%s.IDZ", gotAltID), nil, 2*time.Second)
+	require_NoError(t, err)
+	var idResp ServerID
+	require_NoError(t, json.Unmarshal(resp.Data, &idResp))
+	require_Equal(t, idResp.ID, s.ID())
+
+	// $SYS.REQ.SERVER.<altID>.VARZ succeeds.
+	resp, err = sysNC.Request(fmt.Sprintf("$SYS.REQ.SERVER.%s.VARZ", gotAltID), nil, 2*time.Second)
+	require_NoError(t, err)
+	require_Contains(t, string(resp.Data), s.ID())
+
+	// $SYS.REQ.SERVER.<altID>.KICK disconnects the callout-authenticated client by CID.
+	kickPayload, err := json.Marshal(&KickClientReq{CID: gotCID})
+	require_NoError(t, err)
+	_, err = sysNC.Request(fmt.Sprintf("$SYS.REQ.SERVER.%s.KICK", gotAltID), kickPayload, 2*time.Second)
+	require_NoError(t, err)
+
+	select {
+	case <-closedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Expected client to be disconnected via alternate server ID KICK")
+	}
+}
+
 func TestAuthCalloutConfigModeIssuerDisallowedByAllowedAlgorithms(t *testing.T) {
 	issuerEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	require_NoError(t, err)

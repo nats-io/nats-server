@@ -144,6 +144,7 @@ type internal struct {
 	inboxPre       string
 	remoteStatsSub *subscription
 	lastStatsz     time.Time
+	altServerIDs   map[string]struct{}
 }
 
 // ServerStatsMsg is sent periodically with stats updates.
@@ -1542,6 +1543,37 @@ func (s *Server) subscribeServerDirectHandlers(serverID string, includePing bool
 		return fmt.Errorf("client LDM service: %w", err)
 	}
 	return nil
+}
+
+// ensureAltServerIDSubscribed registers $SYS.REQ.SERVER.<altID>.* aliases for an
+// auxiliary auth-callout signing server ID so callout services that receive
+// req.Server.ID can address this server (KICK, LDM, VARZ, CONNZ, etc.).
+func (s *Server) ensureAltServerIDSubscribed(altID string) {
+	if altID == _EMPTY_ {
+		return
+	}
+	s.mu.Lock()
+	if altID == s.info.ID || s.sys == nil {
+		s.mu.Unlock()
+		return
+	}
+	if s.sys.altServerIDs == nil {
+		s.sys.altServerIDs = make(map[string]struct{})
+	}
+	if _, ok := s.sys.altServerIDs[altID]; ok {
+		s.mu.Unlock()
+		return
+	}
+	s.sys.altServerIDs[altID] = struct{}{}
+	s.mu.Unlock()
+
+	if err := s.subscribeServerDirectHandlers(altID, false); err != nil {
+		s.mu.Lock()
+		if s.sys != nil {
+			delete(s.sys.altServerIDs, altID)
+		}
+		s.mu.Unlock()
+	}
 }
 
 // UserInfo returns basic information to a user about bound account and user permissions.

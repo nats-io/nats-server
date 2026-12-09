@@ -1982,6 +1982,7 @@ func (s *Server) authCalloutSigner(classical bool) (nkeys.KeyPair, string, error
 		if !s.isKeyAlgorithmAllowed(nkeys.AlgEd25519) {
 			return nil, _EMPTY_, fmt.Errorf("classical auth callout requires %s, which is disallowed by allowed_algorithms", jwt.AlgorithmNkey)
 		}
+		s.ensureAltServerIDSubscribed(s.legacyPub)
 		return s.legacyKP, s.legacyPub, nil
 	}
 	if s.kp.Algorithm().IsPostQuantum() && s.isKeyAlgorithmAllowed(s.kp.Algorithm()) {
@@ -1991,6 +1992,7 @@ func (s *Server) authCalloutSigner(classical bool) (nkeys.KeyPair, string, error
 	pqKP, pqPub := s.pqKP, s.pqPub
 	s.mu.RUnlock()
 	if pqKP != nil && s.isKeyAlgorithmAllowed(pqKP.Algorithm()) {
+		s.ensureAltServerIDSubscribed(pqPub)
 		return pqKP, pqPub, nil
 	}
 	// If allowed_algorithms was reloaded to a different PQ algorithm (e.g. ML-DSA-65),
@@ -2011,6 +2013,7 @@ func (s *Server) authCalloutSigner(classical bool) (nkeys.KeyPair, string, error
 		}
 		pqKP, pqPub = s.pqKP, s.pqPub
 		s.mu.Unlock()
+		s.ensureAltServerIDSubscribed(pqPub)
 		return pqKP, pqPub, nil
 	}
 	return nil, _EMPTY_, fmt.Errorf("no post-quantum server signing key algorithm is permitted by allowed_algorithms")
