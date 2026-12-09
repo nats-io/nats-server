@@ -3377,7 +3377,7 @@ func TestResolverPinnedAccountsFail(t *testing.T) {
 	srv, err := NewServer(LoadConfig(conf))
 	defer srv.Shutdown()
 	require_Error(t, err)
-	require_Contains(t, err.Error(), " is not a valid public account nkey")
+	require_Contains(t, err.Error(), " is not a valid account ID")
 
 	conf = createConfFile(t, []byte(fmt.Sprintf(cfgFmt, ojwt, "1, x")))
 	_, err = ProcessConfigFile(conf)

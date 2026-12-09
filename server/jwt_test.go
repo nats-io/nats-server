@@ -9889,7 +9889,7 @@ func TestJWTPQ2AccountPrincipalStrictAndLiveEviction(t *testing.T) {
 	require_True(t, ncSK.IsConnected())
 }
 
-func TestJWTPQ2ColdSysBootstrapGuardrail(t *testing.T) {
+func TestJWTPQ2ColdSysBootstrapPolicy(t *testing.T) {
 	sysKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	sysPub, _ := sysKP.PublicKey()
 
@@ -9993,7 +9993,7 @@ func TestJWTPQ2DowngradeRatchetAndPQOnlyAllowedAlgs(t *testing.T) {
 	s := RunServer(opts)
 	defer s.Shutdown()
 
-	// Guardrail 1: Migrated account JWT loads cleanly on PQ-only server; PQ user connects, Ed25519 user is rejected.
+	// Migrated account JWT loads cleanly on PQ-only server; PQ user connects, Ed25519 user is rejected.
 	uPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
 	uPQPub, _ := uPQ.PublicKey()
 	uPQSeed, _ := uPQ.Seed()
@@ -10025,7 +10025,7 @@ func TestJWTPQ2DowngradeRatchetAndPQOnlyAllowedAlgs(t *testing.T) {
 	}
 	require_Error(t, err)
 
-	// Guardrail 4: Attempting to downgrade PublicKey != "" back to "" is rejected!
+	// Attempting to downgrade PublicKey != "" back to "" must be rejected.
 	acDown := jwt.NewAccountClaims(accOldPub)
 	acDown.Name = "MIG"
 	acDownJWT, err := acDown.Encode(opPQ)
@@ -10598,4 +10598,373 @@ func TestJWTPQExpiredPreloadDoesNotAbortDirResolverStartup(t *testing.T) {
 			require_Contains(t, lineExp, "Authorization Violation")
 		})
 	}
+}
+
+func TestJWTActivationNegativeSignerChecks(t *testing.T) {
+	// Verify for both classical Ed25519 and PQ ML-DSA-44 exporter accounts:
+	// 1. Activation signed by a scoped signing key is rejected.
+	// 2. Activation signed by the account identity key under operator StrictSigningKeyUsage is rejected.
+	// 3. Activation signed by a valid unscoped signing key succeeds.
+	for _, tc := range []struct {
+		name string
+		alg  nkeys.Alg
+	}{
+		{"ed25519", nkeys.AlgEd25519},
+		{"mldsa44", nkeys.AlgMLDSA44},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, tc.alg)
+			require_NoError(t, err)
+			opPub, _ := opKP.PublicKey()
+			opSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, tc.alg)
+			require_NoError(t, err)
+			opSKPub, _ := opSK.PublicKey()
+
+			oc := jwt.NewOperatorClaims(opPub)
+			oc.Name = "OP-STRICT"
+			oc.StrictSigningKeyUsage = true
+			oc.SigningKeys.Add(opSKPub)
+			_, err = oc.Encode(opKP)
+			require_NoError(t, err)
+
+			expKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, tc.alg)
+			require_NoError(t, err)
+			expPub, _ := expKP.PublicKey()
+			expID, _ := expKP.ID()
+			expUnscopedSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, tc.alg)
+			require_NoError(t, err)
+			expUnscopedSKPub, _ := expUnscopedSK.PublicKey()
+			expScopedSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, tc.alg)
+			require_NoError(t, err)
+			expScopedSKPub, _ := expScopedSK.PublicKey()
+
+			impKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, tc.alg)
+			require_NoError(t, err)
+			impPub, _ := impKP.PublicKey()
+			impID, _ := impKP.ID()
+			impSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, tc.alg)
+			require_NoError(t, err)
+			impSKPub, _ := impSK.PublicKey()
+
+			expAC := jwt.NewAccountClaims(expPub)
+			expAC.Name = "EXP"
+			expAC.SigningKeys.Add(expUnscopedSKPub)
+			us := jwt.NewUserScope()
+			us.Key = expScopedSKPub
+			us.Role = "scoped"
+			expAC.SigningKeys.AddScopedSigner(us)
+			expAC.Exports.Add(&jwt.Export{
+				Name:                 "priv",
+				Subject:              "priv.>",
+				Type:                 jwt.Stream,
+				TokenReq:             true,
+				AccountTokenPosition: 0,
+			})
+			expJWT, err := expAC.Encode(opSK)
+			require_NoError(t, err)
+
+			makeActivation := func(signer nkeys.KeyPair, setIssuerAccount bool) string {
+				act := jwt.NewActivationClaims(impID)
+				act.ImportSubject = "priv.>"
+				act.ImportType = jwt.Stream
+				if setIssuerAccount {
+					act.IssuerAccount = expID
+				}
+				tok, aerr := act.Encode(signer)
+				require_NoError(t, aerr)
+				return tok
+			}
+
+			for _, sub := range []struct {
+				name       string
+				signer     nkeys.KeyPair
+				issAccount bool
+				expectOK   bool
+			}{
+				{"scoped_signer_rejected", expScopedSK, true, false},
+				{"identity_key_under_strict_rejected", expKP, false, false},
+				{"unscoped_signer_accepted", expUnscopedSK, true, true},
+			} {
+				t.Run(sub.name, func(t *testing.T) {
+					impAC := jwt.NewAccountClaims(impPub)
+					impAC.Name = "IMP"
+					impAC.SigningKeys.Add(impSKPub)
+					impAC.Imports.Add(&jwt.Import{
+						Name:    "priv",
+						Subject: "priv.>",
+						Account: expID,
+						Token:   makeActivation(sub.signer, sub.issAccount),
+						Type:    jwt.Stream,
+					})
+					impJWT, ierr := impAC.Encode(opSK)
+					require_NoError(t, ierr)
+
+					mr := &MemAccResolver{}
+					require_NoError(t, mr.Store(expID, expJWT))
+					require_NoError(t, mr.Store(impID, impJWT))
+
+					opts := DefaultOptions()
+					opts.Port = -1
+					opts.TrustedOperators = []*jwt.OperatorClaims{oc}
+					opts.AccountResolver = mr
+					s := RunServer(opts)
+					defer s.Shutdown()
+
+					// Load both accounts; verify whether the stream import was accepted.
+					_, err := s.LookupAccount(expID)
+					require_NoError(t, err)
+					impAcc, err := s.LookupAccount(impID)
+					require_NoError(t, err)
+					impAcc.mu.RLock()
+					numImports := len(impAcc.imports.streams)
+					impAcc.mu.RUnlock()
+					if sub.expectOK {
+						require_Equal(t, numImports, 1)
+					} else {
+						require_Equal(t, numImports, 0)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestJWTTrustedEmptySliceNotOperatorMode(t *testing.T) {
+	conf := createConfFile(t, []byte(`
+		port: -1
+		trusted: []
+	`))
+	defer removeFile(t, conf)
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	require_False(t, s.isOperatorMode())
+	nc, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+	require_NoError(t, err)
+	nc.Close()
+}
+
+type captureAllowedAlgNoticeLogger struct {
+	DummyLogger
+	mu   sync.Mutex
+	msgs []string
+}
+
+func (l *captureAllowedAlgNoticeLogger) Noticef(format string, v ...any) {
+	l.mu.Lock()
+	l.msgs = append(l.msgs, fmt.Sprintf(format, v...))
+	l.mu.Unlock()
+}
+
+func (l *captureAllowedAlgNoticeLogger) hasNotice(substr string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, m := range l.msgs {
+		if strings.Contains(m, substr) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestJWTAllowedAlgorithmsEd25519ExpandsAndLogs(t *testing.T) {
+	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+	oc := jwt.NewOperatorClaims(opPub)
+	oc.Name = "OP-ED"
+	opJWT, err := oc.Encode(opKP)
+	require_NoError(t, err)
+
+	accKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	accPub, _ := accKP.PublicKey()
+	acJWT, err := jwt.NewAccountClaims(accPub).Encode(opKP)
+	require_NoError(t, err)
+
+	userKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	userPub, _ := userKP.PublicKey()
+	userSeed, _ := userKP.Seed()
+	userJWT, err := jwt.NewUserClaims(userPub).Encode(accKP)
+	require_NoError(t, err)
+	creds, err := jwt.FormatUserConfig(userJWT, userSeed)
+	require_NoError(t, err)
+	credsFile := filepath.Join(t.TempDir(), "u.creds")
+	require_NoError(t, os.WriteFile(credsFile, creds, 0600))
+
+	conf := createConfFile(t, fmt.Appendf(nil, `
+		port: -1
+		allowed_algorithms: ["ed25519"]
+		operator: %s
+		resolver: MEMORY
+		resolver_preload: {
+			%s: %s
+		}
+	`, opJWT, accPub, acJWT))
+	defer removeFile(t, conf)
+
+	opts, err := ProcessConfigFile(conf)
+	require_NoError(t, err)
+	s, err := NewServer(opts)
+	require_NoError(t, err)
+	logger := &captureAllowedAlgNoticeLogger{}
+	s.SetLogger(logger, false, false)
+	go s.Start()
+	defer s.Shutdown()
+	require_True(t, s.ReadyForConnections(5*time.Second))
+
+	// Startup must emit an INFO log noting the expansion of "ed25519" to include "ed25519-nkey".
+	require_True(t, logger.hasNotice(`Expanded allowed_algorithms "ed25519" to also include "ed25519-nkey"`))
+
+	// v2 classical Ed25519 user (ed25519-nkey header) must connect cleanly.
+	nc, err := nats.Connect(s.ClientURL(), nats.UserCredentials(credsFile), nats.NoReconnect())
+	require_NoError(t, err)
+	nc.Close()
+}
+
+func TestJWTSystemAccountRejectsFullPQPublicKey(t *testing.T) {
+	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	sysPub, _ := sysKP.PublicKey()
+	sysID, _ := sysKP.ID()
+
+	oc := jwt.NewOperatorClaims(opPub)
+	oc.Name = "OP-PQ"
+	oc.SystemAccount = sysID
+	opJWT, err := oc.Encode(opKP)
+	require_NoError(t, err)
+	sysJWT, err := jwt.NewAccountClaims(sysPub).Encode(opKP)
+	require_NoError(t, err)
+
+	// Full PQ public key in system_account config must be rejected.
+	confBad := createConfFile(t, fmt.Appendf(nil, `
+		port: -1
+		operator: %s
+		system_account: %s
+		resolver: MEMORY
+		resolver_preload: {
+			%s: %s
+		}
+	`, opJWT, sysPub, sysID, sysJWT))
+	defer removeFile(t, confBad)
+	optsBad, err := ProcessConfigFile(confBad)
+	require_NoError(t, err)
+	sBad, err := NewServer(optsBad)
+	if sBad != nil {
+		sBad.Shutdown()
+	}
+	require_Error(t, err)
+	require_Contains(t, err.Error(), "is not a valid account ID")
+
+	// Canonical PQ account ID succeeds.
+	confOK := createConfFile(t, fmt.Appendf(nil, `
+		port: -1
+		operator: %s
+		system_account: %s
+		resolver: MEMORY
+		resolver_preload: {
+			%s: %s
+		}
+	`, opJWT, sysID, sysID, sysJWT))
+	defer removeFile(t, confOK)
+	sOK, _ := RunServerWithConfig(confOK)
+	defer sOK.Shutdown()
+	require_Equal(t, sOK.SystemAccount().Name, sysID)
+}
+
+func TestJWTOperatorURLIssuesNonBlockingAndPreloadWrongClaimType(t *testing.T) {
+	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+	oc := jwt.NewOperatorClaims(opPub)
+	oc.Name = "OP-URL"
+	// Trailing path in OperatorServiceURLs used to be ignored at startup; must remain non-blocking.
+	oc.OperatorServiceURLs.Add("nats://127.0.0.1:4222/")
+	opJWT, err := oc.Encode(opKP)
+	require_NoError(t, err)
+
+	opts := DefaultOptions()
+	opts.Port = -1
+	opts.TrustedOperators = []*jwt.OperatorClaims{oc}
+	opts.operatorJWT = []string{opJWT}
+	opts.AccountResolver = &MemAccResolver{}
+	s, err := NewServer(opts)
+	require_NoError(t, err)
+	s.Shutdown()
+
+	// Wrong claim type in resolver_preload reports the claim type instead of "<nil>".
+	accKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	accPub, _ := accKP.PublicKey()
+	uKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	uPub, _ := uKP.PublicKey()
+	uJWT, err := jwt.NewUserClaims(uPub).Encode(accKP)
+	require_NoError(t, err)
+
+	_, err = validateResolverPreloads(map[string]string{accPub: uJWT}, nil, nil, nil)
+	require_Error(t, err)
+	require_Contains(t, err.Error(), "expected account claim")
+	require_False(t, strings.Contains(err.Error(), "<nil>"))
+}
+
+func TestJWTLegacyClassicalAccountQuirksTolerated(t *testing.T) {
+	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+	oc := jwt.NewOperatorClaims(opPub)
+	oc.Name = "OP-LEGACY"
+	_, err = oc.Encode(opKP)
+	require_NoError(t, err)
+
+	accKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	accPub, _ := accKP.PublicKey()
+	skKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	skPub, _ := skKP.PublicKey()
+
+	// Construct a raw legacy v2.8.3-era classical account JWT containing:
+	// - the account's own key in signing_keys
+	// - duplicate signing keys
+	// - an invalid revocation key
+	now := time.Now().UTC().Unix()
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"typ":"JWT","alg":"ed25519-nkey"}`))
+	payloadJSON := fmt.Sprintf(`{"jti":"legacy-test-1","iat":%d,"iss":%q,"name":"LEGACY","sub":%q,"nats":{"type":"account","version":2,"limits":{"conn":-1,"subs":-1,"payload":-1},"signing_keys":[%q,%q,%q],"revocations":{"INVALID_REVOCATION_KEY":%d}}}`,
+		now, opPub, accPub, accPub, skPub, skPub, now)
+	payload := base64.RawURLEncoding.EncodeToString([]byte(payloadJSON))
+	signingInput := header + "." + payload
+	sig, err := opKP.Sign([]byte(signingInput))
+	require_NoError(t, err)
+	legacyAccJWT := signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
+
+	uKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	uPub, _ := uKP.PublicKey()
+	uSeed, _ := uKP.Seed()
+	uc := jwt.NewUserClaims(uPub)
+	uc.IssuerAccount = accPub
+	uJWT, err := uc.Encode(skKP)
+	require_NoError(t, err)
+	creds, err := jwt.FormatUserConfig(uJWT, uSeed)
+	require_NoError(t, err)
+	credsFile := filepath.Join(t.TempDir(), "legacy.creds")
+	require_NoError(t, os.WriteFile(credsFile, creds, 0600))
+
+	mr := &MemAccResolver{}
+	require_NoError(t, mr.Store(accPub, legacyAccJWT))
+	opts := DefaultOptions()
+	opts.Port = -1
+	opts.TrustedOperators = []*jwt.OperatorClaims{oc}
+	opts.AccountResolver = mr
+	s := RunServer(opts)
+	defer s.Shutdown()
+
+	nc, err := nats.Connect(s.ClientURL(), nats.UserCredentials(credsFile), nats.NoReconnect())
+	require_NoError(t, err)
+	nc.Close()
 }

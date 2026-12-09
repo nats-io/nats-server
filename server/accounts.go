@@ -94,26 +94,25 @@ type Account struct {
 	jsLimits     map[string]JetStreamAccountLimits
 	nrgAccount   string
 	limits
-	expired               atomic.Bool
-	incomplete            bool
-	signingKeys           map[string]jwt.Scope
-	signingKeyPubs        map[string]string
-	signerGen             uint64
-	principalID           string
-	principalPub          string
-	strictSigningKeyUsage bool
-	extAuth               *jwt.ExternalAuthorization
-	srv                   *Server // server this account is registered with (possibly nil)
-	lds                   string  // loop detection subject for leaf nodes
-	siReply               []byte  // service reply prefix, will form wildcard subscription.
-	siReplyOnce           sync.Once
-	eventIds              *nuid.NUID
-	eventIdsMu            sync.Mutex
-	defaultPerms          *Permissions
-	tags                  jwt.TagList
-	nameTag               string
-	lastLimErr            int64
-	routePoolIdx          int
+	expired        atomic.Bool
+	incomplete     bool
+	signingKeys    map[string]jwt.Scope
+	signingKeyPubs map[string]string
+	signerGen      uint64
+	principalID    string
+	principalPub   string
+	extAuth        *jwt.ExternalAuthorization
+	srv            *Server // server this account is registered with (possibly nil)
+	lds            string  // loop detection subject for leaf nodes
+	siReply        []byte  // service reply prefix, will form wildcard subscription.
+	siReplyOnce    sync.Once
+	eventIds       *nuid.NUID
+	eventIdsMu     sync.Mutex
+	defaultPerms   *Permissions
+	tags           jwt.TagList
+	nameTag        string
+	lastLimErr     int64
+	routePoolIdx   int
 	// If the trace destination is specified and a message with a traceParentHdr
 	// is received, and has the least significant bit of the last token set to 1,
 	// then if traceDestSampling is > 0 and < 100, a random value will be selected
@@ -3568,11 +3567,7 @@ func (a *Account) hasIssuerWithGen(issuer string) (jwt.Scope, bool, uint64) {
 func (a *Account) checkIssuerStillValid(issuer string, gen uint64) bool {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	if a.signerGen == gen {
-		return true
-	}
-	_, ok := a.hasIssuerNoLock(issuer)
-	return ok
+	return a.signerGen == gen
 }
 
 func (a *Account) getSignerGen() uint64 {
@@ -3717,8 +3712,8 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 	// checks at the end that mark imports of other accounts invalid.
 	a.cmu.Lock()
 
-	// Enforce immutable account identity (Subject == a.Name) and Guardrail 4
-	// (monotonic PublicKey downgrade ratchet) under the serialized claim lock.
+	// Enforce immutable account identity (Subject == a.Name) and the monotonic
+	// PublicKey downgrade ratchet under the serialized claim lock.
 	a.mu.RLock()
 	accName := a.Name
 	existingPrincipalPub := a.principalPub
@@ -3819,7 +3814,6 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 	// with parallel ID -> full pubkey map for PQ verification)
 	a.principalID = ac.PrincipalID()
 	a.principalPub = ac.PrincipalPublicKey()
-	a.strictSigningKeyUsage = ac.StrictSigningKeyUsage
 
 	a.signingKeys = nil
 	a.signingKeyPubs = nil
@@ -4036,10 +4030,7 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 	a.cmu.Lock()
 
 	// Now let's apply any needed changes from import/export changes.
-	// Also refresh if old had stream imports, since a.imports.streams was temporarily
-	// cleared while unlocked above and concurrent client SUBs in that window may have
-	// missed shadow subscriptions.
-	if len(old.imports.streams) > 0 || !a.checkStreamImportsEqual(old) {
+	if !a.checkStreamImportsEqual(old) {
 		awcsti := map[string]struct{}{a.Name: {}}
 		for _, c := range a.getClients() {
 			c.processSubsOnConfigReload(awcsti)

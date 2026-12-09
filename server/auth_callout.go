@@ -89,7 +89,7 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 		}
 	}
 
-	// Determine outbound request signing mode (Guardrail 5):
+	// Determine outbound request signing mode:
 	// - Non-operator mode: classical Ed25519 unless XKey is X-Wing or Issuer is PQ or Ed25519 is disallowed.
 	// - Operator mode: PQ ML-DSA when XKey is X-Wing, OR all AuthUsers are PQ, OR Ed25519 is disallowed;
 	//   otherwise classical Ed25519 for zero-downtime rolling callout upgrades.
@@ -165,7 +165,7 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 		}
 
 		// Inbound responses accept any valid key from the account/issuer allowed by server
-		// allowed_algorithms, independent of outbound request signing mode (Guardrail 5).
+		// allowed_algorithms, independent of outbound request signing mode.
 		verifyOpts := s.verifyOptions()
 		var resolveRespKey jwt.KeyResolver
 		if isOperatorMode {
@@ -208,7 +208,7 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 		}
 
 		// Always verify outer response issuer authorization (even when encrypted),
-		// enforcing the unified 2-step rule in operator mode (Guardrail 1).
+		// enforcing the unified 2-step rule in operator mode.
 		if isOperatorMode {
 			if (cr.IssuerAccount == _EMPTY_ && cr.Issuer != account) ||
 				(cr.IssuerAccount != _EMPTY_ && cr.IssuerAccount != account) {

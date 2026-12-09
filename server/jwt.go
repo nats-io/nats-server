@@ -41,40 +41,80 @@ func canonicalKeyID(pubOrID string) string {
 	return pubOrID
 }
 
+type supportedAlgorithm struct {
+	jwtAlg  string
+	nkeyAlg nkeys.Alg
+}
+
+// supportedAlgorithms is the single ordered source of truth for allowed_algorithms
+// validation, JWT-to-NKey mapping, and server key algorithm preference.
+var supportedAlgorithms = []supportedAlgorithm{
+	{jwtAlg: jwt.AlgorithmMLDSA44, nkeyAlg: nkeys.AlgMLDSA44},
+	{jwtAlg: jwt.AlgorithmMLDSA65, nkeyAlg: nkeys.AlgMLDSA65},
+	{jwtAlg: jwt.AlgorithmMLDSA87, nkeyAlg: nkeys.AlgMLDSA87},
+	{jwtAlg: jwt.AlgorithmNkey, nkeyAlg: nkeys.AlgEd25519},
+	{jwtAlg: jwt.AlgorithmNkeyOld, nkeyAlg: nkeys.AlgEd25519},
+}
+
+func lookupSupportedAlgorithm(alg string) (supportedAlgorithm, bool) {
+	for _, sa := range supportedAlgorithms {
+		if strings.EqualFold(sa.jwtAlg, alg) {
+			return sa, true
+		}
+	}
+	return supportedAlgorithm{}, false
+}
+
 func validateAllowedAlgorithms(algs []string) error {
 	for _, alg := range algs {
-		if !jwt.IsAllowedAlgorithm(alg) {
+		if _, ok := lookupSupportedAlgorithm(alg); !ok {
 			return fmt.Errorf("unsupported algorithm %q in allowed_algorithms", alg)
 		}
 	}
 	return nil
 }
 
+// expandAllowedAlgorithms returns the effective allowed JWT algorithm list.
+// When "ed25519" is specified without "ed25519-nkey", "ed25519-nkey" is added
+// so v2 classical JWTs are accepted alongside v1 JWTs.
+func expandAllowedAlgorithms(algs []string) ([]string, bool) {
+	if len(algs) == 0 {
+		return nil, false
+	}
+	out := make([]string, 0, len(algs)+1)
+	var hasEdOld, hasEdNkey bool
+	for _, a := range algs {
+		out = append(out, a)
+		switch strings.ToLower(a) {
+		case jwt.AlgorithmNkeyOld:
+			hasEdOld = true
+		case jwt.AlgorithmNkey:
+			hasEdNkey = true
+		}
+	}
+	if hasEdOld && !hasEdNkey {
+		out = append(out, jwt.AlgorithmNkey)
+		return out, true
+	}
+	return out, false
+}
+
 func nkeyAlgForJWTAlg(alg string) (nkeys.Alg, bool) {
-	switch alg {
-	case jwt.AlgorithmMLDSA44:
-		return nkeys.AlgMLDSA44, true
-	case jwt.AlgorithmMLDSA65:
-		return nkeys.AlgMLDSA65, true
-	case jwt.AlgorithmMLDSA87:
-		return nkeys.AlgMLDSA87, true
-	}
-	switch strings.ToLower(alg) {
-	case jwt.AlgorithmNkey, jwt.AlgorithmNkeyOld:
-		return nkeys.AlgEd25519, true
-	default:
-		return nkeys.AlgUnknown, false
-	}
+	sa, ok := lookupSupportedAlgorithm(alg)
+	return sa.nkeyAlg, ok
 }
 
 func allowedKeyAlgsFromList(algs []string) map[nkeys.Alg]struct{} {
+	m := make(map[nkeys.Alg]struct{}, len(supportedAlgorithms))
 	if len(algs) == 0 {
-		algs = jwt.AllowedAlgorithms()
+		for _, sa := range supportedAlgorithms {
+			m[sa.nkeyAlg] = struct{}{}
+		}
+		return m
 	}
-	m := make(map[nkeys.Alg]struct{}, len(algs))
 	for _, a := range algs {
-		if ka, ok := nkeyAlgForJWTAlg(a); ok {
-			m[ka] = struct{}{}
+		if sa, ok := lookupSupportedAlgorithm(a); ok {
+			m[sa.nkeyAlg] = struct{}{}
 		}
 	}
 	return m
@@ -102,13 +142,11 @@ func preferredPQServerKeyAlg(opts *Options) nkeys.Alg {
 			}
 		}
 	}
-	for _, pref := range []nkeys.Alg{
-		nkeys.AlgMLDSA44,
-		nkeys.AlgMLDSA65,
-		nkeys.AlgMLDSA87,
-	} {
-		if _, ok := allowed[pref]; ok {
-			return pref
+	for _, sa := range supportedAlgorithms {
+		if sa.nkeyAlg.IsPostQuantum() {
+			if _, ok := allowed[sa.nkeyAlg]; ok {
+				return sa.nkeyAlg
+			}
 		}
 	}
 	return nkeys.AlgUnknown
@@ -153,7 +191,12 @@ func serverKeyAlgForOptions(opts *Options) nkeys.Alg {
 	if edAllowed {
 		return nkeys.AlgEd25519
 	}
-	return nkeys.AlgMLDSA44
+	for _, sa := range supportedAlgorithms {
+		if _, ok := allowed[sa.nkeyAlg]; ok {
+			return sa.nkeyAlg
+		}
+	}
+	return supportedAlgorithms[0].nkeyAlg
 }
 
 // ReadOperatorJWT will read a jwt file for an operator claim. This can be a decorated file.
@@ -228,6 +271,19 @@ func wipeSlice(buf []byte) {
 // assigned trusted keys and trusted operators. If operators are defined we
 // will expand the trusted keys in options.
 func validateTrustedOperators(o *Options) error {
+	return validateTrustedOperatorsWithTimeCheck(o, true)
+}
+
+func firstBlockingValidationIssue(vr *jwt.ValidationResults, includeTimeChecks bool) *jwt.ValidationIssue {
+	for _, issue := range vr.Issues {
+		if issue.Blocking || (includeTimeChecks && issue.TimeCheck) {
+			return issue
+		}
+	}
+	return nil
+}
+
+func validateTrustedOperatorsWithTimeCheck(o *Options, checkTime bool) error {
 	if len(o.TrustedOperators) == 0 {
 		// if we have no operator, default sentinel shouldn't be set
 		if o.DefaultSentinel != _EMPTY_ {
@@ -283,7 +339,9 @@ func validateTrustedOperators(o *Options) error {
 		operatorSystemAccount = opSysID
 	}
 	if o.SystemAccount != _EMPTY_ {
-		o.SystemAccount = canonicalKeyID(o.SystemAccount)
+		if !nkeys.IsValidAccountID(o.SystemAccount) {
+			return fmt.Errorf("system_account %q is not a valid account ID", o.SystemAccount)
+		}
 	}
 	if o.SystemAccount != _EMPTY_ && operatorSystemAccount != _EMPTY_ && o.SystemAccount != operatorSystemAccount {
 		return fmt.Errorf("system_account in config and operator JWT must be identical")
@@ -299,20 +357,26 @@ func validateTrustedOperators(o *Options) error {
 		}
 	}
 
-	allowedKeyAlgs := allowedKeyAlgsFromList(o.AllowedAlgorithms)
+	expandedAlgs, _ := expandAllowedAlgorithms(o.AllowedAlgorithms)
+	allowedKeyAlgs := allowedKeyAlgsFromList(expandedAlgs)
 	var allowedJWTAlgs map[string]struct{}
-	if len(o.AllowedAlgorithms) > 0 {
-		allowedJWTAlgs = make(map[string]struct{}, len(o.AllowedAlgorithms))
-		for _, a := range o.AllowedAlgorithms {
+	if len(expandedAlgs) > 0 {
+		allowedJWTAlgs = make(map[string]struct{}, len(expandedAlgs))
+		for _, a := range expandedAlgs {
 			allowedJWTAlgs[strings.ToLower(a)] = struct{}{}
 		}
 	}
 	srvMajor, srvMinor, srvUpdate, _ := versionComponents(VERSION)
 	for _, opc := range o.TrustedOperators {
+		// Validate operator claims without letting optional URL formatting issues
+		// block server startup or config reload.
+		opCopy := *opc
+		opCopy.AccountServerURL = _EMPTY_
+		opCopy.OperatorServiceURLs = nil
 		vr := jwt.CreateValidationResults()
-		opc.Validate(vr)
-		if vr.IsBlocking(true) {
-			return fmt.Errorf("operator %s is not valid: %v", opc.Subject, vr.Issues[0])
+		opCopy.Validate(vr)
+		if issue := firstBlockingValidationIssue(vr, checkTime); issue != nil {
+			return fmt.Errorf("operator %s is not valid: %v", opc.Subject, issue)
 		}
 		if _, ok := allowedKeyAlgs[nkeys.Algorithm(opc.Issuer)]; !ok {
 			return fmt.Errorf("operator %s uses disallowed algorithm %q", opc.Subject, nkeys.Algorithm(opc.Issuer))
@@ -371,7 +435,7 @@ func validateTrustedOperators(o *Options) error {
 	if len(o.resolverPinnedAccounts) > 0 {
 		for key := range o.resolverPinnedAccounts {
 			if !nkeys.IsValidAccountID(key) {
-				return fmt.Errorf("pinned account key %q is not a valid public account nkey", key)
+				return fmt.Errorf("pinned account key %q is not a valid account ID", key)
 			}
 		}
 		// ensure the system account (belonging to the operator can always connect)

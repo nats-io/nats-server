@@ -1009,7 +1009,9 @@ func ProcessConfigFile(configFile string) (*Options, error) {
 		if cerr, ok := err.(*processConfigErr); ok && len(cerr.Errors()) == 0 {
 			return opts, nil
 		}
-
+		if opts.AccountResolver != nil {
+			opts.AccountResolver.Close()
+		}
 		return nil, err
 	}
 	return opts, nil
@@ -6325,7 +6327,11 @@ func setBaselineOptions(opts *Options) {
 		opts.MaxControlLine = MAX_CONTROL_LINE_SIZE
 	}
 	if opts.MaxConnectLine <= 0 {
-		opts.MaxConnectLine = max(MAX_CONNECT_LINE_SIZE, opts.MaxControlLine)
+		if opts.MaxControlLine >= MAX_CONTROL_LINE_SIZE && optsNeedsLargeConnectLine(opts) {
+			opts.MaxConnectLine = max(MAX_CONNECT_LINE_SIZE, opts.MaxControlLine)
+		} else {
+			opts.MaxConnectLine = opts.MaxControlLine
+		}
 	}
 	if opts.MaxPayload == 0 {
 		opts.MaxPayload = MAX_PAYLOAD_SIZE
@@ -6401,6 +6407,45 @@ func setBaselineOptions(opts *Options) {
 	if opts.JetStreamLimits.DefaultMaxConsumers == 0 {
 		opts.JetStreamLimits.DefaultMaxConsumers = JSDefaultMaxConsumersPerStream
 	}
+}
+
+// optsNeedsLargeConnectLine reports whether the server configuration uses
+// operator mode or any post-quantum NKey/XKey that requires larger CONNECT
+// frames than the classical 4 KiB control-line default.
+func optsNeedsLargeConnectLine(opts *Options) bool {
+	if opts == nil {
+		return false
+	}
+	if len(opts.TrustedOperators) > 0 || len(opts.TrustedKeys) > 0 {
+		return true
+	}
+	for _, nk := range opts.Nkeys {
+		if nk != nil && nkeys.Algorithm(nk.Nkey).IsPostQuantum() {
+			return true
+		}
+	}
+	if opts.LeafNode.Nkey != _EMPTY_ && nkeys.Algorithm(opts.LeafNode.Nkey).IsPostQuantum() {
+		return true
+	}
+	if opts.Proxies != nil {
+		for _, p := range opts.Proxies.Trusted {
+			if p != nil && nkeys.Algorithm(p.Key).IsPostQuantum() {
+				return true
+			}
+		}
+	}
+	if opts.AuthCallout != nil {
+		if nkeys.Algorithm(opts.AuthCallout.Issuer).IsPostQuantum() ||
+			nkeys.Algorithm(opts.AuthCallout.XKey).IsPostQuantum() {
+			return true
+		}
+		for _, u := range opts.AuthCallout.AuthUsers {
+			if nkeys.Algorithm(u).IsPostQuantum() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func getDefaultAuthTimeout(tls *tls.Config, tlsTimeout float64) float64 {

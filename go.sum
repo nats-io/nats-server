@@ -6,8 +6,8 @@ github.com/klauspost/compress v1.20.4 h1:dD0v/bvxtjCBqQu6sx1TNWkalEY5lNTIe+HY9w8
 github.com/klauspost/compress v1.20.4/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
 github.com/minio/highwayhash v1.0.4 h1:asJizugGgchQod2ja9NJlGOWq4s7KsAWr5XUc9Clgl4=
 github.com/minio/highwayhash v1.0.4/go.mod h1:GGYsuwP/fPD6Y9hMiXuapVvlIUEhFhMTh0rxU3ik1LQ=
-github.com/nats-io/jwt/v2 v2.8.4-0.20261208174056-ed3f7b6cfb7f h1:amgtlxUphQjPhFw4NMIrg+g7KHg0E3gvIKnt8UdXS/I=
-github.com/nats-io/jwt/v2 v2.8.4-0.20261208174056-ed3f7b6cfb7f/go.mod h1:MvR7bQspPoo+AdXNbysW2ip+Q79W8LyvMkhENHYGdgI=
+github.com/nats-io/jwt/v2 v2.8.4-0.20261208232623-5f54f6e6661c h1:/kSCR2PaPq4hOuwCwLPxmAWEhzzNTc0ubri7MIfJrf0=
+github.com/nats-io/jwt/v2 v2.8.4-0.20261208232623-5f54f6e6661c/go.mod h1:MvR7bQspPoo+AdXNbysW2ip+Q79W8LyvMkhENHYGdgI=
 github.com/nats-io/nats.go v1.55.0 h1:Ng8QKHdvdHIWoaiq0+d/aH1BWkxvcJxWJ0Y/9BPKx3M=
 github.com/nats-io/nats.go v1.55.0/go.mod h1:y+DZoD1oBOYfZTU681eTUiUjI0vbqYGixNVFHcjHJ0k=
 github.com/nats-io/nkeys v0.4.19-0.20261208071932-805a40c6a293 h1:rycuOelhNoMehY2FCJp4zZ9hnD3U0uwqJuLsESjxBnM=

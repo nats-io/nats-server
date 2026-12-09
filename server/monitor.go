@@ -1848,6 +1848,8 @@ func (s *Server) updateVarzConfigReloadableFields(v *Varz) {
 	v.AuthTimeout = opts.AuthTimeout
 	v.MaxControlLine = opts.MaxControlLine
 	v.MaxConnectLine = opts.MaxConnectLine
+	v.TrustedOperatorsJwt = opts.operatorJWT
+	v.TrustedOperatorsClaim = opts.TrustedOperators
 	v.MaxPayload = int(opts.MaxPayload)
 	v.MaxPending = opts.MaxPending
 	v.TLSTimeout = opts.TLSTimeout
