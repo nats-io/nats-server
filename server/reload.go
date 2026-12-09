@@ -403,6 +403,37 @@ func (u *metadataOption) IsStatszChange() bool {
 	return true
 }
 
+// featureFlagsOption implements the option interface for the `feature_flags` setting.
+type featureFlagsOption struct {
+	noopOption  // No-op, flags are read from the reloaded options.
+	oldValue    map[string]bool
+	newValue    map[string]bool
+	unsupported []string
+}
+
+func (f *featureFlagsOption) Apply(server *Server) {
+	var logged bool
+	for _, k := range slices.Sorted(maps.Keys(f.newValue)) {
+		if v := f.newValue[k]; v != f.oldValue[k] {
+			server.Noticef("Reloaded: feature_flags %s = %v", k, v)
+			logged = true
+		}
+	}
+	// Ignored like on startup, logged so a misspelled flag is noticed.
+	if len(f.unsupported) > 0 {
+		server.Noticef("Reloaded: feature_flags, unsupported: %s", strings.Join(f.unsupported, ", "))
+		logged = true
+	}
+	// No effective value changed, e.g. a flag was set to its default.
+	if !logged {
+		server.Noticef("Reloaded: feature_flags")
+	}
+}
+
+func (f *featureFlagsOption) IsStatszChange() bool {
+	return true
+}
+
 // usersOption implements the option interface for the authorization `users`
 // setting.
 type usersOption struct {
@@ -2325,6 +2356,12 @@ func diffOptions(s *Server, oldOpts, newOpts *Options) ([]option, error) {
 			diffOpts = append(diffOpts, &tagsOption{})
 		case "metadata":
 			diffOpts = append(diffOpts, &metadataOption{})
+		case "featureflags":
+			diffOpts = append(diffOpts, &featureFlagsOption{
+				oldValue:    oldOpts.getMergedFeatureFlags(),
+				newValue:    newOpts.getMergedFeatureFlags(),
+				unsupported: newOpts.getUnsupportedFeatureFlags(),
+			})
 		case "authorization":
 			diffOpts = append(diffOpts, &authorizationOption{})
 		case "authtimeout":

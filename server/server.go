@@ -190,6 +190,7 @@ type Server struct {
 	configFile          string
 	optsMu              sync.RWMutex
 	opts                *Options
+	jsAckV2             atomic.Bool // Cached js_ack_fc_v2 flag, read on every delivery.
 	running             atomic.Bool
 	shutdown            atomic.Bool
 	listener            net.Listener
@@ -864,6 +865,8 @@ func NewServer(opts *Options) (*Server, error) {
 	// queue to exist at all times).
 	s.delayedAPIResponses = newIPQueue[*delayedAPIResponse](s, "delayed API responses")
 
+	s.jsAckV2.Store(opts.getFeatureFlag(FeatureFlagJsAckFormatV2))
+
 	// By default we'll allow account NRG.
 	s.accountNRGAllowed.Store(true)
 
@@ -1312,6 +1315,7 @@ func (s *Server) getOpts() *Options {
 func (s *Server) setOpts(opts *Options) {
 	s.optsMu.Lock()
 	s.opts = opts
+	s.jsAckV2.Store(opts.getFeatureFlag(FeatureFlagJsAckFormatV2))
 	s.optsMu.Unlock()
 }
 
