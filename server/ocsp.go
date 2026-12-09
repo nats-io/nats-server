@@ -990,7 +990,8 @@ func validOCSPResponse(r *ocsp.Response) error {
 		t := r.NextUpdate.Format(time.RFC3339Nano)
 		return fmt.Errorf("invalid ocsp NextUpdate, is past time: %s", t)
 	}
-	if r.ThisUpdate.After(time.Now()) {
+	// Allow for the OCSP responder's clock being ahead of ours.
+	if r.ThisUpdate.After(time.Now().Add(certidp.DefaultAllowedClockSkew)) {
 		t := r.ThisUpdate.Format(time.RFC3339Nano)
 		return fmt.Errorf("invalid ocsp ThisUpdate, is future time: %s", t)
 	}
