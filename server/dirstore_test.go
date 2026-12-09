@@ -443,6 +443,176 @@ func TestDirStoreMergeTieBreak(t *testing.T) {
 	require_Equal(t, fromA, fromB)
 }
 
+// sameSecondJWTs returns two different JWTs for pubKey issued in the same
+// second, the one that sorts higher first.
+func sameSecondJWTs(t *testing.T, accKey nkeys.KeyPair, pubKey string) (string, string) {
+	t.Helper()
+	for {
+		claim := jwt.NewAccountClaims(pubKey)
+		jwt1, err := claim.Encode(accKey)
+		require_NoError(t, err)
+		claim.Tags.Add("other")
+		jwt2, err := claim.Encode(accKey)
+		require_NoError(t, err)
+		c1, err := jwt.DecodeGeneric(jwt1)
+		require_NoError(t, err)
+		c2, err := jwt.DecodeGeneric(jwt2)
+		require_NoError(t, err)
+		if c1.IssuedAt != c2.IssuedAt {
+			continue
+		}
+		if jwt1 > jwt2 {
+			return jwt1, jwt2
+		}
+		return jwt2, jwt1
+	}
+}
+
+// syncDirStores merges the pack from sends during resolver sync into to.
+func syncDirStores(t *testing.T, from, to *DirJWTStore) {
+	t.Helper()
+	require_NoError(t, from.packWalk(1, true, func(msg string) {
+		require_NoError(t, to.Merge(msg))
+	}))
+}
+
+func TestDirStoreSyncKeepsSameSecondPush(t *testing.T) {
+	accKey, err := nkeys.CreateAccount()
+	require_NoError(t, err)
+	pubKey, err := accKey.PublicKey()
+	require_NoError(t, err)
+	high, low := sameSecondJWTs(t, accKey, pubKey)
+
+	for _, tc := range []struct{ name, stored, pushed string }{
+		{"push-sorts-lower", high, low},
+		{"push-sorts-higher", low, high},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Three servers store a JWT, then two of them get a push of
+			// another JWT issued in the same second, and the third misses it.
+			var stores []*DirJWTStore
+			for range 3 {
+				s, err := NewExpiringDirJWTStore(t.TempDir(), false, true, NoDelete, 0, 0, true, 0, nil)
+				require_NoError(t, err)
+				defer s.Close()
+				require_NoError(t, s.SaveAcc(pubKey, tc.stored))
+				stores = append(stores, s)
+			}
+			require_NoError(t, stores[0].SaveAcc(pubKey, tc.pushed))
+			require_NoError(t, stores[1].SaveAcc(pubKey, tc.pushed))
+
+			// Sync in every direction, the missed server's own pack first.
+			syncDirStores(t, stores[2], stores[0])
+			syncDirStores(t, stores[2], stores[1])
+			syncDirStores(t, stores[0], stores[2])
+			syncDirStores(t, stores[1], stores[2])
+			for i, s := range stores {
+				got, err := s.LoadAcc(pubKey)
+				require_NoError(t, err)
+				if got != tc.pushed {
+					t.Fatalf("store %d undid the push", i)
+				}
+			}
+		})
+	}
+}
+
+func TestDirStoreSyncSameSecondPushToFreshPeer(t *testing.T) {
+	accKey, err := nkeys.CreateAccount()
+	require_NoError(t, err)
+	pubKey, err := accKey.PublicKey()
+	require_NoError(t, err)
+	high, low := sameSecondJWTs(t, accKey, pubKey)
+
+	// a replaced high with low by a push. b only ever saw high, from a peer
+	// that missed the push, and then syncs with a.
+	a, err := NewExpiringDirJWTStore(t.TempDir(), false, true, NoDelete, 0, 0, true, 0, nil)
+	require_NoError(t, err)
+	defer a.Close()
+	b, err := NewExpiringDirJWTStore(t.TempDir(), false, true, NoDelete, 0, 0, true, 0, nil)
+	require_NoError(t, err)
+	defer b.Close()
+	require_NoError(t, a.SaveAcc(pubKey, high))
+	require_NoError(t, a.SaveAcc(pubKey, low))
+	require_NoError(t, b.Merge(fmt.Sprintf("%s|%s", pubKey, high)))
+	syncDirStores(t, a, b)
+	syncDirStores(t, b, a)
+	for _, s := range []*DirJWTStore{a, b} {
+		got, err := s.LoadAcc(pubKey)
+		require_NoError(t, err)
+		require_Equal(t, got, low)
+	}
+
+	// Pushing high again makes it current, and sync keeps it.
+	require_NoError(t, a.SaveAcc(pubKey, high))
+	require_NoError(t, b.SaveAcc(pubKey, high))
+	syncDirStores(t, a, b)
+	syncDirStores(t, b, a)
+	for _, s := range []*DirJWTStore{a, b} {
+		got, err := s.LoadAcc(pubKey)
+		require_NoError(t, err)
+		require_Equal(t, got, high)
+	}
+}
+
+func TestDirStoreSupersededListLifecycle(t *testing.T) {
+	accKey, err := nkeys.CreateAccount()
+	require_NoError(t, err)
+	pubKey, err := accKey.PublicKey()
+	require_NoError(t, err)
+	high, low := sameSecondJWTs(t, accKey, pubKey)
+
+	s, err := NewExpiringDirJWTStore(t.TempDir(), false, true, HardDelete, 0, 0, true, 0, nil)
+	require_NoError(t, err)
+	defer s.Close()
+	path := s.pathForKey(pubKey)
+	listExists := func() bool {
+		_, err := os.Stat(path + supersededSuffix)
+		return err == nil
+	}
+
+	// No list for a first push, or for a push of the same JWT.
+	require_NoError(t, s.SaveAcc(pubKey, high))
+	require_NoError(t, s.SaveAcc(pubKey, high))
+	require_False(t, listExists())
+
+	// A same-second replacement lists the replaced JWT, and is sent with the pack.
+	require_NoError(t, s.SaveAcc(pubKey, low))
+	require_True(t, listExists())
+	var pack []string
+	require_NoError(t, s.packWalk(1, true, func(msg string) { pack = append(pack, msg) }))
+	require_Equal(t, len(pack), 2)
+	require_True(t, strings.HasPrefix(pack[0], packSupersededPrefix+pubKey+"|"))
+	require_Equal(t, pack[1], fmt.Sprintf("%s|%s", pubKey, low))
+	// The pack for clients holds only the JWT.
+	pack = nil
+	require_NoError(t, s.PackWalk(1, func(msg string) { pack = append(pack, msg) }))
+	require_Equal(t, len(pack), 1)
+
+	// A newer JWT from a peer drops the list, and an older list is ignored.
+	time.Sleep(time.Until(time.Unix(time.Now().Unix()+1, 0)))
+	claim := jwt.NewAccountClaims(pubKey)
+	claim.Tags.Add("newer")
+	newer, err := claim.Encode(accKey)
+	require_NoError(t, err)
+	require_NoError(t, s.Merge(fmt.Sprintf("%s|%s", pubKey, newer)))
+	require_False(t, listExists())
+	c, err := jwt.DecodeGeneric(high)
+	require_NoError(t, err)
+	require_NoError(t, s.Merge(fmt.Sprintf("%s%s|%d:%s", packSupersededPrefix, pubKey, c.IssuedAt, jwtHash(newer))))
+	require_False(t, listExists())
+
+	// A malformed list is reported, and a delete removes the list with the JWT.
+	require_Error(t, s.Merge(fmt.Sprintf("%s%s|not-a-list", packSupersededPrefix, pubKey)))
+	nc, err := jwt.DecodeGeneric(newer)
+	require_NoError(t, err)
+	require_NoError(t, s.Merge(fmt.Sprintf("%s%s|%d:%s", packSupersededPrefix, pubKey, nc.IssuedAt, jwtHash(high))))
+	require_True(t, listExists())
+	s.deleted = func(string) {}
+	require_NoError(t, s.delete(pubKey, nc.IssuedAt, nil))
+	require_False(t, listExists())
+}
+
 func createTestAccount(t *testing.T, dirStore *DirJWTStore, expSec int, accKey nkeys.KeyPair) string {
 	t.Helper()
 	pubKey, err := accKey.PublicKey()

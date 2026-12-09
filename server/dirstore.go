@@ -19,12 +19,15 @@ import (
 	"container/list"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,6 +43,10 @@ const (
 	deletedSuffix = ".deleted"
 	// Marks a tombstone in a pack. Older servers reject it as an invalid account key.
 	packTombstonePrefix = "-"
+	// Lists, next to a JWT, the JWTs that pushes replaced with one issued in the same second.
+	supersededSuffix = ".superseded"
+	// Marks a superseded list in a pack. Older servers reject it as an invalid account key.
+	packSupersededPrefix = "~"
 )
 
 // Returned if a delete is ignored, since the JWT was re-issued after it.
@@ -281,7 +288,7 @@ func (store *DirJWTStore) PackWalk(maxJWTs int, cb func(partialPackMsg string)) 
 }
 
 // packWalk packs JWTs like PackWalk, and tombstones if requested.
-func (store *DirJWTStore) packWalk(maxJWTs int, tombstones bool, cb func(partialPackMsg string)) error {
+func (store *DirJWTStore) packWalk(maxJWTs int, forSync bool, cb func(partialPackMsg string)) error {
 	if maxJWTs <= 0 || cb == nil {
 		return errors.New("bad arguments to PackWalk")
 	}
@@ -322,8 +329,17 @@ func (store *DirJWTStore) packWalk(maxJWTs int, tombstones bool, cb func(partial
 					return nil
 				}
 			}
+			if forSync {
+				// Send the JWTs that pushes replaced in the same second ahead of the JWT.
+				superseded, err := readSuperseded(path, decodeUnverified(string(jwtBytes)).IssuedAt)
+				if err != nil {
+					return err
+				} else if superseded != nil {
+					add(fmt.Sprintf("%s%s|%s", packSupersededPrefix, pubKey, superseded))
+				}
+			}
 			add(fmt.Sprintf("%s|%s", pubKey, string(jwtBytes)))
-		} else if tombstones && info != nil && !info.IsDir() && strings.HasSuffix(path, fileExtension+deletedSuffix) {
+		} else if forSync && info != nil && !info.IsDir() && strings.HasSuffix(path, fileExtension+deletedSuffix) {
 			jwtBytes, err := os.ReadFile(path)
 			if err != nil {
 				return err
@@ -352,9 +368,17 @@ func (store *DirJWTStore) Merge(pack string) error {
 		if len(split) != 2 {
 			return fmt.Errorf("line in package didn't contain 2 entries: %q", line)
 		}
-		pubKey, tombstone := strings.CutPrefix(split[0], packTombstonePrefix)
+		pubKey, superseded := strings.CutPrefix(split[0], packSupersededPrefix)
+		pubKey, tombstone := strings.CutPrefix(pubKey, packTombstonePrefix)
 		if !nkeys.IsValidPublicAccountKey(pubKey) {
 			return fmt.Errorf("key to merge is not a valid public account key")
+		}
+		if superseded {
+			// Learn which same-second JWTs a peer's pushes replaced.
+			if err := store.mergeSuperseded(pubKey, split[1]); err != nil {
+				return err
+			}
+			continue
 		}
 		if !tombstone {
 			if err := store.saveIfNewer(pubKey, split[1]); err != nil {
@@ -545,6 +569,9 @@ func (store *DirJWTStore) delete(publicKey string, deletedAt int64, deleted *jwt
 	if err := os.Remove(name); err != nil && !os.IsNotExist(err) {
 		return err
 	}
+	if err := os.Remove(name + supersededSuffix); err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	store.expiration.unTrack(publicKey)
 	store.deleted(publicKey)
 	return nil
@@ -593,15 +620,24 @@ func (store *DirJWTStore) save(publicKey string, theJWT string) error {
 			return err
 		}
 	}
+	issuedAt := decodeUnverified(theJWT).IssuedAt
 	// Only a re-issued JWT can replace a delete.
-	if deleted, err := store.isDeleted(path, decodeUnverified(theJWT).IssuedAt); err != nil {
+	if deleted, err := store.isDeleted(path, issuedAt); err != nil {
 		store.Unlock()
 		return err
 	} else if deleted {
 		store.Unlock()
 		return fmt.Errorf("jwt was deleted, it must be re-issued")
 	}
+	existing, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		store.Unlock()
+		return err
+	}
 	changed, err := store.write(path, publicKey, theJWT)
+	if err == nil {
+		err = recordPush(path, string(existing), theJWT, issuedAt)
+	}
 	cb := store.changed
 	store.Unlock()
 	if changed && cb != nil {
@@ -640,7 +676,7 @@ func (store *DirJWTStore) saveIfNewer(publicKey string, theJWT string) error {
 		} else if existingJWT.IssuedAt > newJWT.IssuedAt {
 			store.Unlock()
 			return nil
-		} else if existingJWT.IssuedAt == newJWT.IssuedAt && string(existing) >= theJWT {
+		} else if existingJWT.IssuedAt == newJWT.IssuedAt && keepOnTie(path, newJWT.IssuedAt, string(existing), theJWT) {
 			// Keep the same JWT on all servers, if issued in the same second.
 			// The ID can't decide, it doesn't cover the account claims.
 			store.Unlock()
@@ -660,6 +696,9 @@ func (store *DirJWTStore) saveIfNewer(publicKey string, theJWT string) error {
 	}
 	cb := store.changed
 	changed, err := store.write(path, publicKey, theJWT)
+	if err == nil {
+		err = dropStaleSuperseded(path, decodeUnverified(theJWT).IssuedAt)
+	}
 	store.Unlock()
 	if err != nil {
 		return err
@@ -667,6 +706,164 @@ func (store *DirJWTStore) saveIfNewer(publicKey string, theJWT string) error {
 		cb(publicKey)
 	}
 	return nil
+}
+
+// supersededList holds the hashes of JWTs issued at issuedAt that a push
+// replaced with another JWT issued in the same second. Resolver sync only orders
+// JWTs by iat, so on a tie it keeps a JWT that isn't listed over one that is, and
+// an acknowledged push survives a peer that missed it. It is stored next to the
+// JWT, and sent ahead of it during sync, as "<iat>:<hash>,<hash>".
+type supersededList struct {
+	issuedAt int64
+	hashes   []string
+}
+
+func (l *supersededList) String() string {
+	return strconv.FormatInt(l.issuedAt, 10) + ":" + strings.Join(l.hashes, ",")
+}
+
+func (l *supersededList) has(token string) bool {
+	return l != nil && slices.Contains(l.hashes, jwtHash(token))
+}
+
+func (l *supersededList) add(hashes ...string) {
+	for _, h := range hashes {
+		if !slices.Contains(l.hashes, h) {
+			l.hashes = append(l.hashes, h)
+		}
+	}
+	slices.Sort(l.hashes)
+}
+
+func jwtHash(token string) string {
+	h := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(h[:])
+}
+
+func parseSuperseded(s string) (*supersededList, error) {
+	iat, hashes, ok := strings.Cut(s, ":")
+	issuedAt, err := strconv.ParseInt(iat, 10, 64)
+	if !ok || err != nil || hashes == _EMPTY_ {
+		return nil, fmt.Errorf("invalid superseded list %q", s)
+	}
+	l := &supersededList{issuedAt: issuedAt}
+	for _, h := range strings.Split(hashes, ",") {
+		if b, err := hex.DecodeString(h); err != nil || len(b) != sha256.Size {
+			return nil, fmt.Errorf("invalid superseded list %q", s)
+		}
+		l.add(h)
+	}
+	return l, nil
+}
+
+// readSuperseded returns the superseded list next to the JWT at path, if it is
+// for JWTs issued at issuedAt.
+func readSuperseded(path string, issuedAt int64) (*supersededList, error) {
+	data, err := os.ReadFile(path + supersededSuffix)
+	if os.IsNotExist(err) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	l, err := parseSuperseded(string(data))
+	if err != nil || l.issuedAt != issuedAt {
+		return nil, nil
+	}
+	return l, nil
+}
+
+// writeSuperseded stores l next to the JWT at path, or removes the list if l is empty.
+func writeSuperseded(path string, l *supersededList) error {
+	if l == nil || len(l.hashes) == 0 {
+		if err := os.Remove(path + supersededSuffix); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	return os.WriteFile(path+supersededSuffix, []byte(l.String()), defaultFilePerms)
+}
+
+// recordPush updates the superseded list after a push stored theJWT, issued at
+// issuedAt, in place of existing. Assumes the lock is held.
+func recordPush(path, existing, theJWT string, issuedAt int64) error {
+	l, err := readSuperseded(path, issuedAt)
+	if err != nil {
+		return err
+	}
+	if existing != _EMPTY_ && existing != theJWT && decodeUnverified(existing).IssuedAt == issuedAt {
+		if l == nil {
+			l = &supersededList{issuedAt: issuedAt}
+		}
+		l.add(jwtHash(existing))
+	}
+	if l != nil {
+		// Pushing a superseded JWT again makes it the current one.
+		l.hashes = slices.DeleteFunc(l.hashes, func(h string) bool { return h == jwtHash(theJWT) })
+	}
+	return writeSuperseded(path, l)
+}
+
+// keepOnTie reports whether sync keeps existing over incoming, both issued at
+// issuedAt. It keeps the one a push didn't replace, so the push wins, and
+// otherwise the token that sorts higher, so every server keeps the same one.
+// Assumes the lock is held.
+func keepOnTie(path string, issuedAt int64, existing, incoming string) bool {
+	// Without a readable list, fall back to the token order, so servers still converge.
+	l, _ := readSuperseded(path, issuedAt)
+	if existingReplaced, incomingReplaced := l.has(existing), l.has(incoming); existingReplaced != incomingReplaced {
+		return incomingReplaced
+	}
+	return existing >= incoming
+}
+
+// dropStaleSuperseded removes a superseded list for JWTs older than issuedAt.
+// Assumes the lock is held.
+func dropStaleSuperseded(path string, issuedAt int64) error {
+	data, err := os.ReadFile(path + supersededSuffix)
+	if os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if l, err := parseSuperseded(string(data)); err == nil && l.issuedAt >= issuedAt {
+		return nil
+	}
+	return writeSuperseded(path, nil)
+}
+
+// mergeSuperseded adds a peer's superseded list for publicKey to the local one.
+// A list for JWTs older than the stored JWT, or than the local list, is ignored.
+func (store *DirJWTStore) mergeSuperseded(publicKey, list string) error {
+	if store.readonly {
+		return fmt.Errorf("store is read-only")
+	}
+	theirs, err := parseSuperseded(list)
+	if err != nil {
+		return err
+	}
+	store.Lock()
+	defer store.Unlock()
+	path := store.pathForKey(publicKey)
+	if path == _EMPTY_ {
+		return fmt.Errorf("invalid public key")
+	}
+	if stored, err := readUnverified(path); err != nil {
+		return err
+	} else if stored == nil || stored.IssuedAt > theirs.issuedAt {
+		// Without a JWT of that second there is no tie to break.
+		return nil
+	}
+	data, err := os.ReadFile(path + supersededSuffix)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if ours, err := parseSuperseded(string(data)); err == nil && ours.issuedAt > theirs.issuedAt {
+		return nil
+	} else if err == nil && ours.issuedAt == theirs.issuedAt {
+		ours.add(theirs.hashes...)
+		theirs = ours
+	}
+	return writeSuperseded(path, theirs)
 }
 
 // isDeleted returns whether the tombstone next to path covers a JWT issued at issuedAt.
