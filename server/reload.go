@@ -721,6 +721,10 @@ func (s *Server) enforceAllowedAlgorithmsAfterReload() {
 
 	for _, c := range conns {
 		c.mu.Lock()
+		if isInternalClient(c.kind) {
+			c.mu.Unlock()
+			continue
+		}
 		var jwtAlg, pubKey, proxyKey string
 		var isBearer bool
 		if c.user != nil {
@@ -827,7 +831,9 @@ func (s *Server) revalidateAllTokenImports() {
 						im.invalid = !valid
 						awcsti[acc.Name] = struct{}{}
 						for c := range acc.clients {
-							clients[c] = struct{}{}
+							if !isInternalClient(c.kind) {
+								clients[c] = struct{}{}
+							}
 						}
 					}
 				}
@@ -929,6 +935,12 @@ func (s *Server) enforceTrustedOperatorsAfterReload() {
 			acc.mu.Unlock()
 			if hadKeys {
 				for _, c := range sysClients {
+					c.mu.Lock()
+					internal := isInternalClient(c.kind)
+					c.mu.Unlock()
+					if internal {
+						continue
+					}
 					c.closeConnection(AuthenticationViolation)
 				}
 			}
@@ -937,6 +949,10 @@ func (s *Server) enforceTrustedOperatorsAfterReload() {
 
 	for _, c := range conns {
 		c.mu.Lock()
+		if isInternalClient(c.kind) {
+			c.mu.Unlock()
+			continue
+		}
 		acc := c.acc
 		c.mu.Unlock()
 		if acc == nil {

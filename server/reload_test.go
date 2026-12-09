@@ -9167,6 +9167,75 @@ func TestReloadPQ2SanjayAuditRegressions(t *testing.T) {
 	_ = now
 }
 
+func TestReloadColdSysDoesNotCloseInternalClients(t *testing.T) {
+	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+	opSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opSKPub, _ := opSK.PublicKey()
+
+	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	sysPub, _ := sysKP.PublicKey()
+
+	oc1 := jwt.NewOperatorClaims(opPub)
+	oc1.Name = "OP"
+	oc1.SystemAccount = sysPub
+	oc1.SigningKeys.Add(opSKPub)
+	op1JWT, err := oc1.Encode(opKP)
+	require_NoError(t, err)
+
+	oc2 := jwt.NewOperatorClaims(opPub)
+	oc2.Name = "OP"
+	oc2.SystemAccount = sysPub
+	oc2.StrictSigningKeyUsage = true
+	oc2.SigningKeys.Add(opSKPub)
+	op2JWT, err := oc2.Encode(opKP)
+	require_NoError(t, err)
+
+	opFile := filepath.Join(t.TempDir(), "op.jwt")
+	require_NoError(t, os.WriteFile(opFile, []byte(op1JWT), 0600))
+	dir := t.TempDir()
+	conf := filepath.Join(t.TempDir(), "srv.conf")
+	writeConf := func(port int) {
+		cfg := fmt.Sprintf(`
+			port: %d
+			operator: %q
+			resolver: {
+				type: full
+				dir: %q
+			}
+		`, port, opFile, dir)
+		require_NoError(t, os.WriteFile(conf, []byte(cfg), 0600))
+	}
+	writeConf(-1)
+
+	s, opts := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	// Verify internal system client exists before reload.
+	s.mu.RLock()
+	sysClient := s.sys.client
+	s.mu.RUnlock()
+	require_True(t, sysClient != nil)
+
+	// Reload operator with StrictSigningKeyUsage=true while SYS is still a cold placeholder.
+	require_NoError(t, os.WriteFile(opFile, []byte(op2JWT), 0600))
+	writeConf(opts.Port)
+	require_NoError(t, s.Reload())
+
+	// Internal system client must NOT be closed (note: internal clients have nc == nil,
+	// so check close flags and bound account directly).
+	sysClient.mu.Lock()
+	closed := sysClient.flags.isSet(closeConnection) || sysClient.flags.isSet(connMarkedClosed)
+	boundAcc := sysClient.acc
+	sysClient.mu.Unlock()
+	require_False(t, closed)
+	require_True(t, boundAcc != nil)
+	require_True(t, s.EventsEnabled())
+}
+
 func TestReloadTrustedOperatorUpdatesVarzAndAllowsUnrelatedReloadWhenExpired(t *testing.T) {
 	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	require_NoError(t, err)
