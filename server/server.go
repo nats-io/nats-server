@@ -1720,8 +1720,11 @@ func validateResolverPreloads(
 	entries := make([]resolverPreloadEntry, 0, len(preloads))
 	for k, v := range preloads {
 		ut, err := jwt.ParseUnverified(v)
-		if err != nil || ut.Type() != jwt.AccountClaim {
+		if err != nil {
 			return nil, fmt.Errorf("preload account error for %q: %v", k, err)
+		}
+		if ut.Type() != jwt.AccountClaim {
+			return nil, fmt.Errorf("preload account error for %q: expected account claim, got %q", k, ut.Type())
 		}
 		keyID := canonicalKeyID(k)
 		if ut.Subject() != _EMPTY_ && ut.Subject() != keyID {

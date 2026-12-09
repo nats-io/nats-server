@@ -10769,6 +10769,42 @@ func TestJWTSystemAccountRejectsFullPQPublicKey(t *testing.T) {
 	require_Equal(t, sOK.SystemAccount().Name, sysID)
 }
 
+func TestJWTOperatorURLIssuesNonBlockingAndPreloadWrongClaimType(t *testing.T) {
+	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+	oc := jwt.NewOperatorClaims(opPub)
+	oc.Name = "OP-URL"
+	// Trailing path in OperatorServiceURLs used to be ignored at startup; must remain non-blocking.
+	oc.OperatorServiceURLs.Add("nats://127.0.0.1:4222/")
+	opJWT, err := oc.Encode(opKP)
+	require_NoError(t, err)
+
+	opts := DefaultOptions()
+	opts.Port = -1
+	opts.TrustedOperators = []*jwt.OperatorClaims{oc}
+	opts.operatorJWT = []string{opJWT}
+	opts.AccountResolver = &MemAccResolver{}
+	s, err := NewServer(opts)
+	require_NoError(t, err)
+	s.Shutdown()
+
+	// Wrong claim type in resolver_preload reports the claim type instead of "<nil>".
+	accKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	accPub, _ := accKP.PublicKey()
+	uKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	uPub, _ := uKP.PublicKey()
+	uJWT, err := jwt.NewUserClaims(uPub).Encode(accKP)
+	require_NoError(t, err)
+
+	_, err = validateResolverPreloads(map[string]string{accPub: uJWT}, nil, nil, nil)
+	require_Error(t, err)
+	require_Contains(t, err.Error(), "expected account claim")
+	require_False(t, strings.Contains(err.Error(), "<nil>"))
+}
+
 func TestJWTLegacyClassicalAccountQuirksTolerated(t *testing.T) {
 	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	require_NoError(t, err)

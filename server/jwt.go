@@ -230,6 +230,15 @@ func wipeSlice(buf []byte) {
 	}
 }
 
+func firstBlockingValidationIssue(vr *jwt.ValidationResults, includeTimeChecks bool) *jwt.ValidationIssue {
+	for _, issue := range vr.Issues {
+		if issue.Blocking || (includeTimeChecks && issue.TimeCheck) {
+			return issue
+		}
+	}
+	return nil
+}
+
 // validateTrustedOperators will check that we do not have conflicts with
 // assigned trusted keys and trusted operators. If operators are defined we
 // will expand the trusted keys in options.
@@ -318,10 +327,15 @@ func validateTrustedOperators(o *Options) error {
 	}
 	srvMajor, srvMinor, srvUpdate, _ := versionComponents(VERSION)
 	for _, opc := range o.TrustedOperators {
+		// Validate operator claims without letting optional URL formatting issues
+		// block server startup or config reload.
+		opCopy := *opc
+		opCopy.AccountServerURL = _EMPTY_
+		opCopy.OperatorServiceURLs = nil
 		vr := jwt.CreateValidationResults()
-		opc.Validate(vr)
-		if vr.IsBlocking(true) {
-			return fmt.Errorf("operator %s is not valid: %v", opc.Subject, vr.Issues[0])
+		opCopy.Validate(vr)
+		if issue := firstBlockingValidationIssue(vr, true); issue != nil {
+			return fmt.Errorf("operator %s is not valid: %v", opc.Subject, issue)
 		}
 		if _, ok := allowedKeyAlgs[nkeys.Algorithm(opc.Issuer)]; !ok {
 			return fmt.Errorf("operator %s uses disallowed algorithm %q", opc.Subject, nkeys.Algorithm(opc.Issuer))
