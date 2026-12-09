@@ -6724,7 +6724,7 @@ func ConfigureOptions(fs *flag.FlagSet, args []string, printVersion, printHelp, 
 	if opts.CheckConfig {
 		copts := opts.Clone()
 		setBaselineOptions(copts)
-		if err = validateOptions(copts); err != nil {
+		if err = validateOptionsWithOperatorTimeCheck(copts, opts.CheckReloadTo == _EMPTY_); err != nil {
 			return nil, err
 		}
 		// Check whether a server running with these options can reload the config file.
