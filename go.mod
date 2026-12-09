@@ -9,9 +9,9 @@ require (
 	github.com/google/go-tpm v0.9.8
 	github.com/klauspost/compress v1.20.5
 	github.com/minio/highwayhash v1.0.4
-	github.com/nats-io/jwt/v2 v2.8.4-0.20261209163011-e499e31eee94
+	github.com/nats-io/jwt/v2 v2.9.0
 	github.com/nats-io/nats.go v1.55.0
-	github.com/nats-io/nkeys v0.4.19-0.20261209161520-802effc1c7b2
+	github.com/nats-io/nkeys v0.5.0
 	github.com/nats-io/nuid v1.0.1
 	golang.org/x/crypto v0.60.0
 	golang.org/x/sys v0.50.0
