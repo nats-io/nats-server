@@ -1530,7 +1530,7 @@ func TestMQTTTokenAuth(t *testing.T) {
 func TestMQTTJWTWithAllowedConnectionTypes(t *testing.T) {
 	o := testMQTTDefaultOptions()
 	// Create System Account
-	syskp, _ := nkeys.CreateAccount()
+	syskp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	syspub, _ := syskp.PublicKey()
 	sysAc := jwt.NewAccountClaims(syspub)
 	sysjwt, err := sysAc.Encode(oKp)
@@ -1569,7 +1569,7 @@ func TestMQTTJWTWithAllowedConnectionTypes(t *testing.T) {
 
 			okp, _ := nkeys.FromSeed(oSeed)
 
-			akp, _ := nkeys.CreateAccount()
+			akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
 			apub, _ := akp.PublicKey()
 			nac := jwt.NewAccountClaims(apub)
 			// Enable Jetstream on account with lax limitations
@@ -1582,7 +1582,7 @@ func TestMQTTJWTWithAllowedConnectionTypes(t *testing.T) {
 				t.Fatalf("Error generating account JWT: %v", err)
 			}
 
-			nkp, _ := nkeys.CreateUser()
+			nkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 			pub, _ := nkp.PublicKey()
 			nuc.Subject = pub
 			jwt, err := nuc.Encode(akp)
@@ -1607,7 +1607,7 @@ func TestMQTTJWTWithAllowedConnectionTypes(t *testing.T) {
 
 func TestMQTTJWTUserLimits(t *testing.T) {
 	o := testMQTTDefaultOptions()
-	syskp, _ := nkeys.CreateAccount()
+	syskp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	syspub, _ := syskp.PublicKey()
 	sysjwt, err := jwt.NewAccountClaims(syspub).Encode(oKp)
 	require_NoError(t, err)
@@ -1620,7 +1620,7 @@ func TestMQTTJWTUserLimits(t *testing.T) {
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
 
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	apub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(apub)
 	nac.Limits.JetStreamLimits.Consumer = -1
@@ -1631,7 +1631,7 @@ func TestMQTTJWTUserLimits(t *testing.T) {
 	require_NoError(t, err)
 	addAccountToMemResolver(s, apub, ajwt)
 
-	nkp, _ := nkeys.CreateUser()
+	nkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 	upub, _ := nkp.PublicKey()
 	nuc := newJWTTestUserClaims()
 	nuc.Subject = upub

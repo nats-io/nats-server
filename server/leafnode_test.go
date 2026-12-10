@@ -2800,7 +2800,7 @@ func TestLeafNodeRouteParseLSUnsub(t *testing.T) {
 func TestLeafNodeOperatorBadCfg(t *testing.T) {
 	sysAcc, err := nkeys.CreateAccount()
 	require_NoError(t, err)
-	sysAccPk, err := sysAcc.PublicKey()
+	sysAccPk, err := sysAcc.ID()
 	require_NoError(t, err)
 	tmpDir := t.TempDir()
 
@@ -2844,7 +2844,7 @@ func TestLeafNodeOperatorBadCfg(t *testing.T) {
 			name: "Operator remote account NKeys",
 			errorText: "operator mode requires account nkeys in remotes. " +
 				"Please add an `account` key to each remote in your `leafnodes` section, to assign it to an account. " +
-				"Each account value should be a 56 character public key, starting with the letter 'A'",
+				"Each account value should be a valid account NKey ID starting with the letter 'A'",
 			cfg: `remotes: [{url: u}]`,
 		},
 	}
@@ -6767,7 +6767,7 @@ func TestLeafNodeSignatureCB(t *testing.T) {
 	defer s.Shutdown()
 
 	_, akp := createAccount(s)
-	kp, _ := nkeys.CreateUser()
+	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 	pub, _ := kp.PublicKey()
 	nuc := jwt.NewUserClaims(pub)
 	ujwt, err := nuc.Encode(akp)
@@ -10494,6 +10494,8 @@ func TestLeafNodeCredFormatting(t *testing.T) {
 	require_NoError(t, err)
 	sysPK, err := sysKP.PublicKey()
 	require_NoError(t, err)
+	sysID, err := sysKP.ID()
+	require_NoError(t, err)
 
 	sys := jwt.NewAccountClaims(sysPK)
 	sys.Name = "SYS"
@@ -10503,6 +10505,8 @@ func TestLeafNodeCredFormatting(t *testing.T) {
 	aKP, err := nkeys.CreateAccount()
 	require_NoError(t, err)
 	aPK, err := aKP.PublicKey()
+	require_NoError(t, err)
+	aID, err := aKP.ID()
 	require_NoError(t, err)
 
 	ac := jwt.NewAccountClaims(aPK)
@@ -10528,7 +10532,7 @@ func TestLeafNodeCredFormatting(t *testing.T) {
 			%s: %s
 		}
 		leaf { listen: 127.0.0.1:-1 }
-	`, oJWT, sysPK, sysPK, sysJWT, aPK, aJWT)
+	`, oJWT, sysID, sysID, sysJWT, aID, aJWT)
 	conf := createConfFile(t, []byte(stmpl))
 	s, o := RunServerWithConfig(conf)
 	defer s.Shutdown()
@@ -10853,11 +10857,10 @@ func TestLeafNodeAccountUpdateKeepsRemoteInterest(t *testing.T) {
 	aCreds := newUser(t, aKp)
 
 	// The leaf user may receive anything, but may not publish "events".
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, aKp.Algorithm())
 	seed, _ := ukp.Seed()
 	upub, _ := ukp.PublicKey()
-	uclaim := newJWTTestUserClaims()
-	uclaim.Subject = upub
+	uclaim := jwt.NewUserClaims(upub)
 	uclaim.Pub.Deny.Add("events")
 	ujwt, err := uclaim.Encode(aKp)
 	require_NoError(t, err)
@@ -10948,11 +10951,10 @@ func TestLeafNodeAccountDefaultPermsUpdateKeepsLeafPerms(t *testing.T) {
 	aJwt := encodeClaim(t, aClaim, aPub)
 
 	userCreds := func(allowAll bool) string {
-		ukp, _ := nkeys.CreateUser()
+		ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, aKp.Algorithm())
 		seed, _ := ukp.Seed()
 		upub, _ := ukp.PublicKey()
-		uclaim := newJWTTestUserClaims()
-		uclaim.Subject = upub
+		uclaim := jwt.NewUserClaims(upub)
 		if allowAll {
 			uclaim.Pub.Allow.Add(">")
 			uclaim.Sub.Allow.Add(">")
@@ -13768,11 +13770,11 @@ func TestLeafNodeNoAccPanicOnLeafSubBeforeConnectOperatorMode(t *testing.T) {
 	// Setup operator JWT-based server with leafnode port.
 	// This confirms that even with full operator/JWT auth configured,
 	// a raw TCP connection can bypass auth and trigger the panic.
-	sysAcc, _ := nkeys.CreateAccount()
-	sysAccPub, _ := sysAcc.PublicKey()
-
 	okp, _ := nkeys.FromSeed(oSeed)
 	opub, _ := okp.PublicKey()
+
+	sysAcc, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
+	sysAccPub, _ := sysAcc.PublicKey()
 
 	// Create operator claim with system account.
 	oc := jwt.NewOperatorClaims(opub)

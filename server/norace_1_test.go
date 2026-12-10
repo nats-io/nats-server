@@ -765,7 +765,7 @@ func TestNoRaceFetchAccountDoesNotRegisterAccountTwice(t *testing.T) {
 
 	// Let's create a user account.
 	okp, _ := nkeys.FromSeed(oSeed)
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
 	pub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(pub)
 	jwt, _ := nac.Encode(okp)

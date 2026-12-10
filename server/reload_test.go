@@ -14,6 +14,7 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/tls"
 	"encoding/base64"
@@ -645,7 +646,7 @@ func TestConfigReloadRotateTLSMultiCert(t *testing.T) {
 }
 
 func TestConfigReloadTrustedOperatorAndTrustedKeysUnsupported(t *testing.T) {
-	kp, _ := nkeys.CreateAccount()
+	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	aPub, _ := kp.PublicKey()
 	claim := jwt.NewAccountClaims(aPub)
 	aJwt, err := claim.Encode(oKp)
@@ -716,7 +717,7 @@ func TestConfigReloadDefaultSentinel(t *testing.T) {
 	preloadConfig, err := json.MarshalIndent(preload, "", " ")
 	require_NoError(t, err)
 
-	uKP, err := nkeys.CreateUser()
+	uKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, aKP.Algorithm())
 	require_NoError(t, err)
 	uPub, err := uKP.PublicKey()
 	require_NoError(t, err)
@@ -4534,7 +4535,7 @@ func TestConfigReloadAuthDoesNotBreakRouteInterest(t *testing.T) {
 
 func TestConfigReloadAccountResolverTLSConfig(t *testing.T) {
 	kp, _ := nkeys.FromSeed(oSeed)
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, kp.Algorithm())
 	apub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(apub)
 	ajwt, err := nac.Encode(kp)
@@ -7759,7 +7760,7 @@ func TestConfigReloadDoesNotDisconnectJWTClientSendingNkey(t *testing.T) {
 	preloadConfig, err := json.MarshalIndent(preload, "", " ")
 	require_NoError(t, err)
 
-	uKP, err := nkeys.CreateUser()
+	uKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, aKP.Algorithm())
 	require_NoError(t, err)
 	uPub, err := uKP.PublicKey()
 	require_NoError(t, err)
@@ -7907,7 +7908,7 @@ func TestConfigReloadNoRaceWithServiceImports(t *testing.T) {
 	srv := RunServer(mkOpts())
 	defer srv.Shutdown()
 
-	sign := func(nonce []byte) ([]byte, error) { return kp.Sign(nonce) }
+	sign := func(nonce []byte) ([]byte, error) { return signAuthNonce(kp, nonce, nkeys.ContextClientAuthNonceV1) }
 	nc, js := jsClientConnect(t, srv, nats.Nkey(pub, sign), nats.Timeout(5*time.Second))
 	defer nc.Close()
 
@@ -8308,6 +8309,1353 @@ func testConfigReloadAddsAccountServiceImport(t *testing.T, sysLine string) {
 	}
 }
 
+func TestReloadPQAllowedAlgorithmsAndMaxConnectLine(t *testing.T) {
+	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPQPub, _ := opPQ.PublicKey()
+	opEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opEdPub, _ := opEd.PublicKey()
+
+	oc := jwt.NewOperatorClaims(opPQPub)
+	oc.Name = "OP-RELOAD"
+	oc.SigningKeys.Add(opEdPub)
+	opJWT, err := oc.Encode(opPQ)
+	require_NoError(t, err)
+
+	accPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	accPQPub, _ := accPQ.PublicKey()
+	accPQID, _ := accPQ.ID()
+	accEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	accEdPub, _ := accEd.PublicKey()
+
+	ac := jwt.NewAccountClaims(accPQPub)
+	ac.SigningKeys.Add(accEdPub)
+	ajwt, err := ac.Encode(opPQ)
+	require_NoError(t, err)
+
+	// Separate account signed by Ed25519 operator signing key (to verify cached account is rejected after reload).
+	accOpEd, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	accOpEdPub, _ := accOpEd.PublicKey()
+	ajwtOpEd, err := jwt.NewAccountClaims(accOpEdPub).Encode(opEd)
+	require_NoError(t, err)
+
+	uEd, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	uEdPub, _ := uEd.PublicKey()
+	uEdC := jwt.NewUserClaims(uEdPub)
+	uEdC.IssuerAccount = accPQID
+	uEdJWT, err := uEdC.Encode(accEd)
+	require_NoError(t, err)
+
+	uOpEd, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	uOpEdPub, _ := uOpEd.PublicKey()
+	uOpEdJWT, err := jwt.NewUserClaims(uOpEdPub).Encode(accOpEd)
+	require_NoError(t, err)
+
+	uPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	uPQPub, _ := uPQ.PublicKey()
+	uPQJWT, err := jwt.NewUserClaims(uPQPub).Encode(accPQ)
+	require_NoError(t, err)
+
+	renderConf := func(algs string, maxConnLine int) []byte {
+		return []byte(fmt.Sprintf(`
+			listen: 127.0.0.1:-1
+			max_connect_line: %d
+			allowed_algorithms: [%s]
+			operator: %s
+			resolver: MEM
+			resolver_preload: {
+				%s: %s
+				%s: %s
+			}
+		`, maxConnLine, algs, opJWT, accPQID, ajwt, accOpEdPub, ajwtOpEd))
+	}
+
+	conf := createConfFile(t, renderConf(`"ML-DSA-44", "ed25519-nkey"`, 32768))
+	defer removeFile(t, conf)
+	s, opts := RunServerWithConfig(conf)
+	defer s.Shutdown()
+	require_Equal(t, opts.MaxConnectLine, int32(32768))
+
+	// Before reload: keep a live Ed25519 connection open AND populate cached accOpEd.
+	cLiveEd, _, l1 := pqConnectRaw(t, s, uEdJWT, uEd)
+	require_True(t, cLiveEd != nil)
+	defer cLiveEd.Close()
+	require_True(t, strings.HasPrefix(l1, "+OK"))
+
+	cCached, _, lCached := pqConnectRaw(t, s, uOpEdJWT, uOpEd)
+	require_True(t, cCached != nil)
+	cCached.Close()
+	require_True(t, strings.HasPrefix(lCached, "+OK"))
+
+	// Hot reload to ML-DSA-44 only + 128KB max_connect_line.
+	require_NoError(t, os.WriteFile(conf, renderConf(`"ML-DSA-44"`, 131072), 0600))
+	require_NoError(t, s.Reload())
+	require_Equal(t, s.getOpts().MaxConnectLine, int32(131072))
+
+	// Live Ed25519 connection must be evicted by reload (either direct close or -ERR then close).
+	cLiveEd.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 256)
+	var readErr error
+	for {
+		_, readErr = cLiveEd.Read(buf)
+		if readErr != nil {
+			break
+		}
+	}
+	require_Error(t, readErr)
+	ne, isNetErr := readErr.(net.Error)
+	require_False(t, isNetErr && ne.Timeout())
+
+	// Cached account signed by now-disallowed Ed25519 operator key is no longer trusted.
+	require_False(t, s.isTrustedIssuer(opEdPub))
+
+	// After reload: Ed25519 rejected, ML-DSA-44 allowed.
+	c2, _, l2 := pqConnectRaw(t, s, uEdJWT, uEd)
+	if c2 != nil {
+		c2.Close()
+	}
+	require_Contains(t, l2, "Authorization Violation")
+
+	c3, _, l3 := pqConnectRaw(t, s, uPQJWT, uPQ)
+	require_True(t, c3 != nil)
+	c3.Close()
+	require_True(t, strings.HasPrefix(l3, "+OK"))
+}
+
+func TestReloadPQAllowedAlgorithmsParentChainAndProxyKey(t *testing.T) {
+	// 1. Classical Ed25519 operator: tightening allowed_algorithms to ML-DSA-44 only
+	// must fail Reload() because the parent operator JWT/key is Ed25519!
+	opEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opEdPub, _ := opEd.PublicKey()
+
+	oc := jwt.NewOperatorClaims(opEdPub)
+	oc.Name = "OP-PARENT-ED"
+	ojwt, err := oc.Encode(opEd)
+	require_NoError(t, err)
+
+	accEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	accEdPub, _ := accEd.PublicKey()
+	ac := jwt.NewAccountClaims(accEdPub)
+	ac.Name = "ACC-ED"
+	ajwt, err := ac.Encode(opEd)
+	require_NoError(t, err)
+
+	uEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	uEdPub, _ := uEd.PublicKey()
+	uEdJWT, err := jwt.NewUserClaims(uEdPub).Encode(accEd)
+	require_NoError(t, err)
+
+	renderParentConf := func(algs string) []byte {
+		return fmt.Appendf(nil, `
+			port: -1
+			allowed_algorithms: [%s]
+			operator: %s
+			resolver: MEMORY
+			resolver_preload: {
+				%s: %s
+			}
+		`, algs, ojwt, accEdPub, ajwt)
+	}
+
+	conf := createConfFile(t, renderParentConf(`"ML-DSA-44", "ed25519-nkey"`))
+	defer removeFile(t, conf)
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	cLive, _, line := pqConnectRaw(t, s, uEdJWT, uEd)
+	require_True(t, cLive != nil)
+	defer cLive.Close()
+	require_True(t, strings.HasPrefix(line, "+OK"))
+
+	// Tightening allowed_algorithms to ML-DSA-44 only must fail Reload() while the
+	// operator itself is still Ed25519 (rejecting disallowed parent operator JWT).
+	require_NoError(t, os.WriteFile(conf, renderParentConf(`"ML-DSA-44"`), 0600))
+	require_Error(t, s.Reload())
+	s.Shutdown()
+
+	// 2. ML-DSA-44 operator with an ML-DSA-65 signing key + Ed25519 proxy key:
+	// - Live ML-DSA-44 user on ML-DSA-44 account signed by ML-DSA-65 operator SK -> evicted on reload!
+	// - Live ML-DSA-44 user on ML-DSA-44 account connected via Ed25519 proxy key -> evicted on reload!
+	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPQPub, _ := opPQ.PublicKey()
+	opSK65, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA65)
+	require_NoError(t, err)
+	opSK65Pub, _ := opSK65.PublicKey()
+
+	ocPQ := jwt.NewOperatorClaims(opPQPub)
+	ocPQ.Name = "OP-PQ"
+	ocPQ.SigningKeys.Add(opSK65Pub)
+	ojwtPQ, err := ocPQ.Encode(opPQ)
+	require_NoError(t, err)
+
+	// Account 1: ML-DSA-44 account signed by ML-DSA-65 operator SK (only parent account JWT alg is disallowed on reload).
+	acc1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	acc1Pub, _ := acc1.PublicKey()
+	acc1ID, _ := acc1.ID()
+	ajwt1, err := jwt.NewAccountClaims(acc1Pub).Encode(opSK65)
+	require_NoError(t, err)
+	u1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	u1Pub, _ := u1.PublicKey()
+	u1JWT, err := jwt.NewUserClaims(u1Pub).Encode(acc1)
+	require_NoError(t, err)
+
+	// Account 2: ML-DSA-44 account signed by ML-DSA-44 operator key, connected via Ed25519 proxyKey.
+	acc2, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	acc2Pub, _ := acc2.PublicKey()
+	acc2ID, _ := acc2.ID()
+	ajwt2, err := jwt.NewAccountClaims(acc2Pub).Encode(opPQ)
+	require_NoError(t, err)
+	u2, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	u2Pub, _ := u2.PublicKey()
+	uc2 := jwt.NewUserClaims(u2Pub)
+	uc2.ProxyRequired = true
+	u2JWT, err := uc2.Encode(acc2)
+	require_NoError(t, err)
+
+	proxyKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	proxyPub, _ := proxyKP.PublicKey()
+
+	renderConf2 := func(algs string) []byte {
+		return fmt.Appendf(nil, `
+			port: -1
+			allowed_algorithms: [%s]
+			operator: %s
+			proxies: {
+				trusted: [{key: %q}]
+			}
+			resolver: MEMORY
+			resolver_preload: {
+				%s: %s
+				%s: %s
+			}
+		`, algs, ojwtPQ, proxyPub, acc1ID, ajwt1, acc2ID, ajwt2)
+	}
+
+	conf2 := createConfFile(t, renderConf2(`"ML-DSA-44", "ML-DSA-65", "ed25519-nkey"`))
+	defer removeFile(t, conf2)
+	s2, _ := RunServerWithConfig(conf2)
+	defer s2.Shutdown()
+
+	// Connect u1 (ML-DSA-44 user under ML-DSA-65-signed account).
+	c1, _, l1 := pqConnectRaw(t, s2, u1JWT, u1)
+	require_True(t, c1 != nil)
+	defer c1.Close()
+	require_True(t, strings.HasPrefix(l1, "+OK"))
+
+	// Connect u2 (ML-DSA-44 user under ML-DSA-44 account, via Ed25519 proxy key).
+	c2, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", s2.Addr().(*net.TCPAddr).Port), 2*time.Second)
+	require_NoError(t, err)
+	defer c2.Close()
+	br2 := bufio.NewReader(c2)
+	infoLine, err := br2.ReadString('\n')
+	require_NoError(t, err)
+	var info2 struct {
+		Nonce string `json:"nonce"`
+	}
+	require_NoError(t, json.Unmarshal([]byte(strings.TrimPrefix(strings.TrimSpace(infoLine), "INFO ")), &info2))
+	u2Sig, err := signAuthNonce(u2, []byte(info2.Nonce), nkeys.ContextClientAuthNonceV1)
+	require_NoError(t, err)
+	proxySig, err := signAuthNonce(proxyKP, []byte(info2.Nonce), nkeys.ContextProxyAuthNonceV1)
+	require_NoError(t, err)
+	_, err = fmt.Fprintf(c2, "CONNECT {\"jwt\":%q,\"sig\":%q,\"proxy_sig\":%q,\"verbose\":true}\r\nPING\r\n",
+		u2JWT, base64.RawURLEncoding.EncodeToString(u2Sig), base64.RawURLEncoding.EncodeToString(proxySig))
+	require_NoError(t, err)
+	l2, err := br2.ReadString('\n')
+	require_NoError(t, err)
+	require_True(t, strings.HasPrefix(l2, "+OK"))
+
+	// Reload to ML-DSA-44 only: BOTH c1 (ML-DSA-65 parent account sig) and c2 (Ed25519 proxyKey) must be closed!
+	require_NoError(t, os.WriteFile(conf2, renderConf2(`"ML-DSA-44"`), 0600))
+	require_NoError(t, s2.Reload())
+
+	for _, conn := range map[string]net.Conn{"mldsa65-account-sig": c1, "ed25519-proxy-key": c2} {
+		conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 256)
+		var rerr error
+		for {
+			_, rerr = conn.Read(buf)
+			if rerr != nil {
+				break
+			}
+		}
+		require_Error(t, rerr)
+		ne, isNetErr := rerr.(net.Error)
+		require_False(t, isNetErr && ne.Timeout())
+	}
+}
+
+func TestReloadPQOperatorSameSubjectAndRejectSubjectChange(t *testing.T) {
+	// Classical O_old -> PQ O_new (ML-DSA-44) subject change requires a restart,
+	// while same-subject operator updates (adding/removing signing keys) succeed live on SIGHUP.
+	opOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	opOldPub, _ := opOld.PublicKey()
+	opOldSK, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	opOldSKPub, _ := opOldSK.PublicKey()
+	opNew, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opNewPub, _ := opNew.PublicKey()
+
+	sysKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	sysPub, _ := sysKP.PublicKey()
+	accKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	accPub, _ := accKP.PublicKey()
+	acc2KP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	acc2Pub, _ := acc2KP.PublicKey()
+
+	curOp := jwt.NewOperatorClaims(opOldPub)
+	curOp.Name = "OP"
+	curOp.SystemAccount = sysPub
+	curOpJWT, err := curOp.Encode(opOld)
+	require_NoError(t, err)
+
+	sysAC := jwt.NewAccountClaims(sysPub)
+	sysAC.Name = "SYS"
+	sysJWT, err := sysAC.Encode(opOld)
+	require_NoError(t, err)
+
+	accAC := jwt.NewAccountClaims(accPub)
+	accAC.Name = "LEGACY"
+	accJWT, err := accAC.Encode(opOld)
+	require_NoError(t, err)
+
+	confDir := t.TempDir()
+	confFile := filepath.Join(confDir, "server.conf")
+	opFile := filepath.Join(confDir, "op.jwt")
+	require_NoError(t, os.WriteFile(opFile, []byte(curOpJWT), 0600))
+
+	renderConf := func(extraPreload string) string {
+		return fmt.Sprintf(`
+			port: -1
+			operator: %q
+			system_account: %q
+			resolver: MEMORY
+			resolver_preload: {
+				%s: %s
+				%s: %s
+				%s
+			}
+		`, opFile, sysPub, sysPub, sysJWT, accPub, accJWT, extraPreload)
+	}
+	require_NoError(t, os.WriteFile(confFile, []byte(renderConf("")), 0600))
+
+	s, _ := RunServerWithConfig(confFile)
+	defer s.Shutdown()
+
+	// Connect a legacy client under O_old.
+	uOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	uOldPub, _ := uOld.PublicKey()
+	uOldSeed, _ := uOld.Seed()
+	uOldJWT, err := jwt.NewUserClaims(uOldPub).Encode(accKP)
+	require_NoError(t, err)
+	uOldCreds, err := jwt.FormatUserConfig(uOldJWT, uOldSeed)
+	require_NoError(t, err)
+	uOldFile := filepath.Join(confDir, "uold.creds")
+	require_NoError(t, os.WriteFile(uOldFile, uOldCreds, 0600))
+
+	ncOld, err := nats.Connect(s.ClientURL(), nats.UserCredentials(uOldFile), nats.NoReconnect())
+	require_NoError(t, err)
+	defer ncOld.Close()
+
+	// 1. Changing operator subject (O_old -> O_new) on SIGHUP is rejected (requires restart).
+	nextOp := jwt.NewOperatorClaims(opNewPub)
+	nextOp.Name = "OP"
+	nextOp.SystemAccount = sysPub
+	nextOp.SigningKeys.Add(opOldPub)
+	nextOpJWT, err := nextOp.Encode(opNew)
+	require_NoError(t, err)
+
+	require_NoError(t, os.WriteFile(opFile, []byte(nextOpJWT), 0600))
+	require_Error(t, s.Reload(), ErrConfigReloadNotSupported)
+
+	// 2. Same-subject operator update (adding a signing key) succeeds live on SIGHUP.
+	updatedOp := jwt.NewOperatorClaims(opOldPub)
+	updatedOp.Name = "OP"
+	updatedOp.SystemAccount = sysPub
+	updatedOp.SigningKeys.Add(opOldSKPub)
+	updatedOpJWT, err := updatedOp.Encode(opOld)
+	require_NoError(t, err)
+
+	acc2AC := jwt.NewAccountClaims(acc2Pub)
+	acc2AC.Name = "ACC2"
+	acc2JWT, err := acc2AC.Encode(opOldSK)
+	require_NoError(t, err)
+
+	require_NoError(t, os.WriteFile(opFile, []byte(updatedOpJWT), 0600))
+	require_NoError(t, os.WriteFile(confFile, []byte(renderConf(fmt.Sprintf("%s: %s", acc2Pub, acc2JWT))), 0600))
+	require_NoError(t, s.Reload())
+	require_True(t, ncOld.IsConnected())
+
+	u2, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	u2Pub, _ := u2.PublicKey()
+	u2Seed, _ := u2.Seed()
+	u2JWT, err := jwt.NewUserClaims(u2Pub).Encode(acc2KP)
+	require_NoError(t, err)
+	u2Creds, err := jwt.FormatUserConfig(u2JWT, u2Seed)
+	require_NoError(t, err)
+	u2File := filepath.Join(confDir, "u2.creds")
+	require_NoError(t, os.WriteFile(u2File, u2Creds, 0600))
+	nc2, err := nats.Connect(s.ClientURL(), nats.UserCredentials(u2File), nats.NoReconnect())
+	require_NoError(t, err)
+	defer nc2.Close()
+
+	// 3. Removing the signing key on SIGHUP evicts nc2 while keeping ncOld connected.
+	require_NoError(t, os.WriteFile(opFile, []byte(curOpJWT), 0600))
+	require_NoError(t, s.Reload())
+	checkFor(t, 2*time.Second, 25*time.Millisecond, func() error {
+		if nc2.IsConnected() {
+			return errors.New("client under removed operator signing key still connected")
+		}
+		return nil
+	})
+	require_True(t, ncOld.IsConnected())
+}
+
+func TestReloadPQ2AuditRegressions(t *testing.T) {
+	// 1. Enabling Operator.StrictSigningKeyUsage on SIGHUP reload recomputes cached
+	//    account signers and immediately evicts live principal-signed clients!
+	opPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opPQPub, _ := opPQ.PublicKey()
+	opSK, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opSKPub, _ := opSK.PublicKey()
+	accKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accPub, _ := accKP.PublicKey()
+	accID, _ := accKP.ID()
+	accSK, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accSKPub, _ := accSK.PublicKey()
+	sysKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	sysPub, _ := sysKP.PublicKey()
+	sysID, _ := sysKP.ID()
+
+	op1 := jwt.NewOperatorClaims(opPQPub)
+	op1.Name = "OP"
+	op1.SystemAccount = sysID
+	op1.SigningKeys.Add(opSKPub)
+	op1JWT, err := op1.Encode(opPQ)
+	require_NoError(t, err)
+
+	sysAC := jwt.NewAccountClaims(sysPub)
+	sysAC.Name = "SYS"
+	sysJWT, err := sysAC.Encode(opSK)
+	require_NoError(t, err)
+
+	ac := jwt.NewAccountClaims(accPub)
+	ac.Name = "ACC"
+	ac.SigningKeys.Add(accSKPub)
+
+	// Migrated classical->PQ account to also test MEM resolver reload with PQ principal!
+	accOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	accOldPub, _ := accOld.PublicKey()
+	accP1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accP1Pub, _ := accP1.PublicKey()
+	migSK, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	migSKPub, _ := migSK.PublicKey()
+	migAC := jwt.NewAccountClaims(accOldPub)
+	migAC.Name = "MIG"
+	migAC.PublicKey = accP1Pub
+	migAC.SigningKeys.Add(accOldPub, migSKPub)
+	migAC.Exports.Add(&jwt.Export{Name: "ed-stream", Subject: "ed.>", Type: jwt.Stream, TokenReq: true})
+	migJWT, err := migAC.Encode(opSK)
+	require_NoError(t, err)
+
+	// Importing account with an Ed25519-signed activation for migAC's stream (to test allowed_algorithms reload!).
+	edAct := jwt.NewActivationClaims(accID)
+	edAct.ImportSubject = "ed.>"
+	edAct.ImportType = jwt.Stream
+	edActJWT, err := edAct.Encode(accOld)
+	require_NoError(t, err)
+	ac.Imports.Add(&jwt.Import{Name: "ed-imp", Subject: "ed.>", Account: accOldPub, Type: jwt.Stream, Token: edActJWT})
+	acJWT, err := ac.Encode(opSK)
+	require_NoError(t, err)
+
+	confDir := t.TempDir()
+	confFile := filepath.Join(confDir, "srv.conf")
+	opFile := filepath.Join(confDir, "op.jwt")
+	require_NoError(t, os.WriteFile(opFile, []byte(op1JWT), 0600))
+
+	render := func(migPreload, algsLine string) string {
+		return fmt.Sprintf(`
+			port: -1
+			operator: %q
+			system_account: %q
+			%s
+			resolver: MEMORY
+			resolver_preload: {
+				%s: %s
+				%s: %s
+				%s: %s
+			}
+		`, opFile, sysID, algsLine, sysID, sysJWT, accID, acJWT, accOldPub, migPreload)
+	}
+	require_NoError(t, os.WriteFile(confFile, []byte(render(migJWT, "")), 0600))
+
+	s, _ := RunServerWithConfig(confFile)
+	defer s.Shutdown()
+
+	credIdx := 0
+	makeCreds := func(signer nkeys.KeyPair, signerPub, issAcc string) string {
+		credIdx++
+		ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+		upub, _ := ukp.PublicKey()
+		useed, _ := ukp.Seed()
+		uc := jwt.NewUserClaims(upub)
+		uc.IssuerAccount = issAcc
+		ujwt, err := uc.Encode(signer)
+		require_NoError(t, err)
+		creds, err := jwt.FormatUserConfigWithKey(ujwt, useed, signerPub)
+		require_NoError(t, err)
+		f := filepath.Join(confDir, fmt.Sprintf("u-%d.creds", credIdx))
+		require_NoError(t, os.WriteFile(f, creds, 0600))
+		return f
+	}
+
+	ncPrincipal, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, makeCreds(accKP, accPub, "")), nats.NoReconnect())
+	require_NoError(t, err)
+	defer ncPrincipal.Close()
+
+	ncSK, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, makeCreds(accSK, accSKPub, accID)), nats.NoReconnect())
+	require_NoError(t, err)
+	defer ncSK.Close()
+
+	ncMig, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, makeCreds(migSK, migSKPub, accOldPub)), nats.NoReconnect())
+	require_NoError(t, err)
+	defer ncMig.Close()
+
+	// Verify Ed25519-activated stream import works before allowed_algorithms tightening.
+	subEd, err := ncSK.SubscribeSync("ed.msg")
+	require_NoError(t, err)
+	require_NoError(t, ncSK.Flush())
+	require_NoError(t, ncMig.Publish("ed.msg", []byte("before-tighten")))
+	m1, err := subEd.NextMsg(2 * time.Second)
+	require_NoError(t, err)
+	require_Equal(t, string(m1.Data), "before-tighten")
+
+	// Reload 1: enable Operator.StrictSigningKeyUsage = true -> ncPrincipal MUST be evicted, ncSK stays!
+	op1Strict := jwt.NewOperatorClaims(opPQPub)
+	op1Strict.Name = "OP"
+	op1Strict.SystemAccount = sysID
+	op1Strict.StrictSigningKeyUsage = true
+	op1Strict.SigningKeys.Add(opSKPub)
+	op1StrictJWT, err := op1Strict.Encode(opPQ)
+	require_NoError(t, err)
+	require_NoError(t, os.WriteFile(opFile, []byte(op1StrictJWT), 0600))
+	require_NoError(t, s.Reload())
+
+	checkFor(t, 2*time.Second, 25*time.Millisecond, func() error {
+		if ncPrincipal.IsConnected() {
+			return errors.New("principal client still connected after Operator.StrictSigningKeyUsage reload")
+		}
+		return nil
+	})
+	require_True(t, ncSK.IsConnected())
+
+	// Reload 2: tighten allowed_algorithms to PQ-only and verify:
+	// - Ed25519-activated stream import MUST stop delivering immediately!
+	// - Operator-signed MEM resolver_preload rollback updates the live account cleanly.
+	migBackAC := jwt.NewAccountClaims(accOldPub)
+	migBackAC.Name = "MIG"
+	migBackAC.SigningKeys.Add(migSKPub)
+	migBackAC.Exports = migAC.Exports
+	migBackJWT, err := migBackAC.Encode(opSK)
+	require_NoError(t, err)
+	require_NoError(t, os.WriteFile(confFile, []byte(render(migBackJWT, `allowed_algorithms: ["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"]`)), 0600))
+	require_NoError(t, s.Reload())
+
+	// Live migAC reflects the operator-signed preload update (not deleted).
+	migLive, err := s.LookupAccount(accOldPub)
+	require_NoError(t, err)
+	require_Equal(t, migLive.principalPublicKey(), accOldPub)
+
+	// Ed25519-activated stream import no longer delivers!
+	require_NoError(t, ncMig.Publish("ed.msg", []byte("after-tighten")))
+	require_NoError(t, ncMig.Flush())
+	_, err = subEd.NextMsg(150 * time.Millisecond)
+	require_Error(t, err)
+
+	// Reload 3: DirAccResolver stays attached (Server != nil) across SIGHUP reload!
+	dirResDir := t.TempDir()
+	dirConf := filepath.Join(confDir, "dir.conf")
+	dirOpFile := filepath.Join(confDir, "dirop.jwt")
+	require_NoError(t, os.WriteFile(dirOpFile, []byte(op1JWT), 0600))
+	renderDir := func() string {
+		return fmt.Sprintf(`
+			port: -1
+			operator: %q
+			system_account: %q
+			resolver: {
+				type: full
+				dir: %q
+			}
+			resolver_preload: {
+				%s: %s
+			}
+		`, dirOpFile, sysID, dirResDir, sysID, sysJWT)
+	}
+	require_NoError(t, os.WriteFile(dirConf, []byte(renderDir()), 0600))
+	sDir, _ := RunServerWithConfig(dirConf)
+	defer sDir.Shutdown()
+	require_NoError(t, os.WriteFile(dirOpFile, []byte(op1StrictJWT), 0600))
+	require_NoError(t, sDir.Reload())
+	dr, ok := sDir.AccountResolver().(*DirAccResolver)
+	require_True(t, ok && dr.Server == sDir && dr.DirJWTStore.verify != nil)
+	require_True(t, sDir.getOpts().AccountResolver == sDir.AccountResolver())
+}
+
+func TestReloadPQ2SanjayAuditRegressions(t *testing.T) {
+	now := time.Now().UTC()
+
+	// Setup: PQ O_old (ML-DSA-65) -> PQ O_new (ML-DSA-44), with O_old initially in O_new.SigningKeys,
+	// then simultaneously drop O_old + update resolver_preload to O_new-signed account
+	// + tighten allowed_algorithms to ML-DSA-44. Live PQ client + PQ bearer client
+	// + PQ auth-callout client (empty arc.Name) MUST all survive!
+	opOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA65)
+	opOldPub, _ := opOld.PublicKey()
+	opNew, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opNewPub, _ := opNew.PublicKey()
+	opNewID, _ := opNew.ID()
+
+	sysKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	sysPub, _ := sysKP.PublicKey()
+	sysID, _ := sysKP.ID()
+
+	ocNewWithOld := jwt.NewOperatorClaims(opNewPub)
+	ocNewWithOld.Name = "OP"
+	ocNewWithOld.SystemAccount = sysID
+	ocNewWithOld.SigningKeys.Add(opOldPub)
+	opNewWithOldJWT, err := ocNewWithOld.Encode(opNew)
+	require_NoError(t, err)
+
+	ocNewOnly := jwt.NewOperatorClaims(opNewPub)
+	ocNewOnly.Name = "OP"
+	ocNewOnly.SystemAccount = sysID
+	opNewOnlyJWT, err := ocNewOnly.Encode(opNew)
+	require_NoError(t, err)
+
+	sysJWT, err := jwt.NewAccountClaims(sysPub).Encode(opNew)
+	require_NoError(t, err)
+
+	appKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	appPub, _ := appKP.PublicKey()
+	appID, _ := appKP.ID()
+	appSK, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	appSKPub, _ := appSK.PublicKey()
+
+	svcKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	svcPub, _ := svcKP.PublicKey()
+	svcID, _ := svcKP.ID()
+	svcSeed, _ := svcKP.Seed()
+
+	buildApp := func(opSigner nkeys.KeyPair) string {
+		ac := jwt.NewAccountClaims(appPub)
+		ac.Name = "APP"
+		ac.SigningKeys.Add(appSKPub)
+		ac.Authorization.AuthUsers.Add(svcID)
+		ac.Authorization.AllowedAccounts.Add(appID)
+		tok, err := ac.Encode(opSigner)
+		require_NoError(t, err)
+		return tok
+	}
+	// Signed by O_old initially, then re-signed by O_new on simultaneous reload!
+	appOldSignedJWT := buildApp(opOld)
+	appNewSignedJWT := buildApp(opNew)
+
+	// Sentinel user with Ed25519 subject ID (56 chars) but ML-DSA-44 signature & BearerToken=true.
+	sentKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	sentPub, _ := sentKP.PublicKey()
+	sentUC := jwt.NewUserClaims(sentPub)
+	sentUC.IssuerAccount = appID
+	sentUC.BearerToken = true
+	sentJWT, err := sentUC.Encode(appSK)
+	require_NoError(t, err)
+
+	// Standalone PQ-signed bearer user with classical Ed25519 subject ID (never NKey-verified).
+	bKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	bPub, _ := bKP.PublicKey()
+	bUC := jwt.NewUserClaims(bPub)
+	bUC.IssuerAccount = appID
+	bUC.BearerToken = true
+	bJWT, err := bUC.Encode(appSK)
+	require_NoError(t, err)
+	bCreds := filepath.Join(t.TempDir(), "bearer.creds")
+	bSeed, _ := bKP.Seed()
+	bFmt, err := jwt.FormatUserConfigWithKey(bJWT, bSeed, appSKPub)
+	require_NoError(t, err)
+	require_NoError(t, os.WriteFile(bCreds, bFmt, 0600))
+
+	// Auth callout service user (ML-DSA-44).
+	svcUC := jwt.NewUserClaims(svcPub)
+	svcUC.IssuerAccount = appID
+	svcJWT, err := svcUC.Encode(appSK)
+	require_NoError(t, err)
+	svcCreds := filepath.Join(t.TempDir(), "svc.creds")
+	svcFmt, err := jwt.FormatUserConfigWithKey(svcJWT, svcSeed, appSKPub)
+	require_NoError(t, err)
+	require_NoError(t, os.WriteFile(svcCreds, svcFmt, 0600))
+
+	// Regular PQ user (ML-DSA-44).
+	uPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	uPQPub, _ := uPQ.PublicKey()
+	uPQSeed, _ := uPQ.Seed()
+	uPQUC := jwt.NewUserClaims(uPQPub)
+	uPQUC.IssuerAccount = appID
+	uPQJWT, err := uPQUC.Encode(appSK)
+	require_NoError(t, err)
+	uPQCreds := filepath.Join(t.TempDir(), "upq.creds")
+	uPQFmt, err := jwt.FormatUserConfigWithKey(uPQJWT, uPQSeed, appSKPub)
+	require_NoError(t, err)
+	require_NoError(t, os.WriteFile(uPQCreds, uPQFmt, 0600))
+
+	confDir := t.TempDir()
+	opFile := filepath.Join(confDir, "op.jwt")
+	confFile := filepath.Join(confDir, "s.conf")
+	require_NoError(t, os.WriteFile(opFile, []byte(opNewWithOldJWT), 0600))
+	render := func(appJWT, extra string) string {
+		return fmt.Sprintf(`
+			port: -1
+			operator: %q
+			system_account: %q
+			default_sentinel: %q
+			resolver: MEMORY
+			resolver_preload: {
+				%s: %s
+				%s: %s
+			}
+			%s
+		`, opFile, sysID, sentJWT, sysID, sysJWT, appID, appJWT, extra)
+	}
+	require_NoError(t, os.WriteFile(confFile, []byte(render(appOldSignedJWT, "")), 0600))
+	s, _ := RunServerWithConfig(confFile)
+	defer s.Shutdown()
+
+	// Auth callout responder returning UserClaims with EMPTY Name (exercises c.pubKey clear!).
+	ncSvc, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, svcCreds), nats.NoReconnect())
+	require_NoError(t, err)
+	defer ncSvc.Close()
+	_, err = ncSvc.Subscribe("$SYS.REQ.USER.AUTH", func(m *nats.Msg) {
+		rc, err := jwt.DecodeAuthorizationRequestClaims(string(m.Data))
+		if err != nil {
+			return
+		}
+		uc := jwt.NewUserClaims(rc.UserNkey)
+		uc.IssuerAccount = appID
+		// Deliberately leave uc.Name == ""!
+		uTok, _ := uc.Encode(appSK)
+		resp := jwt.NewAuthorizationResponseClaims(rc.UserNkey)
+		resp.Audience = rc.Server.ID
+		resp.IssuerAccount = appID
+		resp.Jwt = uTok
+		rTok, _ := resp.Encode(appSK)
+		_ = m.Respond([]byte(rTok))
+	})
+	require_NoError(t, err)
+	require_NoError(t, ncSvc.Flush())
+
+	// Connect all 3 clients before reload:
+	// 1. Regular PQ user
+	ncPQ, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, uPQCreds), nats.NoReconnect())
+	require_NoError(t, err)
+	defer ncPQ.Close()
+	// 2. Auth-callout client (authenticates via Ed25519-subject sentinel, empty arc.Name)
+	ncCallout, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+	require_NoError(t, err)
+	defer ncCallout.Close()
+	// 3. PQ-signed Bearer JWT user with classical Ed25519 subject ID (on a non-callout account).
+	app2KP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	app2Pub, _ := app2KP.PublicKey()
+	app2ID, _ := app2KP.ID()
+	app2JWT, err := jwt.NewAccountClaims(app2Pub).Encode(opNew)
+	require_NoError(t, err)
+	b2UC := jwt.NewUserClaims(bPub)
+	b2UC.IssuerAccount = app2ID
+	b2UC.BearerToken = true
+	b2JWT, err := b2UC.Encode(app2KP)
+	require_NoError(t, err)
+	b2Creds := filepath.Join(t.TempDir(), "b2.creds")
+	b2Fmt, err := jwt.FormatUserConfigWithKey(b2JWT, bSeed, app2Pub)
+	require_NoError(t, err)
+	require_NoError(t, os.WriteFile(b2Creds, b2Fmt, 0600))
+	require_NoError(t, s.AccountResolver().Store(app2ID, app2JWT))
+	ncBearer, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, b2Creds), nats.NoReconnect())
+	require_NoError(t, err)
+	defer ncBearer.Close()
+
+	// Simultaneous SIGHUP: drop O_old + update resolver_preload to O_new-signed appJWT + tighten allowed_algorithms!
+	require_NoError(t, os.WriteFile(opFile, []byte(opNewOnlyJWT), 0600))
+	confAfter := fmt.Sprintf(`
+		port: -1
+		operator: %q
+		system_account: %q
+		default_sentinel: %q
+		allowed_algorithms: ["ML-DSA-44"]
+		resolver: MEMORY
+		resolver_preload: {
+			%s: %s
+			%s: %s
+			%s: %s
+		}
+	`, opFile, sysID, sentJWT, sysID, sysJWT, appID, appNewSignedJWT, app2ID, app2JWT)
+	require_NoError(t, os.WriteFile(confFile, []byte(confAfter), 0600))
+	require_NoError(t, s.Reload())
+
+	// All 4 valid PQ sessions (ncSvc, ncPQ, ncCallout, ncBearer) MUST stay connected!
+	for _, nc := range []*nats.Conn{ncSvc, ncPQ, ncCallout, ncBearer} {
+		require_NoError(t, nc.Flush())
+		require_True(t, nc.IsConnected())
+	}
+
+	// P0 #4: Switching resolver type (MEMORY -> FULL) on reload MUST fail with ErrConfigReloadNotSupported.
+	badResConf := fmt.Sprintf(`
+		port: -1
+		operator: %q
+		system_account: %q
+		resolver: {
+			type: full
+			dir: %q
+		}
+	`, opFile, sysID, t.TempDir())
+	require_NoError(t, os.WriteFile(confFile, []byte(badResConf), 0600))
+	err = s.Reload()
+	require_Error(t, err, ErrConfigReloadNotSupported)
+
+	// P0 #4b: Changing DirAccResolver directory on reload MUST fail with ErrConfigReloadNotSupported.
+	d1, d2 := t.TempDir(), t.TempDir()
+	dConf := filepath.Join(confDir, "dir2.conf")
+	writeDirConf := func(dir string) {
+		cfg := fmt.Sprintf(`
+			port: -1
+			operator: %q
+			system_account: %q
+			resolver: {
+				type: full
+				dir: %q
+			}
+			resolver_preload: {
+				%s: %s
+			}
+		`, opFile, sysID, dir, sysID, sysJWT)
+		require_NoError(t, os.WriteFile(dConf, []byte(cfg), 0600))
+	}
+	writeDirConf(d1)
+	sDir, _ := RunServerWithConfig(dConf)
+	defer sDir.Shutdown()
+	writeDirConf(d2)
+	err = sDir.Reload()
+	require_Error(t, err, ErrConfigReloadNotSupported)
+
+	// Programmatic ReloadOptions tampering with same-subject operator claims must fail.
+	tampered := *ocNewWithOld
+	tampered.SigningKeys = jwt.StringList{} // stripped O_old!
+	oldOpts := &Options{
+		TrustedOperators: []*jwt.OperatorClaims{ocNewWithOld},
+		operatorJWT:      []string{opNewWithOldJWT},
+	}
+	newOpts := &Options{
+		TrustedOperators: []*jwt.OperatorClaims{&tampered},
+		operatorJWT:      []string{opNewWithOldJWT},
+	}
+	err = validateTrustedOperatorsReload(oldOpts, newOpts)
+	require_Error(t, err)
+	_ = opOld
+	_ = opOldPub
+	_ = opNewID
+	_ = now
+}
+
+func TestReloadUntrustedOperatorAndDisallowedAlgsInvalidateImports(t *testing.T) {
+	// Verify that SIGHUP dropping an exporter's operator OR tightening allowed_algorithms
+	// marks the exporter account expired and immediately stops cross-account public
+	// stream and service exports/imports from routing messages.
+	for _, mode := range []string{"drop_operator", "tighten_allowed_algorithms"} {
+		t.Run(mode, func(t *testing.T) {
+			opOld, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+			require_NoError(t, err)
+			opOldPub, _ := opOld.PublicKey()
+
+			opNew, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+			require_NoError(t, err)
+			opNewPub, _ := opNew.PublicKey()
+
+			sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+			require_NoError(t, err)
+			sysPub, _ := sysKP.PublicKey()
+			sysID, _ := sysKP.ID()
+
+			ocNewWithOld := jwt.NewOperatorClaims(opNewPub)
+			ocNewWithOld.Name = "OP"
+			ocNewWithOld.SystemAccount = sysID
+			ocNewWithOld.SigningKeys.Add(opOldPub)
+			opWithOldJWT, err := ocNewWithOld.Encode(opNew)
+			require_NoError(t, err)
+
+			ocNewOnly := jwt.NewOperatorClaims(opNewPub)
+			ocNewOnly.Name = "OP"
+			ocNewOnly.SystemAccount = sysID
+			opNewOnlyJWT, err := ocNewOnly.Encode(opNew)
+			require_NoError(t, err)
+
+			sysAC := jwt.NewAccountClaims(sysPub)
+			sysAC.Name = "SYS"
+			sysJWT, err := sysAC.Encode(opNew)
+			require_NoError(t, err)
+
+			// Exporter signed by opOld (classical Ed25519) with PUBLIC stream + service exports.
+			expKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+			require_NoError(t, err)
+			expPub, _ := expKP.PublicKey()
+			expAC := jwt.NewAccountClaims(expPub)
+			expAC.Name = "EXP"
+			expAC.Exports.Add(&jwt.Export{Name: "pub-stream", Subject: "pub.stream.>", Type: jwt.Stream})
+			expAC.Exports.Add(&jwt.Export{Name: "pub-svc", Subject: "pub.svc", Type: jwt.Service})
+			expJWT, err := expAC.Encode(opOld)
+			require_NoError(t, err)
+
+			// Importer signed by opNew (ML-DSA-44) importing both public exports.
+			impKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+			require_NoError(t, err)
+			impPub, _ := impKP.PublicKey()
+			impID, _ := impKP.ID()
+			impAC := jwt.NewAccountClaims(impPub)
+			impAC.Name = "IMP"
+			impAC.Imports.Add(&jwt.Import{Name: "pub-stream", Subject: "pub.stream.>", Account: expPub, Type: jwt.Stream})
+			impAC.Imports.Add(&jwt.Import{Name: "pub-svc", Subject: "pub.svc", Account: expPub, Type: jwt.Service})
+			impJWT, err := impAC.Encode(opNew)
+			require_NoError(t, err)
+
+			expUser, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+			require_NoError(t, err)
+			expUserPub, _ := expUser.PublicKey()
+			expUserSeed, _ := expUser.Seed()
+			expUserJWT, err := jwt.NewUserClaims(expUserPub).Encode(expKP)
+			require_NoError(t, err)
+			expCreds, err := jwt.FormatUserConfig(expUserJWT, expUserSeed)
+			require_NoError(t, err)
+			expCredsFile := filepath.Join(t.TempDir(), "exp.creds")
+			require_NoError(t, os.WriteFile(expCredsFile, expCreds, 0600))
+
+			impUser, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+			require_NoError(t, err)
+			impUserPub, _ := impUser.PublicKey()
+			impUserSeed, _ := impUser.Seed()
+			impUserJWT, err := jwt.NewUserClaims(impUserPub).Encode(impKP)
+			require_NoError(t, err)
+			impCreds, err := jwt.FormatUserConfigWithKey(impUserJWT, impUserSeed, impPub)
+			require_NoError(t, err)
+			impCredsFile := filepath.Join(t.TempDir(), "imp.creds")
+			require_NoError(t, os.WriteFile(impCredsFile, impCreds, 0600))
+
+			opFile := filepath.Join(t.TempDir(), "op.jwt")
+			require_NoError(t, os.WriteFile(opFile, []byte(opWithOldJWT), 0600))
+
+			resolverDir := t.TempDir()
+			conf := filepath.Join(t.TempDir(), "srv.conf")
+			writeConf := func(port int, algsLine string) {
+				cfg := fmt.Sprintf(`
+					port: %d
+					%s
+					operator: %q
+					resolver: {
+						type: full
+						dir: %q
+					}
+					resolver_preload: {
+						%s: %s
+						%s: %s
+						%s: %s
+					}
+				`, port, algsLine, opFile, resolverDir, sysID, sysJWT, expPub, expJWT, impID, impJWT)
+				require_NoError(t, os.WriteFile(conf, []byte(cfg), 0600))
+			}
+			writeConf(-1, "")
+
+			s, opts := RunServerWithConfig(conf)
+			defer s.Shutdown()
+
+			ncExp, err := nats.Connect(s.ClientURL(), nats.UserCredentials(expCredsFile), nats.NoReconnect())
+			require_NoError(t, err)
+			defer ncExp.Close()
+
+			ncImp, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, impCredsFile), nats.NoReconnect())
+			require_NoError(t, err)
+			defer ncImp.Close()
+
+			// Before reload: both public stream and service imports work.
+			subImp, err := ncImp.SubscribeSync("pub.stream.test")
+			require_NoError(t, err)
+			require_NoError(t, ncImp.Flush())
+
+			_, err = ncExp.Subscribe("pub.svc", func(m *nats.Msg) {
+				_ = m.Respond([]byte("ok"))
+			})
+			require_NoError(t, err)
+			require_NoError(t, ncExp.Flush())
+
+			require_NoError(t, ncExp.Publish("pub.stream.test", []byte("before")))
+			msg, err := subImp.NextMsg(2 * time.Second)
+			require_NoError(t, err)
+			require_Equal(t, string(msg.Data), "before")
+
+			resp, err := ncImp.Request("pub.svc", []byte("ping"), 2*time.Second)
+			require_NoError(t, err)
+			require_Equal(t, string(resp.Data), "ok")
+
+			// Capture live exporter account reference before reload.
+			expAcc, err := s.LookupAccount(expPub)
+			require_NoError(t, err)
+
+			// Trigger SIGHUP reload.
+			if mode == "drop_operator" {
+				require_NoError(t, os.WriteFile(opFile, []byte(opNewOnlyJWT), 0600))
+				writeConf(opts.Port, "")
+			} else {
+				writeConf(opts.Port, `allowed_algorithms: ["ML-DSA-44"]`)
+			}
+			require_NoError(t, s.Reload())
+
+			// Exporter account must be marked expired (and no longer resolvable),
+			// and importer must have zero active imports.
+			require_True(t, expAcc.expired.Load())
+			_, err = s.LookupAccount(expPub)
+			require_Error(t, err)
+
+			impAcc, err := s.LookupAccount(impID)
+			require_NoError(t, err)
+			impAcc.mu.RLock()
+			var validStreams, validServices int
+			for _, im := range impAcc.imports.streams {
+				if im != nil && im.acc == expAcc && !im.invalid {
+					validStreams++
+				}
+			}
+			for _, sis := range impAcc.imports.services {
+				for _, si := range sis {
+					if si != nil && si.acc == expAcc && !si.invalid {
+						validServices++
+					}
+				}
+			}
+			impAcc.mu.RUnlock()
+			require_Equal(t, validStreams, 0)
+			require_Equal(t, validServices, 0)
+
+			// Service request from importer must now get no responders / timeout.
+			_, err = ncImp.Request("pub.svc", []byte("after"), 300*time.Millisecond)
+			require_Error(t, err)
+
+			// When allowed_algorithms is widened back via SIGHUP (without changing
+			// operator:), expAcc.expired must clear and both stream & service imports
+			// must work again immediately.
+			if mode == "tighten_allowed_algorithms" {
+				writeConf(opts.Port, `allowed_algorithms: ["ML-DSA-44", "ed25519-nkey"]`)
+				require_NoError(t, s.Reload())
+
+				require_False(t, expAcc.expired.Load())
+				_, err = s.LookupAccount(expPub)
+				require_NoError(t, err)
+
+				ncExp2, err := nats.Connect(s.ClientURL(), nats.UserCredentials(expCredsFile), nats.NoReconnect())
+				require_NoError(t, err)
+				defer ncExp2.Close()
+
+				_, err = ncExp2.Subscribe("pub.svc", func(m *nats.Msg) {
+					_ = m.Respond([]byte("restored"))
+				})
+				require_NoError(t, err)
+				require_NoError(t, ncExp2.Flush())
+
+				require_NoError(t, ncExp2.Publish("pub.stream.test", []byte("restored-stream")))
+				msg, err := subImp.NextMsg(2 * time.Second)
+				require_NoError(t, err)
+				require_Equal(t, string(msg.Data), "restored-stream")
+
+				resp, err := ncImp.Request("pub.svc", []byte("ping2"), 2*time.Second)
+				require_NoError(t, err)
+				require_Equal(t, string(resp.Data), "restored")
+			}
+		})
+	}
+}
+
+func TestReloadColdSysDoesNotCloseInternalClients(t *testing.T) {
+	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+	opSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opSKPub, _ := opSK.PublicKey()
+
+	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	sysPub, _ := sysKP.PublicKey()
+
+	oc1 := jwt.NewOperatorClaims(opPub)
+	oc1.Name = "OP"
+	oc1.SystemAccount = sysPub
+	oc1.SigningKeys.Add(opSKPub)
+	op1JWT, err := oc1.Encode(opKP)
+	require_NoError(t, err)
+
+	oc2 := jwt.NewOperatorClaims(opPub)
+	oc2.Name = "OP"
+	oc2.SystemAccount = sysPub
+	oc2.StrictSigningKeyUsage = true
+	oc2.SigningKeys.Add(opSKPub)
+	op2JWT, err := oc2.Encode(opKP)
+	require_NoError(t, err)
+
+	opFile := filepath.Join(t.TempDir(), "op.jwt")
+	require_NoError(t, os.WriteFile(opFile, []byte(op1JWT), 0600))
+	dir := t.TempDir()
+	conf := filepath.Join(t.TempDir(), "srv.conf")
+	writeConf := func(port int) {
+		cfg := fmt.Sprintf(`
+			port: %d
+			operator: %q
+			resolver: {
+				type: full
+				dir: %q
+			}
+		`, port, opFile, dir)
+		require_NoError(t, os.WriteFile(conf, []byte(cfg), 0600))
+	}
+	writeConf(-1)
+
+	s, opts := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	// Verify internal system client exists before reload.
+	s.mu.RLock()
+	sysClient := s.sys.client
+	s.mu.RUnlock()
+	require_True(t, sysClient != nil)
+
+	// Reload operator with StrictSigningKeyUsage=true while SYS is still a cold placeholder.
+	require_NoError(t, os.WriteFile(opFile, []byte(op2JWT), 0600))
+	writeConf(opts.Port)
+	require_NoError(t, s.Reload())
+
+	// Internal system client must NOT be closed (note: internal clients have nc == nil,
+	// so check close flags and bound account directly).
+	sysClient.mu.Lock()
+	closed := sysClient.flags.isSet(closeConnection) || sysClient.flags.isSet(connMarkedClosed)
+	boundAcc := sysClient.acc
+	sysClient.mu.Unlock()
+	require_False(t, closed)
+	require_True(t, boundAcc != nil)
+	require_True(t, s.EventsEnabled())
+}
+
+func TestReloadTrustedOperatorUpdatesVarzAndAllowsUnrelatedReloadWhenExpired(t *testing.T) {
+	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+
+	// 1. Short-lived operator (expires in 2s).
+	ocExp := jwt.NewOperatorClaims(opPub)
+	ocExp.Name = "OP-SHORT"
+	ocExp.Expires = time.Now().Add(2 * time.Second).Unix()
+	opExpJWT, err := ocExp.Encode(opKP)
+	require_NoError(t, err)
+
+	opFile := filepath.Join(t.TempDir(), "op.jwt")
+	require_NoError(t, os.WriteFile(opFile, []byte(opExpJWT), 0600))
+	conf := filepath.Join(t.TempDir(), "srv.conf")
+	writeConf := func(port int, maxPayload int) {
+		cfg := fmt.Sprintf(`
+			port: %d
+			max_payload: %d
+			operator: %q
+			resolver: MEMORY
+		`, port, maxPayload, opFile)
+		require_NoError(t, os.WriteFile(conf, []byte(cfg), 0600))
+	}
+	writeConf(-1, 1024*1024)
+
+	s, opts := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	// Wait until operator is expired.
+	checkFor(t, 5*time.Second, 100*time.Millisecond, func() error {
+		if time.Now().UTC().Unix() < ocExp.Expires {
+			return fmt.Errorf("waiting for operator expiry")
+		}
+		return nil
+	})
+
+	// Unrelated reload (changing max_payload) with the unchanged expired operator must SUCCEED.
+	writeConf(opts.Port, 2*1024*1024)
+	require_NoError(t, s.Reload())
+	require_Equal(t, s.getOpts().MaxPayload, int32(2*1024*1024))
+
+	// Renew operator with a new JWT and verify /varz reflects the updated operator JWT & claim.
+	ocRenew := jwt.NewOperatorClaims(opPub)
+	ocRenew.Name = "OP-RENEWED"
+	ocRenew.Expires = time.Now().Add(time.Hour).Unix()
+	opRenewJWT, err := ocRenew.Encode(opKP)
+	require_NoError(t, err)
+	require_NoError(t, os.WriteFile(opFile, []byte(opRenewJWT), 0600))
+	require_NoError(t, s.Reload())
+
+	v, err := s.Varz(nil)
+	require_NoError(t, err)
+	require_Len(t, len(v.TrustedOperatorsJwt), 1)
+	require_Equal(t, v.TrustedOperatorsJwt[0], opRenewJWT)
+	require_Len(t, len(v.TrustedOperatorsClaim), 1)
+	require_Equal(t, v.TrustedOperatorsClaim[0].Name, "OP-RENEWED")
+}
+
+func TestCheckReloadExpiredOperator(t *testing.T) {
+	dir := t.TempDir()
+	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPub, err := opKP.PublicKey()
+	require_NoError(t, err)
+
+	otherOpKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	otherOpPub, err := otherOpKP.PublicKey()
+	require_NoError(t, err)
+
+	writeOp := func(name string, kp nkeys.KeyPair, pub, claimName string, exp time.Time) string {
+		oc := jwt.NewOperatorClaims(pub)
+		oc.Name = claimName
+		oc.Expires = exp.Unix()
+		tok, err := oc.Encode(kp)
+		require_NoError(t, err)
+		p := filepath.Join(dir, name)
+		require_NoError(t, os.WriteFile(p, []byte(tok), 0600))
+		return p
+	}
+
+	now := time.Now().UTC()
+	opExpired := writeOp("op_expired.jwt", opKP, opPub, "OP-EXPIRED", now.Add(-time.Minute))
+	opRenewed := writeOp("op_renewed.jwt", opKP, opPub, "OP-RENEWED", now.Add(time.Hour))
+	opStillExpired := writeOp("op_still_expired.jwt", opKP, opPub, "OP-STILL-EXPIRED", now.Add(-30*time.Second))
+	opOther := writeOp("op_other.jwt", otherOpKP, otherOpPub, "OP-OTHER", now.Add(time.Hour))
+
+	writeConf := func(name string, maxPayload int, opFile string) string {
+		p := filepath.Join(dir, name)
+		cfg := fmt.Sprintf("port: -1\nmax_payload: %d\noperator: %q\nresolver: MEMORY\n", maxPayload, opFile)
+		require_NoError(t, os.WriteFile(p, []byte(cfg), 0600))
+		return p
+	}
+
+	curConf := writeConf("cur.conf", 1024*1024, opExpired)
+	unrelatedConf := writeConf("unrelated.conf", 2*1024*1024, opExpired)
+	renewConf := writeConf("renew.conf", 1024*1024, opRenewed)
+	stillExpiredConf := writeConf("still_expired.conf", 1024*1024, opStillExpired)
+	otherOpConf := writeConf("other_op.conf", 1024*1024, opOther)
+
+	runCLI := func(args ...string) error {
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		_, err := ConfigureOptions(fs, args, func() {}, func() {}, func() {})
+		return err
+	}
+
+	checkBoth := func(t *testing.T, nextConf string) (error, error) {
+		t.Helper()
+		curOpts, err := ProcessConfigFile(curConf)
+		require_NoError(t, err)
+		newOpts, err := ProcessConfigFile(nextConf)
+		require_NoError(t, err)
+		return CheckReload(curOpts, newOpts), runCLI("-t", "-c", curConf, "--test_reload", nextConf)
+	}
+
+	t.Run("check-config-without-test-reload-rejects-expired", func(t *testing.T) {
+		err := runCLI("-t", "-c", curConf)
+		require_Error(t, err)
+		require_Contains(t, err.Error(), "claim is expired")
+	})
+
+	t.Run("unrelated-reload-while-expired", func(t *testing.T) {
+		errAPI, errCLI := checkBoth(t, unrelatedConf)
+		require_NoError(t, errAPI)
+		require_NoError(t, errCLI)
+	})
+
+	t.Run("operator-renewal-while-expired", func(t *testing.T) {
+		errAPI, errCLI := checkBoth(t, renewConf)
+		require_NoError(t, errAPI)
+		require_NoError(t, errCLI)
+	})
+
+	t.Run("changed-operator-still-expired-rejected", func(t *testing.T) {
+		errAPI, errCLI := checkBoth(t, stillExpiredConf)
+		require_Error(t, errAPI)
+		require_Contains(t, errAPI.Error(), "claim is expired")
+		require_Error(t, errCLI)
+		require_Contains(t, errCLI.Error(), "claim is expired")
+	})
+
+	t.Run("operator-subject-change-requires-restart", func(t *testing.T) {
+		errAPI, errCLI := checkBoth(t, otherOpConf)
+		require_Error(t, errAPI, ErrConfigReloadNotSupported)
+		require_Error(t, errCLI, ErrConfigReloadNotSupported)
+	})
+}
+
+func TestReloadDirResolverFetchTimeoutRejectedAndProcessConfigFileClosesOnError(t *testing.T) {
+	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	sysPub, _ := sysKP.PublicKey()
+	oc := jwt.NewOperatorClaims(opPub)
+	oc.Name = "OP"
+	oc.SystemAccount = sysPub
+	opJWT, err := oc.Encode(opKP)
+	require_NoError(t, err)
+	opFile := filepath.Join(t.TempDir(), "op.jwt")
+	require_NoError(t, os.WriteFile(opFile, []byte(opJWT), 0600))
+
+	for _, rType := range []string{"full", "cache"} {
+		t.Run(rType, func(t *testing.T) {
+			dir := t.TempDir()
+			conf := filepath.Join(t.TempDir(), "srv.conf")
+			writeConf := func(port int, timeout string) {
+				cfg := fmt.Sprintf(`
+					port: %d
+					operator: %q
+					resolver: {
+						type: %s
+						dir: %q
+						timeout: %q
+					}
+				`, port, opFile, rType, dir, timeout)
+				require_NoError(t, os.WriteFile(conf, []byte(cfg), 0600))
+			}
+			writeConf(-1, "1s")
+			s, opts := RunServerWithConfig(conf)
+			defer s.Shutdown()
+
+			writeConf(opts.Port, "3s")
+			err := s.Reload()
+			require_Error(t, err, ErrConfigReloadNotSupported)
+		})
+	}
+
+	// ProcessConfigFile closes any resolver created before returning a parse error.
+	badDir := t.TempDir()
+	badConf := createConfFile(t, fmt.Appendf(nil, `
+		operator: %q
+		resolver: {
+			type: full
+			dir: %q
+		}
+		unknown_directive_for_test: true
+	`, opFile, badDir))
+	defer removeFile(t, badConf)
+	_, err = ProcessConfigFile(badConf)
+	require_Error(t, err)
+}
+
 func TestConfigReloadFeatureFlags(t *testing.T) {
 	tmpl := `
 		listen: 127.0.0.1:-1
@@ -8400,4 +9748,232 @@ func TestConfigReloadFeatureFlagsLogging(t *testing.T) {
 
 	checkNoticeContains(t, l, "Reloaded: feature_flags js_ack_fc_v2 = false")
 	checkNoticeContains(t, l, "Reloaded: feature_flags, unsupported: js_ack_fc_v3")
+}
+
+func TestReloadMultiOperatorUnsortedAfterExpiry(t *testing.T) {
+	opEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opEdPub, _ := opEd.PublicKey()
+	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPQPub, _ := opPQ.PublicKey()
+	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	sysPub, _ := sysKP.PublicKey()
+
+	ocEd := jwt.NewOperatorClaims(opEdPub)
+	ocEd.Name = "OP-ED"
+	ocEd.SystemAccount = sysPub
+	opEdJWT, err := ocEd.Encode(opEd)
+	require_NoError(t, err)
+
+	exp := time.Now().Add(2 * time.Second).Unix()
+	ocPQ := jwt.NewOperatorClaims(opPQPub)
+	ocPQ.Name = "OP-PQ-EXP"
+	ocPQ.SystemAccount = sysPub
+	ocPQ.Expires = exp
+	opPQJWT, err := ocPQ.Encode(opPQ)
+	require_NoError(t, err)
+
+	sysJWT, err := jwt.NewAccountClaims(sysPub).Encode(opEd)
+	require_NoError(t, err)
+
+	// Force reverse Issuer order (opposite of imposeOrder).
+	edDec, err := jwt.DecodeOperatorClaims(opEdJWT)
+	require_NoError(t, err)
+	pqDec, err := jwt.DecodeOperatorClaims(opPQJWT)
+	require_NoError(t, err)
+	ops := []string{opEdJWT, opPQJWT}
+	if edDec.Issuer < pqDec.Issuer {
+		ops = []string{opPQJWT, opEdJWT}
+	}
+
+	render := func(pi string) []byte {
+		return fmt.Appendf(nil, `
+			listen: 127.0.0.1:-1
+			operators: [%q, %q]
+			system_account: %q
+			ping_interval: %q
+			resolver: MEMORY
+			resolver_preload: {
+				%s: %q
+			}
+		`, ops[0], ops[1], sysPub, pi, sysPub, sysJWT)
+	}
+
+	conf := createConfFile(t, render("2m"))
+	defer removeFile(t, conf)
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	for time.Now().Unix() <= exp {
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	// Multiple consecutive unrelated reloads must all succeed despite unsorted operators list.
+	for _, pi := range []string{"3m", "4m", "5m"} {
+		changeCurrentConfigContentWithNewContent(t, conf, render(pi))
+		require_NoError(t, s.Reload())
+	}
+}
+
+func TestReloadPreservesLiveClientsAndPreloadsWhenOperatorExpired(t *testing.T) {
+	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	sysPub, _ := sysKP.PublicKey()
+	sysID, _ := sysKP.ID()
+	accKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	accPub, _ := accKP.PublicKey()
+	accID, _ := accKP.ID()
+
+	sysJWT, err := jwt.NewAccountClaims(sysPub).Encode(opKP)
+	require_NoError(t, err)
+	accJWT, err := jwt.NewAccountClaims(accPub).Encode(opKP)
+	require_NoError(t, err)
+	uPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	uPQPub, _ := uPQ.PublicKey()
+	uPQJWT, err := jwt.NewUserClaims(uPQPub).Encode(accKP)
+	require_NoError(t, err)
+	userOpt := nats.UserJWT(
+		func() (string, error) { return uPQJWT, nil },
+		func(nonce []byte) ([]byte, error) { return uPQ.SignWithContext(nonce, nkeys.ContextClientAuthNonceV1) },
+	)
+
+	for _, full := range []bool{false, true} {
+		name := "memory"
+		if full {
+			name = "full"
+		}
+		t.Run(name, func(t *testing.T) {
+			exp := time.Now().Add(2 * time.Second).Unix()
+			oc := jwt.NewOperatorClaims(opPub)
+			oc.Name = "OP-EXP"
+			oc.SystemAccount = sysID
+			oc.Expires = exp
+			opJWT, err := oc.Encode(opKP)
+			require_NoError(t, err)
+
+			jwtDir := t.TempDir()
+			render := func(pi, allowed string) []byte {
+				extra := ""
+				if allowed != "" {
+					extra = "allowed_algorithms: " + allowed + "\n"
+				}
+				resolverBlock := "resolver: MEMORY\n"
+				if full {
+					resolverBlock = fmt.Sprintf("resolver: { type: full, dir: %q }\n", jwtDir)
+				}
+				return fmt.Appendf(nil, `
+					listen: 127.0.0.1:-1
+					operator: %q
+					system_account: %q
+					ping_interval: %q
+					%s%s
+					resolver_preload: {
+						%s: %q
+						%s: %q
+					}
+				`, opJWT, sysID, pi, extra, resolverBlock, sysID, sysJWT, accID, accJWT)
+			}
+
+			conf := createConfFile(t, render("2m", ""))
+			defer removeFile(t, conf)
+			s, _ := RunServerWithConfig(conf)
+			defer s.Shutdown()
+
+			nc := natsConnect(t, s.ClientURL(), userOpt, nats.NoReconnect())
+			defer nc.Close()
+			natsFlush(t, nc)
+
+			for time.Now().Unix() <= exp {
+				time.Sleep(100 * time.Millisecond)
+			}
+
+			// New connections must be rejected while operator is expired.
+			_, err = nats.Connect(s.ClientURL(), userOpt, nats.NoReconnect())
+			require_Error(t, err)
+
+			// Unrelated reload and allowed_algorithms reload allowing ML-DSA-44 must keep existing client connected.
+			changeCurrentConfigContentWithNewContent(t, conf, render("3m", ""))
+			require_NoError(t, s.Reload())
+			require_False(t, nc.IsClosed())
+			natsFlush(t, nc)
+
+			changeCurrentConfigContentWithNewContent(t, conf, render("3m", `["ML-DSA-44"]`))
+			require_NoError(t, s.Reload())
+			require_False(t, nc.IsClosed())
+			natsFlush(t, nc)
+		})
+	}
+}
+
+func TestLookupExpiredAccountNotRevivedBySameClaimShortcut(t *testing.T) {
+	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+	opEdSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opEdSKPub, _ := opEdSK.PublicKey()
+	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	sysPub, _ := sysKP.PublicKey()
+	sysID, _ := sysKP.ID()
+	expAccKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	expAccPub, _ := expAccKP.PublicKey()
+
+	oc := jwt.NewOperatorClaims(opPub)
+	oc.Name = "OP"
+	oc.SystemAccount = sysID
+	oc.SigningKeys.Add(opEdSKPub)
+	opJWT, err := oc.Encode(opKP)
+	require_NoError(t, err)
+	sysJWT, err := jwt.NewAccountClaims(sysPub).Encode(opKP)
+	require_NoError(t, err)
+	expAccJWT, err := jwt.NewAccountClaims(expAccPub).Encode(opEdSK)
+	require_NoError(t, err)
+
+	jwtDir := t.TempDir()
+	render := func(allowed string) []byte {
+		extra := ""
+		if allowed != "" {
+			extra = "allowed_algorithms: " + allowed + "\n"
+		}
+		return fmt.Appendf(nil, `
+			listen: 127.0.0.1:-1
+			%soperator: %q
+			system_account: %q
+			resolver: { type: full, dir: %q }
+			resolver_preload: {
+				%s: %q
+				%s: %q
+			}
+		`, extra, opJWT, sysID, jwtDir, sysID, sysJWT, expAccPub, expAccJWT)
+	}
+
+	conf := createConfFile(t, render(""))
+	defer removeFile(t, conf)
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	acc, err := s.LookupAccount(expAccPub)
+	require_NoError(t, err)
+	require_NotNil(t, acc)
+
+	// Lock down to ML-DSA-44 so Ed25519 account is marked expired.
+	changeCurrentConfigContentWithNewContent(t, conf, render(`["ML-DSA-44"]`))
+	require_NoError(t, s.Reload())
+	require_True(t, acc.IsExpired())
+
+	// Wait past the 1s updateAccount throttle so updateAccount fetches the same Ed25519 JWT from disk.
+	time.Sleep(1100 * time.Millisecond)
+
+	// LookupAccount must NOT revive the expired account via the sameClaim shortcut.
+	_, err = s.LookupAccount(expAccPub)
+	require_Error(t, err, ErrAccountExpired)
 }
