@@ -60,6 +60,7 @@ func TestDefaultOptions(t *testing.T) {
 		TLSTimeout:          float64(TLS_TIMEOUT) / float64(time.Second),
 		AuthTimeout:         float64(AUTH_TIMEOUT) / float64(time.Second),
 		MaxControlLine:      MAX_CONTROL_LINE_SIZE,
+		MaxConnectLine:      MAX_CONTROL_LINE_SIZE,
 		MaxPayload:          MAX_PAYLOAD_SIZE,
 		MaxPending:          MAX_PENDING_SIZE,
 		WriteDeadline:       DEFAULT_FLUSH_DEADLINE,
@@ -3376,7 +3377,7 @@ func TestResolverPinnedAccountsFail(t *testing.T) {
 	srv, err := NewServer(LoadConfig(conf))
 	defer srv.Shutdown()
 	require_Error(t, err)
-	require_Contains(t, err.Error(), " is not a valid public account nkey")
+	require_Contains(t, err.Error(), " is not a valid account ID")
 
 	conf = createConfFile(t, []byte(fmt.Sprintf(cfgFmt, ojwt, "1, x")))
 	_, err = ProcessConfigFile(conf)

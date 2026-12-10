@@ -88,14 +88,16 @@ type JWTChanged func(publicKey string)
 // directory structure
 type DirJWTStore struct {
 	sync.Mutex
-	directory  string
-	shard      bool
-	readonly   bool
-	deleteType deleteType
-	operator   map[string]struct{}
-	expiration *expirationTracker
-	changed    JWTChanged
-	deleted    JWTChanged
+	directory    string
+	shard        bool
+	readonly     bool
+	deleteType   deleteType
+	operator     map[string]string
+	expiration   *expirationTracker
+	changed      JWTChanged
+	deleted      JWTChanged
+	verify       func(claimJWT string) (*jwt.AccountClaims, error)
+	verifyDelete func(pubKey, deleteJWT string) (int64, error)
 }
 
 func newDir(dirPath string, create bool) (string, error) {
@@ -257,9 +259,11 @@ func (store *DirJWTStore) Pack(maxJWTs int) (string, error) {
 				return err
 			}
 			if store.expiration != nil {
-				claim, err := jwt.DecodeGeneric(string(jwtBytes))
-				if err == nil && claim.Expires > 0 && claim.Expires < time.Now().Unix() {
-					return nil
+				ut, err := jwt.ParseGenericUnverified(string(jwtBytes))
+				if err == nil {
+					if exp := ut.UnverifiedClaims().Claims().Expires; exp > 0 && exp < time.Now().Unix() {
+						return nil
+					}
 				}
 			}
 			pack = append(pack, fmt.Sprintf("%s|%s", pubKey, string(jwtBytes)))
@@ -307,8 +311,8 @@ func (store *DirJWTStore) packWalk(maxJWTs int, tombstones bool, cb func(partial
 					return nil // only include indexed files
 				}
 			}
-			store.Unlock()
 			jwtBytes, err := os.ReadFile(path)
+			store.Unlock()
 			if err != nil {
 				return err
 			}
@@ -317,9 +321,11 @@ func (store *DirJWTStore) packWalk(maxJWTs int, tombstones bool, cb func(partial
 				return nil
 			}
 			if exp != nil {
-				claim, err := jwt.DecodeGeneric(string(jwtBytes))
-				if err == nil && claim.Expires > 0 && claim.Expires < time.Now().Unix() {
-					return nil
+				ut, err := jwt.ParseGenericUnverified(string(jwtBytes))
+				if err == nil {
+					if e := ut.UnverifiedClaims().Claims().Expires; e > 0 && e < time.Now().Unix() {
+						return nil
+					}
 				}
 			}
 			add(fmt.Sprintf("%s|%s", pubKey, string(jwtBytes)))
@@ -344,35 +350,55 @@ func (store *DirJWTStore) packWalk(maxJWTs int, tombstones bool, cb func(partial
 // is newer or anything like that.
 func (store *DirJWTStore) Merge(pack string) error {
 	newJWTs := strings.Split(pack, "\n")
+	var errs []error
 	for _, line := range newJWTs {
 		if line == _EMPTY_ { // ignore blank lines
 			continue
 		}
 		split := strings.Split(line, "|")
 		if len(split) != 2 {
-			return fmt.Errorf("line in package didn't contain 2 entries: %q", line)
+			errs = append(errs, fmt.Errorf("line in package didn't contain 2 entries: %q", line))
+			continue
 		}
 		pubKey, tombstone := strings.CutPrefix(split[0], packTombstonePrefix)
-		if !nkeys.IsValidPublicAccountKey(pubKey) {
-			return fmt.Errorf("key to merge is not a valid public account key")
+		pubKey = normalizeDirStoreKey(pubKey)
+		if !nkeys.IsValidAccountID(pubKey) {
+			errs = append(errs, fmt.Errorf("key to merge is not a valid public account key"))
+			continue
 		}
 		if !tombstone {
 			if err := store.saveIfNewer(pubKey, split[1]); err != nil {
-				return err
+				errs = append(errs, err)
 			}
 			continue
 		}
 		// Apply a delete that a peer sent during sync.
+		store.Lock()
+		verifyDelete := store.verifyDelete
+		store.Unlock()
+		if verifyDelete != nil {
+			deletedAt, err := verifyDelete(pubKey, split[1])
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			if store.deleteType != NoDelete {
+				if err := store.deleteWithProof(pubKey, deletedAt, nil, split[1]); err != nil && err != errJWTReissued {
+					errs = append(errs, err)
+				}
+			}
+			continue
+		}
 		if deleted := decodeUnverified(split[1]); deleted.Subject != pubKey {
-			return fmt.Errorf("jwt subject nkey and provided nkey do not match")
+			errs = append(errs, fmt.Errorf("jwt subject nkey and provided nkey do not match"))
 		} else if store.deleteType != NoDelete {
 			// A peer's delete doesn't apply to a JWT re-issued after it.
 			if err := store.delete(pubKey, deleted.IssuedAt, deleted); err != nil && err != errJWTReissued {
-				return err
+				errs = append(errs, err)
 			}
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (store *DirJWTStore) Reload() error {
@@ -413,25 +439,47 @@ func (store *DirJWTStore) Reload() error {
 	})
 }
 
+func normalizeDirStoreKey(publicKey string) string {
+	if nkeys.IsValidID(publicKey) {
+		return publicKey
+	}
+	if id, err := nkeys.IDFromPublicKey(publicKey); err == nil {
+		return id
+	}
+	return publicKey
+}
+
 func (store *DirJWTStore) pathForKey(publicKey string) string {
-	if len(publicKey) < 2 {
+	if len(publicKey) < 2 || !nkeys.IsValidID(publicKey) {
 		return _EMPTY_
 	}
-	if !nkeys.IsValidPublicKey(publicKey) {
+	if strings.ContainsAny(publicKey, `/\.`) || filepath.Base(publicKey) != publicKey {
 		return _EMPTY_
 	}
 	fileName := fmt.Sprintf("%s%s", publicKey, fileExtension)
+	var p string
 	if store.shard {
 		last := publicKey[len(publicKey)-2:]
-		return filepath.Join(store.directory, last, fileName)
+		p = filepath.Join(store.directory, last, fileName)
 	} else {
-		return filepath.Join(store.directory, fileName)
+		p = filepath.Join(store.directory, fileName)
 	}
+	cleanDir := filepath.Clean(store.directory)
+	cleanPath := filepath.Clean(p)
+	if rel, err := filepath.Rel(cleanDir, cleanPath); err != nil || rel == "." || rel == ".." ||
+		strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return _EMPTY_
+	}
+	if cleanDir != "." && cleanDir != string(filepath.Separator) && !strings.HasPrefix(cleanPath, cleanDir+string(filepath.Separator)) {
+		return _EMPTY_
+	}
+	return cleanPath
 }
 
 // Load checks the memory store and returns the matching JWT or an error
 // Assumes lock is NOT held
 func (store *DirJWTStore) load(publicKey string) (string, error) {
+	publicKey = normalizeDirStoreKey(publicKey)
 	store.Lock()
 	defer store.Unlock()
 	if path := store.pathForKey(publicKey); path == _EMPTY_ {
@@ -487,13 +535,20 @@ func (store *DirJWTStore) write(path string, publicKey string, theJWT string) (b
 
 // delete applies a delete issued at deletedAt, and removes the local JWT.
 // With RenameDeleted, a tombstone records the delete, even without a local JWT.
-// The deleted claims, if known, are kept in the tombstone for recovery.
 func (store *DirJWTStore) delete(publicKey string, deletedAt int64, deleted *jwt.AccountClaims) error {
+	return store.deleteWithProof(publicKey, deletedAt, deleted, _EMPTY_)
+}
+
+// deleteWithProof applies a delete issued at deletedAt, optionally persisting
+// the operator-signed delete claim JWT as the tombstone so peers can verify
+// tombstone gossip during sync.
+func (store *DirJWTStore) deleteWithProof(publicKey string, deletedAt int64, deleted *jwt.AccountClaims, deleteProof string) error {
 	if store.readonly {
 		return fmt.Errorf("store is read-only")
 	} else if store.deleteType == NoDelete {
 		return fmt.Errorf("store is not set up to for delete")
 	}
+	publicKey = normalizeDirStoreKey(publicKey)
 	store.Lock()
 	defer store.Unlock()
 	name := store.pathForKey(publicKey)
@@ -511,30 +566,40 @@ func (store *DirJWTStore) delete(publicKey string, deletedAt int64, deleted *jwt
 		deleted = live
 	}
 	if store.deleteType == RenameDeleted {
-		tomb, err := readUnverified(name + deletedSuffix)
-		if err != nil {
+		tombPath := name + deletedSuffix
+		existingTombBytes, err := os.ReadFile(tombPath)
+		if err != nil && !os.IsNotExist(err) {
 			return err
 		}
-		// Keep the latest delete.
-		if tomb == nil || tomb.IssuedAt < deletedAt {
-			if deleted == nil {
-				deleted = tomb
+		var tomb *jwt.AccountClaims
+		if err == nil {
+			tomb = decodeUnverified(string(existingTombBytes))
+		}
+		// Keep the latest delete (or upgrade an existing same-timestamp tombstone with a signed proof),
+		// skipping the write when the exact signed proof is already on disk.
+		needWrite := tomb == nil || tomb.IssuedAt < deletedAt ||
+			(tomb.IssuedAt == deletedAt && deleteProof != _EMPTY_ && !bytes.Equal(existingTombBytes, []byte(deleteProof)))
+		if needWrite {
+			var tombstone string
+			if deleteProof != _EMPTY_ {
+				tombstone = deleteProof
+			} else {
+				if deleted == nil {
+					deleted = &jwt.AccountClaims{}
+				}
+				deleted.Subject, deleted.IssuedAt = publicKey, deletedAt
+				// Unsigned tombstone used only when no signed delete claim is available (standalone store tests).
+				header, _ := json.Marshal(jwt.Header{Type: jwt.TokenTypeJwt, Algorithm: jwt.AlgorithmNkey})
+				payload, err := json.Marshal(deleted)
+				if err != nil {
+					return err
+				}
+				tombstone = base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(payload) + "."
 			}
-			if deleted == nil {
-				deleted = &jwt.AccountClaims{}
-			}
-			deleted.Subject, deleted.IssuedAt = publicKey, deletedAt
-			// The tombstone has no signature, since a deleted JWT must be re-issued anyway.
-			header, _ := json.Marshal(jwt.Header{Type: jwt.TokenTypeJwt, Algorithm: jwt.AlgorithmNkey})
-			payload, err := json.Marshal(deleted)
-			if err != nil {
-				return err
-			}
-			tombstone := base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(payload) + "."
 			if err := os.MkdirAll(filepath.Dir(name), defaultDirPerms); err != nil {
 				return err
 			}
-			if err := os.WriteFile(name+deletedSuffix, []byte(tombstone), defaultFilePerms); err != nil {
+			if err := os.WriteFile(tombPath, []byte(tombstone), defaultFilePerms); err != nil {
 				return err
 			}
 		}
@@ -546,7 +611,9 @@ func (store *DirJWTStore) delete(publicKey string, deletedAt int64, deleted *jwt
 		return err
 	}
 	store.expiration.unTrack(publicKey)
-	store.deleted(publicKey)
+	if store.deleted != nil {
+		store.deleted(publicKey)
+	}
 	return nil
 }
 
@@ -574,11 +641,37 @@ func decodeUnverified(token string) *jwt.AccountClaims {
 	return &claims
 }
 
+func (store *DirJWTStore) verifyAndNormalizeKey(publicKey, theJWT string) (string, *jwt.AccountClaims, error) {
+	publicKey = normalizeDirStoreKey(publicKey)
+	store.Lock()
+	verifyFn := store.verify
+	store.Unlock()
+	if verifyFn != nil {
+		ac, err := verifyFn(theJWT)
+		if err != nil {
+			return _EMPTY_, nil, err
+		}
+		if ac != nil && ac.Subject != _EMPTY_ && ac.Subject != publicKey {
+			return _EMPTY_, nil, fmt.Errorf("jwt subject nkey and provided nkey do not match")
+		}
+		return publicKey, ac, nil
+	}
+	return publicKey, nil, nil
+}
+
 // Save puts the JWT in a map by public key and performs update callbacks
 // Assumes lock is NOT held
 func (store *DirJWTStore) save(publicKey string, theJWT string) error {
 	if store.readonly {
 		return fmt.Errorf("store is read-only")
+	}
+	publicKey, verifiedAC, err := store.verifyAndNormalizeKey(publicKey, theJWT)
+	if err != nil {
+		return err
+	}
+	incomingAC := verifiedAC
+	if incomingAC == nil {
+		incomingAC = decodeUnverified(theJWT)
 	}
 	store.Lock()
 	path := store.pathForKey(publicKey)
@@ -593,8 +686,7 @@ func (store *DirJWTStore) save(publicKey string, theJWT string) error {
 			return err
 		}
 	}
-	// Only a re-issued JWT can replace a delete.
-	if deleted, err := store.isDeleted(path, decodeUnverified(theJWT).IssuedAt); err != nil {
+	if deleted, err := store.isDeleted(path, incomingAC.IssuedAt); err != nil {
 		store.Unlock()
 		return err
 	} else if deleted {
@@ -610,11 +702,32 @@ func (store *DirJWTStore) save(publicKey string, theJWT string) error {
 	return err
 }
 
+func (store *DirJWTStore) readFile(path string) ([]byte, error) {
+	rel, err := filepath.Rel(store.directory, path)
+	if err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(store.directory)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return root.ReadFile(rel)
+}
+
 // Assumes the lock is NOT held, and only updates if the jwt is new, or the one on disk is older
 // When changed, invokes jwt changed callback
 func (store *DirJWTStore) saveIfNewer(publicKey string, theJWT string) error {
 	if store.readonly {
 		return fmt.Errorf("store is read-only")
+	}
+	publicKey, verifiedAC, err := store.verifyAndNormalizeKey(publicKey, theJWT)
+	if err != nil {
+		return err
+	}
+	incomingAC := verifiedAC
+	if incomingAC == nil {
+		incomingAC = decodeUnverified(theJWT)
 	}
 	path := store.pathForKey(publicKey)
 	if path == _EMPTY_ {
@@ -628,33 +741,64 @@ func (store *DirJWTStore) saveIfNewer(publicKey string, theJWT string) error {
 	}
 	// Compare under the lock, so a concurrent save or delete can't be overwritten.
 	store.Lock()
-	if _, err := os.Stat(path); err == nil {
-		if newJWT, err := jwt.DecodeGeneric(theJWT); err != nil {
-			store.Unlock()
-			return err
-		} else if existing, err := os.ReadFile(path); err != nil {
-			store.Unlock()
-			return err
-		} else if existingJWT, err := jwt.DecodeGeneric(string(existing)); err != nil {
-			// skip if it can't be decoded
-		} else if existingJWT.IssuedAt > newJWT.IssuedAt {
-			store.Unlock()
-			return nil
-		} else if existingJWT.IssuedAt == newJWT.IssuedAt && string(existing) >= theJWT {
-			// Keep the same JWT on all servers, if issued in the same second.
-			// The ID can't decide, it doesn't cover the account claims.
-			store.Unlock()
-			return nil
-		} else if newJWT.Subject != publicKey {
-			store.Unlock()
-			return fmt.Errorf("jwt subject nkey and provided nkey do not match")
-		} else if existingJWT.Subject != newJWT.Subject {
-			store.Unlock()
-			return fmt.Errorf("subject of existing and new jwt do not match")
+	var verifiedUntrusted []byte
+	for {
+		existing, err := store.readFile(path)
+		if errors.Is(err, os.ErrNotExist) {
+			break
 		}
+		if err != nil {
+			store.Unlock()
+			return err
+		}
+		if string(existing) == theJWT {
+			store.Unlock()
+			return nil
+		}
+		newUT, err := jwt.ParseGenericUnverified(theJWT)
+		if err != nil {
+			store.Unlock()
+			return err
+		}
+		newJWT := newUT.UnverifiedClaims().Claims()
+		if existingUT, err := jwt.ParseGenericUnverified(string(existing)); err == nil {
+			existingJWT := existingUT.UnverifiedClaims().Claims()
+			if newJWT.Subject != publicKey {
+				store.Unlock()
+				return fmt.Errorf("jwt subject nkey and provided nkey do not match")
+			}
+			if existingJWT.Subject != newJWT.Subject {
+				store.Unlock()
+				return fmt.Errorf("subject of existing and new jwt do not match")
+			}
+			existingWins := existingJWT.IssuedAt > newJWT.IssuedAt ||
+				(existingJWT.IssuedAt == newJWT.IssuedAt && string(existing) >= theJWT)
+			if existingWins {
+				verifyFn := store.verify
+				if verifyFn == nil {
+					store.Unlock()
+					return nil
+				}
+				if verifiedUntrusted == nil || !bytes.Equal(verifiedUntrusted, existing) {
+					// Verify outside store.Lock() to preserve lock ordering
+					// (verifyFn acquires Server.mu).
+					store.Unlock()
+					_, verr := verifyFn(string(existing))
+					if verr == nil {
+						return nil
+					}
+					verifiedUntrusted = existing
+					store.Lock()
+					continue
+				}
+				// Existing on-disk JWT is untrusted/invalid under current policy;
+				// overwrite it with the verified incoming JWT.
+			}
+		}
+		break
 	}
 	// Don't bring back an account that was deleted after this JWT was issued.
-	if deleted, err := store.isDeleted(path, decodeUnverified(theJWT).IssuedAt); err != nil || deleted {
+	if deleted, err := store.isDeleted(path, incomingAC.IssuedAt); err != nil || deleted {
 		store.Unlock()
 		return err
 	}
@@ -766,6 +910,9 @@ func (pq *expirationTracker) updateTrack(publicKey string) {
 }
 
 func (pq *expirationTracker) unTrack(publicKey string) {
+	if pq == nil {
+		return
+	}
 	if it, ok := pq.idx[publicKey]; ok {
 		xorAssign(&pq.hash, it.Value.(*jwtItem).hash)
 		heap.Remove(pq, it.Value.(*jwtItem).index)
@@ -783,8 +930,10 @@ func (pq *expirationTracker) track(publicKey string, hash *[sha256.Size]byte, th
 			exp = time.Now().Add(pq.ttl).UnixNano()
 		}
 	} else {
-		if g, err := jwt.DecodeGeneric(theJWT); err == nil {
-			exp = time.Unix(g.Expires, 0).UnixNano()
+		if ut, err := jwt.ParseGenericUnverified(theJWT); err == nil {
+			if gExp := ut.UnverifiedClaims().Claims().Expires; gExp != 0 {
+				exp = time.Unix(gExp, 0).UnixNano()
+			}
 		}
 		if exp == 0 {
 			exp = math.MaxInt64 // default to indefinite

@@ -13113,11 +13113,11 @@ func TestJetStreamDisabledLimitsEnforcementJWT(t *testing.T) {
 		}
 	}
 	// create system account
-	sysKp, _ := nkeys.CreateAccount()
+	sysKp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	sysPub, _ := sysKp.PublicKey()
 	// limits to apply and check
 	limits1 := jwt.JetStreamLimits{MemoryStorage: 1024, DiskStorage: 0, Streams: 1, Consumer: 2}
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	aPub, _ := akp.PublicKey()
 	claim := jwt.NewAccountClaims(aPub)
 	claim.Limits.JetStreamLimits = limits1

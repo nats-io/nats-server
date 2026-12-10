@@ -962,7 +962,8 @@ func (c *client) parse(buf []byte) error {
 				} else {
 					arg = buf[c.as : i-c.drop]
 				}
-				if err := c.overMaxControlLineLimit(arg, mcl); err != nil {
+				mccl := atomic.LoadInt32(&c.mccl)
+				if err := c.overMaxConnectLineLimit(arg, mcl, mccl); err != nil {
 					return err
 				}
 				if trace {
@@ -1211,7 +1212,11 @@ func (c *client) parse(buf []byte) error {
 		// Check for violations of control line length here. Note that this is not
 		// exact at all but the performance hit is too great to be precise, and
 		// catching here should prevent memory exhaustion attacks.
-		if err := c.overMaxControlLineLimit(c.argBuf, mcl); err != nil {
+		if c.state == CONNECT_ARG {
+			if err := c.overMaxConnectLineLimit(c.argBuf, mcl, atomic.LoadInt32(&c.mccl)); err != nil {
+				return err
+			}
+		} else if err := c.overMaxControlLineLimit(c.argBuf, mcl); err != nil {
 			return err
 		}
 	}
@@ -1288,6 +1293,27 @@ func (c *client) overMaxControlLineLimit(arg []byte, mcl int32) error {
 	if int64(len(arg)) > effective {
 		err := NewErrorCtx(ErrMaxControlLine, "State %d, max_control_line %d, Buffer len %d (snip: %s...)",
 			c.state, int(mcl), len(c.argBuf), protoSnippet(0, MAX_CONTROL_LINE_SNIPPET_SIZE, arg))
+		c.sendErr(err.Error())
+		c.closeConnection(MaxControlLineExceeded)
+		return err
+	}
+	return nil
+}
+
+// Check if the length of a CONNECT buffer `arg` is over the max connect line limit `mccl`.
+// Unlike overMaxControlLineLimit, non-CLIENT kinds do not multiply mccl by 16 (which would
+// allow 1 MiB pre-auth frames); they use max(mcl*16, mccl).
+func (c *client) overMaxConnectLineLimit(arg []byte, mcl, mccl int32) error {
+	if mccl <= 0 {
+		mccl = mcl
+	}
+	effective := int64(mccl)
+	if c.kind != CLIENT {
+		effective = max(effective, int64(mcl)*16)
+	}
+	if int64(len(arg)) > effective {
+		err := NewErrorCtx(ErrMaxControlLine, "State %d, max_connect_line %d, Buffer len %d (snip: %s...)",
+			c.state, effective, len(arg), protoSnippet(0, MAX_CONTROL_LINE_SNIPPET_SIZE, arg))
 		c.sendErr(err.Error())
 		c.closeConnection(MaxControlLineExceeded)
 		return err

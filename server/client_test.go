@@ -24,6 +24,7 @@ import (
 	"math"
 	"net"
 	"net/url"
+	"os"
 	"reflect"
 	"regexp"
 	"runtime"
@@ -3124,6 +3125,7 @@ func TestClientApplyAccountLimitsSigningKeysRace(t *testing.T) {
 	require_NoError(t, err)
 
 	// The scope stored in the account's signing keys map.
+	sid, _ := skp.ID()
 	scope := jwt.NewUserScope()
 	scope.Key = spub
 	scope.Template.Limits.Payload = jwt.NoLimit
@@ -3132,7 +3134,7 @@ func TestClientApplyAccountLimitsSigningKeysRace(t *testing.T) {
 	acc := &Account{Name: apub, Issuer: apub}
 	acc.mpay = jwt.NoLimit
 	acc.msubs = jwt.NoLimit
-	acc.signingKeys = map[string]jwt.Scope{spub: scope}
+	acc.signingKeys = map[string]jwt.Scope{sid: scope}
 
 	srv := &Server{opts: &Options{}}
 	c := &client{srv: srv, acc: acc, kind: CLIENT}
@@ -3156,7 +3158,7 @@ func TestClientApplyAccountLimitsSigningKeysRace(t *testing.T) {
 		for range iters {
 			acc.mu.Lock()
 			acc.signingKeys = make(map[string]jwt.Scope)
-			acc.signingKeys[spub] = scope
+			acc.signingKeys[sid] = scope
 			acc.signingKeys[acc.Name] = nil
 			acc.mu.Unlock()
 		}
@@ -3171,12 +3173,13 @@ func TestClientApplyAccountLimitsMpayAtomicRace(t *testing.T) {
 	apub, _ := akp.PublicKey()
 	skp, _ := nkeys.CreateAccount()
 	spub, _ := skp.PublicKey()
+	sid, _ := skp.ID()
 
 	// Build a user JWT issued by the signing key on behalf of the account.
 	nkp, _ := nkeys.CreateUser()
 	upub, _ := nkp.PublicKey()
 	nuc := jwt.NewUserClaims(upub)
-	nuc.IssuerAccount = apub // != Issuer (spub) so the scoped signingKeys branch runs
+	nuc.IssuerAccount = apub // != Issuer (sid) so the scoped signingKeys branch runs
 	nuc.Limits.Payload = 2048
 	nuc.Limits.Subs = 20
 	// Encoding sets the issuer to the signing key.
@@ -3193,7 +3196,7 @@ func TestClientApplyAccountLimitsMpayAtomicRace(t *testing.T) {
 	acc := &Account{Name: apub, Issuer: apub}
 	acc.mpay = jwt.NoLimit
 	acc.msubs = jwt.NoLimit
-	acc.signingKeys = map[string]jwt.Scope{spub: scope}
+	acc.signingKeys = map[string]jwt.Scope{sid: scope}
 
 	srv := &Server{opts: &Options{}}
 	c := &client{srv: srv, acc: acc, kind: CLIENT}
@@ -4372,7 +4375,7 @@ func TestInProcessAllowedConnectionType(t *testing.T) {
 
 			buildMemAccResolver(s)
 
-			kp, _ := nkeys.CreateAccount()
+			kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 			aPub, _ := kp.PublicKey()
 			claim := jwt.NewAccountClaims(aPub)
 			aJwt, err := claim.Encode(oKp)
@@ -4630,12 +4633,13 @@ func TestLogConnectionAuthInfo(t *testing.T) {
 		c.kind = CLIENT
 		nonce := make([]byte, 32)
 		c.nonce = nonce
-		sig, _ := kp.Sign(nonce)
+		sig, err := signAuthNonce(kp, nonce, nkeys.ContextClientAuthNonceV1)
+		require_NoError(t, err)
 		sigEncoded := base64.RawURLEncoding.EncodeToString(sig)
 
 		connectArg := fmt.Sprintf(`{"verbose":false,"pedantic":false,"nkey":"%s","sig":"%s"}`, nkey, sigEncoded)
 
-		err := c.processConnect([]byte(connectArg))
+		err = c.processConnect([]byte(connectArg))
 		require_NoError(t, err)
 
 		connStr := c.ncs.Load()
@@ -5311,4 +5315,149 @@ func TestClientMsgsMetric(t *testing.T) {
 	} else {
 		t.Fatalf("Did not get expected outClientMsg/Bytes for message sent on qsub")
 	}
+}
+
+func TestMaxConnectLineDefaults(t *testing.T) {
+	// 1. Plain classical non-operator server keeps max_connect_line == max_control_line.
+	oPlain := DefaultOptions()
+	setBaselineOptions(oPlain)
+	require_Equal(t, oPlain.MaxControlLine, int32(MAX_CONTROL_LINE_SIZE))
+	require_Equal(t, oPlain.MaxConnectLine, int32(MAX_CONTROL_LINE_SIZE))
+
+	// 2. Lowered max_control_line is respected (including in operator mode).
+	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+	oc := jwt.NewOperatorClaims(opPub)
+	_, err = oc.Encode(opKP)
+	require_NoError(t, err)
+
+	oLowered := DefaultOptions()
+	oLowered.MaxControlLine = 1024
+	oLowered.TrustedOperators = []*jwt.OperatorClaims{oc}
+	setBaselineOptions(oLowered)
+	require_Equal(t, oLowered.MaxConnectLine, int32(1024))
+
+	// 3. Operator mode with default max_control_line defaults max_connect_line to 64 KiB.
+	oOp := DefaultOptions()
+	oOp.TrustedOperators = []*jwt.OperatorClaims{oc}
+	setBaselineOptions(oOp)
+	require_Equal(t, oOp.MaxConnectLine, int32(MAX_CONNECT_LINE_SIZE))
+
+	// 4. Static PQ NKey user defaults max_connect_line to 64 KiB.
+	pqUser, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	pqPub, _ := pqUser.PublicKey()
+	oPQ := DefaultOptions()
+	oPQ.Nkeys = []*NkeyUser{{Nkey: pqPub}}
+	setBaselineOptions(oPQ)
+	require_Equal(t, oPQ.MaxConnectLine, int32(MAX_CONNECT_LINE_SIZE))
+
+	// 5. Non-operator config-mode auth_callout with classical Ed25519 issuer/auth_users
+	// still defaults max_connect_line to 64 KiB so ML-DSA clients can connect to callout.
+	edAcc, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	edAccPub, _ := edAcc.PublicKey()
+	edUser, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	edUserPub, _ := edUser.PublicKey()
+	oCallout := DefaultOptions()
+	oCallout.AuthCallout = &AuthCallout{
+		Issuer:    edAccPub,
+		AuthUsers: []string{edUserPub},
+	}
+	setBaselineOptions(oCallout)
+	require_Equal(t, oCallout.MaxConnectLine, int32(MAX_CONNECT_LINE_SIZE))
+
+	// 6. Explicit PQ algorithm in allowed_algorithms defaults max_connect_line to 64 KiB.
+	oAllowedPQ := DefaultOptions()
+	oAllowedPQ.AllowedAlgorithms = []string{"ML-DSA-44", "ed25519-nkey"}
+	setBaselineOptions(oAllowedPQ)
+	require_Equal(t, oAllowedPQ.MaxConnectLine, int32(MAX_CONNECT_LINE_SIZE))
+}
+
+func TestMaxConnectLineEnforcementAndReload(t *testing.T) {
+	conf := createConfFile(t, []byte(`
+		port: -1
+		max_control_line: 256
+		max_connect_line: 1024
+		cluster {
+			name: "mccl-test"
+			listen: 127.0.0.1:-1
+		}
+	`))
+	defer removeFile(t, conf)
+
+	s, opts := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	sendConnect := func(addr string, payloadLen int, splitAt int, isRoute bool) string {
+		conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		require_NoError(t, err)
+		defer conn.Close()
+		require_NoError(t, conn.SetDeadline(time.Now().Add(2*time.Second)))
+		br := bufio.NewReader(conn)
+		infoLine, err := br.ReadString('\n')
+		require_NoError(t, err)
+		require_True(t, strings.HasPrefix(infoLine, "INFO "))
+
+		prefix := `CONNECT {"verbose":false,"pedantic":false,"name":"`
+		if isRoute {
+			prefix = `CONNECT {"verbose":false,"pedantic":false,"cluster":"mccl-test","name":"`
+		}
+		suffix := "\"}\r\n"
+		padLen := payloadLen - len(prefix) - len(suffix)
+		require_True(t, padLen > 0)
+		frame := prefix + strings.Repeat("a", padLen) + suffix
+		if splitAt > 0 && splitAt < len(frame) {
+			_, err = conn.Write([]byte(frame[:splitAt]))
+			require_NoError(t, err)
+			time.Sleep(15 * time.Millisecond)
+			_, err = conn.Write([]byte(frame[splitAt:]))
+			require_NoError(t, err)
+		} else {
+			_, err = conn.Write([]byte(frame))
+			require_NoError(t, err)
+		}
+		if !isRoute {
+			_, _ = conn.Write([]byte("PING\r\n"))
+		}
+		line, _ := br.ReadString('\n')
+		return line
+	}
+
+	clientAddr := fmt.Sprintf("127.0.0.1:%d", opts.Port)
+	routeAddr := fmt.Sprintf("127.0.0.1:%d", opts.Cluster.Port)
+
+	// Client under limit (800 <= 1024) succeeds, both contiguous and split across reads.
+	require_Equal(t, sendConnect(clientAddr, 800, 0, false), "PONG\r\n")
+	require_Equal(t, sendConnect(clientAddr, 800, 300, false), "PONG\r\n")
+
+	// Client over limit (1200 > 1024) fails with maximum control line exceeded, contiguous and split.
+	require_Contains(t, sendConnect(clientAddr, 1200, 0, false), "maximum control line exceeded")
+	require_Contains(t, sendConnect(clientAddr, 1200, 500, false), "maximum control line exceeded")
+
+	// Route effective limit is max(mccl=1024, mcl*16=4096) = 4096.
+	// Over 1024 but under 4096 is accepted (not rejected with maximum control line exceeded).
+	routeUnder := sendConnect(routeAddr, 2000, 700, true)
+	require_False(t, strings.Contains(routeUnder, "maximum control line exceeded"))
+	// Over 4096 is rejected with maximum control line exceeded.
+	routeOver := sendConnect(routeAddr, 4500, 0, true)
+	require_Contains(t, routeOver, "maximum control line exceeded")
+
+	// Reload max_connect_line higher (2048) and verify previously rejected client CONNECT now succeeds.
+	newConf := fmt.Sprintf(`
+		port: %d
+		max_control_line: 256
+		max_connect_line: 2048
+		cluster {
+			name: "mccl-test"
+			listen: 127.0.0.1:%d
+		}
+	`, opts.Port, opts.Cluster.Port)
+	require_NoError(t, os.WriteFile(conf, []byte(newConf), 0600))
+	require_NoError(t, s.Reload())
+
+	require_Equal(t, sendConnect(clientAddr, 1500, 600, false), "PONG\r\n")
+	require_Contains(t, sendConnect(clientAddr, 2200, 0, false), "maximum control line exceeded")
 }

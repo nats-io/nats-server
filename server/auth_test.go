@@ -529,14 +529,14 @@ func TestAuthProxyRequired(t *testing.T) {
 
 		// Should not, since it requires going through proxy.
 		_, err = nats.Connect(s.ClientURL(), nats.Nkey(nkPub1, func(nonce []byte) ([]byte, error) {
-			return nkUsr1.Sign(nonce)
+			return signAuthNonce(nkUsr1, nonce, nkeys.ContextClientAuthNonceV1)
 		}))
 		require_True(t, errors.Is(err, nats.ErrAuthorization))
 		checkLog()
 
 		// Should connect ok.
 		nc = natsConnect(t, s.ClientURL(), nats.Nkey(nkPub2, func(nonce []byte) ([]byte, error) {
-			return nkUsr2.Sign(nonce)
+			return signAuthNonce(nkUsr2, nonce, nkeys.ContextClientAuthNonceV1)
 		}))
 		nc.Close()
 	}
@@ -726,7 +726,7 @@ func TestAuthProxyRequired(t *testing.T) {
 	s.SetLogger(l, true, false)
 
 	_, akp := createAccount(s)
-	kp, err := nkeys.CreateUser()
+	kp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 	require_NoError(t, err)
 	pub, err := kp.PublicKey()
 	require_NoError(t, err)
@@ -741,7 +741,7 @@ func TestAuthProxyRequired(t *testing.T) {
 	require_NoError(t, err)
 	remote := &RemoteLeafOpts{URLs: []*url.URL{u}}
 	remote.SignatureCB = func(nonce []byte) (string, []byte, error) {
-		sig, err := kp.Sign(nonce)
+		sig, err := signAuthNonce(kp, nonce, nkeys.ContextLeafAuthNonceV1)
 		return ujwt, sig, err
 	}
 	lopts.LeafNode.Remotes = []*RemoteLeafOpts{remote}
@@ -764,7 +764,7 @@ func TestAuthProxyRequired(t *testing.T) {
 	drainLog()
 
 	// Try with creds file.
-	kp, err = nkeys.CreateUser()
+	kp, err = nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 	require_NoError(t, err)
 	useed, err := kp.Seed()
 	require_NoError(t, err)
@@ -817,7 +817,7 @@ func TestAuthProxyCheckConnClosedDuringAuth(t *testing.T) {
 	// Sign the connection's nonce as the trusted proxy would and store
 	// the signature in the connect options.
 	c.mu.Lock()
-	sig, err := pkp.Sign(c.nonce)
+	sig, err := signAuthNonce(pkp, c.nonce, nkeys.ContextProxyAuthNonceV1)
 	if err == nil {
 		c.opts.ProxySig = base64.RawURLEncoding.EncodeToString(sig)
 	}
