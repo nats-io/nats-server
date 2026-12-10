@@ -5308,7 +5308,6 @@ func TestAuthCalloutPQDualXKeyAndCutover(t *testing.T) {
 	// Auth service users: one classical Ed25519 + one PQ ML-DSA-44.
 	svcEd, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	svcEdPub, _ := svcEd.PublicKey()
-	svcEdSeed, _ := svcEd.Seed()
 	svcPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
 	svcPQPub, _ := svcPQ.PublicKey()
 	svcPQID, _ := svcPQ.ID()
@@ -5370,7 +5369,6 @@ func TestAuthCalloutPQDualXKeyAndCutover(t *testing.T) {
 	require_NoError(t, err)
 	svcCredsFile := filepath.Join(t.TempDir(), "svc.creds")
 	require_NoError(t, os.WriteFile(svcCredsFile, svcCreds, 0600))
-	_ = svcEdSeed
 
 	ncSvc, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, svcCredsFile))
 	require_NoError(t, err)

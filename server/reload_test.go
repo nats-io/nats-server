@@ -8933,8 +8933,6 @@ func TestConfigReloadStrictSigningKeysAndPQOnlyAlgorithms(t *testing.T) {
 }
 
 func TestConfigReloadPQOperatorRotationKeepsLiveClients(t *testing.T) {
-	now := time.Now().UTC()
-
 	// Setup: PQ O_old (ML-DSA-65) -> PQ O_new (ML-DSA-44), with O_old initially in O_new.SigningKeys,
 	// then simultaneously drop O_old + update resolver_preload to O_new-signed account
 	// + tighten allowed_algorithms to ML-DSA-44. Live PQ client + PQ bearer client
@@ -8943,7 +8941,6 @@ func TestConfigReloadPQOperatorRotationKeepsLiveClients(t *testing.T) {
 	opOldPub, _ := opOld.PublicKey()
 	opNew, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	opNewPub, _ := opNew.PublicKey()
-	opNewID, _ := opNew.ID()
 
 	sysKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	sysPub, _ := sysKP.PublicKey()
@@ -9186,10 +9183,6 @@ func TestConfigReloadPQOperatorRotationKeepsLiveClients(t *testing.T) {
 	}
 	err = validateTrustedOperatorsReload(oldOpts, newOpts)
 	require_Error(t, err)
-	_ = opOld
-	_ = opOldPub
-	_ = opNewID
-	_ = now
 }
 
 func TestConfigReloadUntrustedOperatorAndDisallowedAlgsInvalidateImports(t *testing.T) {
