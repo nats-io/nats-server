@@ -3655,7 +3655,7 @@ func (a *Account) isClaimAccount() bool {
 // This will replace any exports or imports previously defined.
 // Lock MUST NOT be held upon entry.
 func (s *Server) UpdateAccountClaims(a *Account, ac *jwt.AccountClaims) {
-	_ = s.updateAccountClaimsWithRefresh(a, ac, _EMPTY_, true)
+	_ = s.updateAccountClaimsWithRefresh(a, ac, _EMPTY_, true, false)
 }
 
 func (a *Account) traceLabel() string {
@@ -3731,15 +3731,25 @@ func (a *Account) isAllowedAcount(acc string) bool {
 // If refreshImportingAccounts is true it will also update incomplete dependent accounts.
 // When rawClaimJWT is non-empty, Issuer, claimJWT, and claimAlg are committed atomically
 // under the serialized claim-update lock only if the update passes all checks.
+// If ifUnchanged is set, the claims are only reapplied while the account still holds rawClaimJWT.
 // This will replace any exports or imports previously defined.
 // Lock MUST NOT be held upon entry.
-func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaims, rawClaimJWT string, refreshImportingAccounts bool) error {
+func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaims, rawClaimJWT string, refreshImportingAccounts, ifUnchanged bool) error {
 	if a == nil || ac == nil {
 		return nil
 	}
 	// Rebuilding the exports below empties them, so must not overlap with the
 	// checks at the end that mark imports of other accounts invalid.
 	a.cmu.Lock()
+	if ifUnchanged {
+		a.mu.RLock()
+		replaced := a.claimJWT != rawClaimJWT
+		a.mu.RUnlock()
+		if replaced {
+			a.cmu.Unlock()
+			return nil
+		}
+	}
 
 	// Enforce immutable account identity (Subject == a.Name) under the
 	// serialized claim lock.
@@ -3771,6 +3781,8 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 	}
 	if rawClaimJWT != _EMPTY_ {
 		a.claimAlg = claimAlg
+		// Stored before cmu is released below, so claims reapplied meanwhile aren't older ones.
+		a.claimJWT = rawClaimJWT
 	}
 	// Clone to update, only select certain fields.
 	old := &Account{
@@ -4373,14 +4385,6 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 		}
 	}
 
-	// Commit rawClaimJWT under a.cmu.Lock() right before releasing so concurrent
-	// updates stay consistent with the applied claims.
-	if rawClaimJWT != _EMPTY_ {
-		a.mu.Lock()
-		a.claimJWT = rawClaimJWT
-		a.mu.Unlock()
-	}
-
 	// Updating other accounts below takes their lock, so release ours first.
 	a.cmu.Unlock()
 
@@ -4400,7 +4404,7 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 				if accClaims, _, err := s.verifyAccountClaims(claimJWT); err == nil {
 					// Since claimJWT has not changed, acc can become complete
 					// but it won't alter incomplete for it's dependents accounts.
-					_ = s.updateAccountClaimsWithRefresh(acc, accClaims, _EMPTY_, false)
+					_ = s.updateAccountClaimsWithRefresh(acc, accClaims, _EMPTY_, false, false)
 					// old.Name was deleted before ranging over accounts
 					// If it exists again, UpdateAccountClaims set it for failed imports of acc.
 					// So there was one import of acc that imported this account and failed again.

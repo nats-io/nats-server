@@ -2438,6 +2438,161 @@ func TestJWTUserSigningKey(t *testing.T) {
 	}
 }
 
+func TestJWTAccountClaimsRefreshSkipsReplacedClaims(t *testing.T) {
+	s := opTrustBasicSetup()
+	defer s.Shutdown()
+	buildMemAccResolver(s)
+
+	akp, _ := nkeys.CreateAccount()
+	apub, _ := akp.PublicKey()
+	ac := jwt.NewAccountClaims(apub)
+	snapshotJWT, err := ac.Encode(oKp)
+	require_NoError(t, err)
+	addAccountToMemResolver(s, apub, snapshotJWT)
+	acc, err := s.LookupAccount(apub)
+	require_NoError(t, err)
+	snapshot, _, err := s.verifyAccountClaims(snapshotJWT)
+	require_NoError(t, err)
+
+	// A claim update lands after a reload took its snapshot.
+	ac.Exports.Add(&jwt.Export{Subject: "foo", Type: jwt.Stream})
+	newerJWT, err := ac.Encode(oKp)
+	require_NoError(t, err)
+	require_NoError(t, s.updateAccountWithClaimJWT(acc, newerJWT))
+
+	// Reapplying the snapshot must not roll the update back.
+	require_NoError(t, s.updateAccountClaimsWithRefresh(acc, snapshot, snapshotJWT, false, true))
+	acc.mu.RLock()
+	claimJWT, exports := acc.claimJWT, len(acc.exports.streams)
+	acc.mu.RUnlock()
+	require_Equal(t, claimJWT, newerJWT)
+	require_Len(t, exports, 1)
+}
+
+// Blocks each Fetch of the gated account until it is released, in the order of the calls.
+type gatedFetchAccResolver struct {
+	AccountResolver
+	mu      sync.Mutex
+	acc     string
+	gated   bool
+	gates   []chan struct{}
+	blocked chan struct{}
+}
+
+func (r *gatedFetchAccResolver) Fetch(name string) (string, error) {
+	r.mu.Lock()
+	if r.gated && name == r.acc {
+		gate := make(chan struct{})
+		r.gates = append(r.gates, gate)
+		r.mu.Unlock()
+		r.blocked <- struct{}{}
+		<-gate
+	} else {
+		r.mu.Unlock()
+	}
+	return r.AccountResolver.Fetch(name)
+}
+
+func (r *gatedFetchAccResolver) release(call int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	close(r.gates[call])
+}
+
+func TestJWTAccountClaimsRefreshOverlapsClaimsUpdate(t *testing.T) {
+	for _, test := range []struct {
+		name            string
+		snapshotBefore  bool // the reload took its snapshot before the update started
+		updateEndsFirst bool
+	}{
+		{name: "snapshot before update", snapshotBefore: true},
+		{name: "snapshot during update, update ends first", updateEndsFirst: true},
+		{name: "snapshot during update, reload ends first"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, missingAcc, _ := NewJwtAccountClaim("missing")
+			resolver := &gatedFetchAccResolver{AccountResolver: &MemAccResolver{}, acc: missingAcc, blocked: make(chan struct{}, 2)}
+			opPub, err := oKp.PublicKey()
+			require_NoError(t, err)
+			opts := DefaultOptions()
+			opts.TrustedKeys = []string{opPub}
+			opts.AccountResolver = resolver
+			s := RunServer(opts)
+			defer s.Shutdown()
+
+			skp, err := nkeys.CreateAccount()
+			require_NoError(t, err)
+			skPub, err := skp.PublicKey()
+			require_NoError(t, err)
+
+			// The import from the missing account is where a claims update blocks.
+			_, apub, ac := NewJwtAccountClaim("acc")
+			ac.Imports.Add(&jwt.Import{Type: jwt.Stream, Subject: "foo.>", Account: missingAcc})
+			ac.SigningKeys.Add(skPub)
+			snapshotJWT, err := ac.Encode(oKp)
+			require_NoError(t, err)
+			require_NoError(t, resolver.Store(apub, snapshotJWT))
+			acc, err := s.LookupAccount(apub)
+			require_NoError(t, err)
+
+			// The update removes the signing key, then blocks while it resolves the import.
+			ac.SigningKeys = jwt.SigningKeys{}
+			newerJWT, err := ac.Encode(oKp)
+			require_NoError(t, err)
+			resolver.mu.Lock()
+			resolver.gated = true
+			resolver.mu.Unlock()
+			updated := make(chan error, 1)
+			go func() { updated <- s.updateAccountWithClaimJWT(acc, newerJWT) }()
+			<-resolver.blocked
+
+			// A reload reapplies the claims it found, unless they were replaced since.
+			claimJWT := snapshotJWT
+			if !test.snapshotBefore {
+				acc.mu.RLock()
+				claimJWT = acc.claimJWT
+				acc.mu.RUnlock()
+				require_Equal(t, claimJWT, newerJWT)
+			}
+			snapshot, _, err := s.verifyAccountClaims(claimJWT)
+			require_NoError(t, err)
+			reloaded := make(chan error, 1)
+			go func() { reloaded <- s.updateAccountClaimsWithRefresh(acc, snapshot, claimJWT, false, true) }()
+
+			if test.snapshotBefore {
+				select {
+				case err := <-reloaded:
+					require_NoError(t, err)
+				case <-resolver.blocked:
+					t.Fatal("reload reapplied the replaced claims")
+				}
+				resolver.release(0)
+				require_NoError(t, <-updated)
+			} else {
+				<-resolver.blocked
+				if test.updateEndsFirst {
+					resolver.release(0)
+					require_NoError(t, <-updated)
+					resolver.release(1)
+					require_NoError(t, <-reloaded)
+				} else {
+					resolver.release(1)
+					require_NoError(t, <-reloaded)
+					resolver.release(0)
+					require_NoError(t, <-updated)
+				}
+			}
+
+			acc.mu.RLock()
+			claimJWT = acc.claimJWT
+			_, signerValid := acc.hasIssuerNoLock(skPub)
+			acc.mu.RUnlock()
+			require_Equal(t, claimJWT, newerJWT)
+			require_False(t, signerValid)
+		})
+	}
+}
+
 func TestJWTAccountImportSignerRemoved(t *testing.T) {
 	s := opTrustBasicSetup()
 	defer s.Shutdown()
