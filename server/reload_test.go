@@ -9433,6 +9433,111 @@ func TestReloadUntrustedOperatorAndDisallowedAlgsInvalidateImports(t *testing.T)
 	}
 }
 
+func TestConfigReloadDisallowedExporterStopsJetStreamImport(t *testing.T) {
+	opOld, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opOldPub, _ := opOld.PublicKey()
+	opNew, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opNewPub, _ := opNew.PublicKey()
+
+	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	sysPub, _ := sysKP.PublicKey()
+	sysID, _ := sysKP.ID()
+
+	oc := jwt.NewOperatorClaims(opNewPub)
+	oc.Name = "OP"
+	oc.SystemAccount = sysID
+	oc.SigningKeys.Add(opOldPub)
+	opJWT, err := oc.Encode(opNew)
+	require_NoError(t, err)
+	sysJWT, err := jwt.NewAccountClaims(sysPub).Encode(opNew)
+	require_NoError(t, err)
+
+	// The exporter is signed by the Ed25519 operator signing key, so allowing only ML-DSA-44 disallows it.
+	expKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	expPub, _ := expKP.PublicKey()
+	expAC := jwt.NewAccountClaims(expPub)
+	expAC.Exports.Add(&jwt.Export{Subject: "pub.>", Type: jwt.Stream})
+	expJWT, err := expAC.Encode(opOld)
+	require_NoError(t, err)
+
+	impKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	impPub, _ := impKP.PublicKey()
+	impID, _ := impKP.ID()
+	impAC := jwt.NewAccountClaims(impPub)
+	impAC.Imports.Add(&jwt.Import{Subject: "pub.>", Account: expPub, Type: jwt.Stream})
+	impAC.Limits.JetStreamLimits.DiskStorage = -1
+	impAC.Limits.JetStreamLimits.MemoryStorage = -1
+	impJWT, err := impAC.Encode(opNew)
+	require_NoError(t, err)
+
+	opFile := filepath.Join(t.TempDir(), "op.jwt")
+	require_NoError(t, os.WriteFile(opFile, []byte(opJWT), 0600))
+	storeDir, resolverDir := t.TempDir(), t.TempDir()
+	conf := filepath.Join(t.TempDir(), "srv.conf")
+	writeConf := func(port int, algsLine string) {
+		cfg := fmt.Sprintf(`
+			port: %d
+			%s
+			operator: %q
+			jetstream: {store_dir: %q}
+			resolver: {
+				type: full
+				dir: %q
+			}
+			resolver_preload: {
+				%s: %s
+				%s: %s
+				%s: %s
+			}
+		`, port, algsLine, opFile, storeDir, resolverDir, sysID, sysJWT, expPub, expJWT, impID, impJWT)
+		require_NoError(t, os.WriteFile(conf, []byte(cfg), 0600))
+	}
+	writeConf(-1, _EMPTY_)
+	s, opts := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	expAcc, err := s.LookupAccount(expPub)
+	require_NoError(t, err)
+	impAcc, err := s.LookupAccount(impID)
+	require_NoError(t, err)
+	mset, err := impAcc.addStream(&StreamConfig{Name: "S", Subjects: []string{"pub.>"}, Storage: MemoryStorage})
+	require_NoError(t, err)
+
+	require_NoError(t, s.sendInternalAccountMsg(expAcc, "pub.1", "allowed"))
+	checkFor(t, 2*time.Second, 50*time.Millisecond, func() error {
+		if msgs := mset.state().Msgs; msgs != 1 {
+			return fmt.Errorf("expected 1 message, got %d", msgs)
+		}
+		return nil
+	})
+
+	writeConf(opts.Port, `allowed_algorithms: ["ML-DSA-44"]`)
+	require_NoError(t, s.Reload())
+	require_True(t, expAcc.expired.Load())
+	require_NoError(t, s.sendInternalAccountMsg(expAcc, "pub.2", "disallowed"))
+
+	writeConf(opts.Port, `allowed_algorithms: ["ML-DSA-44", "ed25519-nkey"]`)
+	require_NoError(t, s.Reload())
+	require_False(t, expAcc.expired.Load())
+	require_NoError(t, s.sendInternalAccountMsg(expAcc, "pub.3", "allowed again"))
+
+	// The message published while disallowed must not be stored, the one after it must.
+	checkFor(t, 2*time.Second, 50*time.Millisecond, func() error {
+		if state := mset.state(); state.LastSeq != 2 {
+			return fmt.Errorf("expected last sequence 2, got %d", state.LastSeq)
+		}
+		return nil
+	})
+	sm, err := mset.getMsg(2)
+	require_NoError(t, err)
+	require_Equal(t, sm.Subject, "pub.3")
+}
+
 func TestReloadColdSysDoesNotCloseInternalClients(t *testing.T) {
 	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	require_NoError(t, err)
