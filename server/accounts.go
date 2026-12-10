@@ -2850,10 +2850,10 @@ func (a *Account) addRespServiceImport(dest *Account, to string, osi *serviceImp
 
 // AddStreamImportWithClaim will add in the stream import from a specific account with optional token.
 func (a *Account) AddStreamImportWithClaim(account *Account, from, prefix string, imClaim *jwt.Import) error {
-	return a.addStreamImportWithClaim(account, from, prefix, false, imClaim)
+	return a.addStreamImportWithClaim(account, from, prefix, false, imClaim, nil)
 }
 
-func (a *Account) addStreamImportWithClaim(account *Account, from, prefix string, allowTrace bool, imClaim *jwt.Import) error {
+func (a *Account) addStreamImportWithClaim(account *Account, from, prefix string, allowTrace bool, imClaim *jwt.Import, streams *[]*streamImport) error {
 	if account == nil {
 		return ErrMissingAccount
 	}
@@ -2876,7 +2876,7 @@ func (a *Account) addStreamImportWithClaim(account *Account, from, prefix string
 		}
 	}
 
-	return a.addMappedStreamImportWithClaim(account, from, prefix+from, allowTrace, imClaim)
+	return a.addMappedStreamImportWithClaim(account, from, prefix+from, allowTrace, imClaim, streams)
 }
 
 // AddMappedStreamImport helper for AddMappedStreamImportWithClaim
@@ -2886,10 +2886,10 @@ func (a *Account) AddMappedStreamImport(account *Account, from, to string) error
 
 // AddMappedStreamImportWithClaim will add in the stream import from a specific account with optional token.
 func (a *Account) AddMappedStreamImportWithClaim(account *Account, from, to string, imClaim *jwt.Import) error {
-	return a.addMappedStreamImportWithClaim(account, from, to, false, imClaim)
+	return a.addMappedStreamImportWithClaim(account, from, to, false, imClaim, nil)
 }
 
-func (a *Account) addMappedStreamImportWithClaim(account *Account, from, to string, allowTrace bool, imClaim *jwt.Import) error {
+func (a *Account) addMappedStreamImportWithClaim(account *Account, from, to string, allowTrace bool, imClaim *jwt.Import, streams *[]*streamImport) error {
 	if account == nil {
 		return ErrMissingAccount
 	}
@@ -2932,7 +2932,11 @@ func (a *Account) addMappedStreamImportWithClaim(account *Account, from, to stri
 	}
 
 	a.mu.Lock()
-	if a.isStreamImportDuplicate(account, from) {
+	// Add to the current stream imports, unless a claims update builds its own.
+	if streams == nil {
+		streams = &a.imports.streams
+	}
+	if a.isStreamImportDuplicate(*streams, account, from) {
 		a.mu.Unlock()
 		return ErrStreamImportDuplicate
 	}
@@ -2940,14 +2944,14 @@ func (a *Account) addMappedStreamImportWithClaim(account *Account, from, to stri
 		allowTrace = imClaim.AllowTrace
 	}
 	si := &streamImport{account, from, to, tr, nil, imClaim, usePub, false, allowTrace}
-	a.imports.streams = append(a.imports.streams, si)
+	*streams = append(*streams, si)
 	a.mu.Unlock()
 	if imClaim != nil && imClaim.Token != _EMPTY_ && account.getSignerGen() != signerGen {
 		if !account.checkStreamImportAuthorized(a, from, imClaim) {
 			a.mu.Lock()
-			for i, im := range a.imports.streams {
+			for i, im := range *streams {
 				if im == si {
-					a.imports.streams = append(a.imports.streams[:i], a.imports.streams[i+1:]...)
+					*streams = append((*streams)[:i], (*streams)[i+1:]...)
 					break
 				}
 			}
@@ -2960,8 +2964,8 @@ func (a *Account) addMappedStreamImportWithClaim(account *Account, from, to stri
 
 // isStreamImportDuplicate checks for duplicate.
 // Lock should be held.
-func (a *Account) isStreamImportDuplicate(acc *Account, from string) bool {
-	for _, si := range a.imports.streams {
+func (a *Account) isStreamImportDuplicate(streams []*streamImport, acc *Account, from string) bool {
+	for _, si := range streams {
 		if si.acc == acc && si.from == from {
 			return true
 		}
@@ -2971,7 +2975,7 @@ func (a *Account) isStreamImportDuplicate(acc *Account, from string) bool {
 
 // AddStreamImport will add in the stream import from a specific account.
 func (a *Account) AddStreamImport(account *Account, from, prefix string) error {
-	return a.addStreamImportWithClaim(account, from, prefix, false, nil)
+	return a.addStreamImportWithClaim(account, from, prefix, false, nil, nil)
 }
 
 // IsPublicExport is a placeholder to denote a public export.
@@ -3791,10 +3795,8 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 	a.exports = exportMap{}
 
 	// Imports are checked unlocked in processInbound, so we can't change out the struct here. Need to process inline.
-	if a.imports.streams != nil {
-		old.imports.streams = a.imports.streams
-		a.imports.streams = nil
-	}
+	// Stream imports are kept until the new ones are built, so a concurrent SUB still gets its shadow subscriptions.
+	old.imports.streams = a.imports.streams
 	if a.imports.services != nil {
 		old.imports.services = make(map[string][]*serviceImport, len(a.imports.services))
 		for k, v := range a.imports.services {
@@ -3979,6 +3981,8 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 	a.cmu.Unlock()
 
 	var incompleteImports []*jwt.Import
+	// Built apart from the current stream imports, which stay in use until this update replaces them.
+	var streams []*streamImport
 	for _, i := range ac.Imports {
 		acc, err := s.lookupAccount(i.Account)
 		if acc == nil || err != nil {
@@ -4006,10 +4010,10 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 				// set local subject implies to is empty
 				to = string(i.LocalSubject)
 				s.Debugf("Adding stream import %s:%q for %s:%q", atl, from, tl, to)
-				err = a.AddMappedStreamImportWithClaim(acc, from, to, i)
+				err = a.addMappedStreamImportWithClaim(acc, from, to, false, i, &streams)
 			} else {
 				s.Debugf("Adding stream import %s:%q for %s:%q", atl, from, tl, to)
-				err = a.AddStreamImportWithClaim(acc, from, to, i)
+				err = a.addStreamImportWithClaim(acc, from, to, false, i, &streams)
 			}
 			if err != nil {
 				s.Errorf("Error adding stream import %q from account %s to account %s: %v", i.Subject, atl, tl, err)
@@ -4028,6 +4032,10 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 		}
 	}
 	a.cmu.Lock()
+
+	a.mu.Lock()
+	a.imports.streams = streams
+	a.mu.Unlock()
 
 	// Now let's apply any needed changes from import/export changes.
 	if !a.checkStreamImportsEqual(old) {
