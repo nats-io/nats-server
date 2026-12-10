@@ -1985,6 +1985,37 @@ func (s *Server) setAllowedAlgorithmsLocked(algs []string) bool {
 	return expandedEd
 }
 
+// keyAlgorithmsLocked returns the algorithms of the server's own key and the trusted operator keys,
+// named as in allowed_algorithms.
+// Server lock is held on entry.
+func (s *Server) keyAlgorithmsLocked() []string {
+	used := make(map[nkeys.Alg]struct{})
+	if s.kp != nil {
+		used[s.kp.Algorithm()] = struct{}{}
+	}
+	for _, keys := range s.trustedKeyMap {
+		for _, k := range keys {
+			used[nkeys.Algorithm(k.pubKey)] = struct{}{}
+		}
+	}
+	algs := make([]string, 0, len(used))
+	for _, sa := range supportedAlgorithms {
+		if _, ok := used[sa.nkeyAlg]; !ok {
+			continue
+		}
+		// A key algorithm leaves used once it's listed,
+		// so it's listed once even when several JWT algorithms share it.
+		delete(used, sa.nkeyAlg)
+		name := sa.jwtAlg
+		// Ed25519 keys are named "ed25519", like the algorithm in allowed_algorithms.
+		if sa.nkeyAlg == nkeys.AlgEd25519 {
+			name = jwt.AlgorithmNkeyOld
+		}
+		algs = append(algs, name)
+	}
+	return algs
+}
+
 func (s *Server) verifyOptions() []jwt.VerifyOption {
 	p := s.allowedPolicy.Load()
 	if p == nil || len(p.algs) == 0 {

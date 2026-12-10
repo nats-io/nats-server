@@ -1314,6 +1314,8 @@ type Varz struct {
 	FeatureFlags          map[string]bool        `json:"feature_flags,omitempty"`           // FeatureFlags is the feature flags enabled/disabled in configuration
 	TrustedOperatorsJwt   []string               `json:"trusted_operators_jwt,omitempty"`   // TrustedOperatorsJwt is the JWTs for all trusted operators
 	TrustedOperatorsClaim []*jwt.OperatorClaims  `json:"trusted_operators_claim,omitempty"` // TrustedOperatorsClaim is the decoded claims for each trusted operator
+	AllowedAlgorithms     []string               `json:"allowed_algorithms,omitempty"`      // AllowedAlgorithms is the configured JWT signing algorithms in the jwt library's spelling, with ed25519 expanded to also include ed25519-nkey, unset when not configured
+	KeyAlgorithms         []string               `json:"key_algorithms,omitempty"`          // KeyAlgorithms is the algorithms of the server's key and the trusted operator keys
 	SystemAccount         string                 `json:"system_account,omitempty"`          // SystemAccount is the name of the System account
 	PinnedAccountFail     uint64                 `json:"pinned_account_fails,omitempty"`    // PinnedAccountFail is how often user logon fails due to the issuer account not being pinned.
 	OCSPResponseCache     *OCSPResponseCacheVarz `json:"ocsp_peer_cache,omitempty"`         // OCSPResponseCache is the state of the OCSP cache
@@ -1850,6 +1852,17 @@ func (s *Server) updateVarzConfigReloadableFields(v *Varz) {
 	v.MaxConnectLine = opts.MaxConnectLine
 	v.TrustedOperatorsJwt = opts.operatorJWT
 	v.TrustedOperatorsClaim = opts.TrustedOperators
+	v.AllowedAlgorithms = nil
+	// Shown as accepted, with "ed25519" expanded to also include "ed25519-nkey".
+	expandedAlgs, _ := expandAllowedAlgorithms(opts.AllowedAlgorithms)
+	for _, alg := range expandedAlgs {
+		// Ed25519 names are accepted in any case, but shown as the jwt library spells them, like key_algorithms.
+		if sa, ok := lookupSupportedAlgorithm(alg); ok {
+			alg = sa.jwtAlg
+		}
+		v.AllowedAlgorithms = append(v.AllowedAlgorithms, alg)
+	}
+	v.KeyAlgorithms = s.keyAlgorithmsLocked()
 	v.MaxPayload = int(opts.MaxPayload)
 	v.MaxPending = opts.MaxPending
 	v.TLSTimeout = opts.TLSTimeout
