@@ -7455,6 +7455,84 @@ func TestJWTServerOperatorModeUserInfoExpiration(t *testing.T) {
 	require_True(t, expiresDurRounded >= userInfo.Expires-2*time.Second && expiresDurRounded <= userInfo.Expires+2*time.Second)
 }
 
+// A claims update with an older JWT of an account must not replace the stored
+// JWT. It would bring back a signing key that the operator removed.
+func TestJWTAccountNATSResolverRefusesOlderClaimUpdate(t *testing.T) {
+	newAccount := func() (nkeys.KeyPair, string) {
+		kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+		pub, _ := kp.PublicKey()
+		return kp, pub
+	}
+	sysKp, syspub := newAccount()
+	sysjwt, err := jwt.NewAccountClaims(syspub).Encode(oKp)
+	require_NoError(t, err)
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	useed, _ := ukp.Seed()
+	upub, _ := ukp.PublicKey()
+	uclaim := newJWTTestUserClaims()
+	uclaim.Subject = upub
+	ujwt, err := uclaim.Encode(sysKp)
+	require_NoError(t, err)
+	sysCreds := genCredsFile(t, ujwt, useed)
+
+	// The older JWT lists a signing key. The newer JWT does not.
+	_, apub := newAccount()
+	_, skpub := newAccount()
+	claim := jwt.NewAccountClaims(apub)
+	claim.SigningKeys.Add(skpub)
+	olderJWT, err := claim.Encode(oKp)
+	require_NoError(t, err)
+	for time.Now().Unix() <= claim.IssuedAt {
+		time.Sleep(50 * time.Millisecond)
+	}
+	claim.SigningKeys.Remove(skpub)
+	newerJWT, err := claim.Encode(oKp)
+	require_NoError(t, err)
+
+	for _, resolverType := range []string{"full", "cache"} {
+		t.Run(resolverType, func(t *testing.T) {
+			dir := t.TempDir()
+			conf := createConfFile(t, []byte(fmt.Sprintf(`
+				listen: 127.0.0.1:-1
+				operator: %s
+				system_account: %s
+				resolver: {
+					type: %s
+					dir: '%s'
+				}
+				resolver_preload: {
+					%s: %s
+					%s: %s
+				}
+			`, ojwt, syspub, resolverType, dir, syspub, sysjwt, apub, olderJWT)))
+			s, _ := RunServerWithConfig(conf)
+			defer s.Shutdown()
+
+			hasSigningKey := func() bool {
+				t.Helper()
+				acc, err := s.LookupAccount(apub)
+				require_NoError(t, err)
+				_, ok := acc.hasIssuer(skpub)
+				return ok
+			}
+			require_True(t, hasSigningKey())
+
+			require_Equal(t, updateJwt(t, s.ClientURL(), sysCreds, newerJWT, 1), 1)
+			require_JWTEqual(t, dir, apub, newerJWT)
+			require_False(t, hasSigningKey())
+
+			// The older JWT is refused, and the signing key stays removed.
+			require_Equal(t, updateJwt(t, s.ClientURL(), sysCreds, olderJWT, 1), 0)
+			require_JWTEqual(t, dir, apub, newerJWT)
+			require_False(t, hasSigningKey())
+
+			// The same JWT again is not an error.
+			require_Equal(t, updateJwt(t, s.ClientURL(), sysCreds, newerJWT, 1), 1)
+			require_JWTEqual(t, dir, apub, newerJWT)
+		})
+	}
+}
+
 func TestJWTAccountNATSResolverWrongCreds(t *testing.T) {
 	require_NoLocalOrRemoteConnections := func(account string, srvs ...*Server) {
 		t.Helper()

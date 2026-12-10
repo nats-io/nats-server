@@ -5006,7 +5006,7 @@ func (dr *DirAccResolver) Start(s *Server) error {
 			} else if !s.isTrustedIssuer(claim.Issuer) {
 				err := errors.New("account JWT issuer is not trusted")
 				respondToUpdate(s, resp, pubKey, "jwt update resulted in error", err)
-			} else if err := dr.save(pubKey, string(msg)); err != nil {
+			} else if err := dr.saveUpdate(pubKey, string(msg)); err != nil {
 				respondToUpdate(s, resp, pubKey, "jwt update resulted in error", err)
 			} else {
 				respondToUpdate(s, resp, pubKey, "jwt updated", nil)
@@ -5033,7 +5033,7 @@ func (dr *DirAccResolver) Start(s *Server) error {
 			respondToUpdate(s, resp, claim.Subject, "jwt update resulted in error", err)
 		} else if err := claimValidate(claim); err != nil {
 			respondToUpdate(s, resp, claim.Subject, "jwt validation failed", err)
-		} else if err := dr.save(claim.Subject, string(msg)); err != nil {
+		} else if err := dr.saveUpdate(claim.Subject, string(msg)); err != nil {
 			respondToUpdate(s, resp, claim.Subject, "jwt update resulted in error", err)
 		} else {
 			respondToUpdate(s, resp, claim.Subject, "jwt updated", nil)
@@ -5345,7 +5345,7 @@ func (dr *CacheDirAccResolver) Start(s *Server) error {
 				respondToUpdate(s, resp, pubKey, "jwt update cache skipped", nil)
 			} else if err := claimValidate(claim); err != nil {
 				respondToUpdate(s, resp, claim.Subject, "jwt update cache validation failed", err)
-			} else if err := dr.save(pubKey, string(msg)); err != nil {
+			} else if err := dr.saveUpdate(pubKey, string(msg)); err != nil {
 				respondToUpdate(s, resp, pubKey, "jwt update cache resulted in error", err)
 			} else {
 				respondToUpdate(s, resp, pubKey, "jwt updated cache", nil)
@@ -5374,7 +5374,7 @@ func (dr *CacheDirAccResolver) Start(s *Server) error {
 			respondToUpdate(s, resp, claim.Subject, "jwt update cache skipped", nil)
 		} else if err := claimValidate(claim); err != nil {
 			respondToUpdate(s, resp, claim.Subject, "jwt update cache validation failed", err)
-		} else if err := dr.save(claim.Subject, string(msg)); err != nil {
+		} else if err := dr.saveUpdate(claim.Subject, string(msg)); err != nil {
 			respondToUpdate(s, resp, claim.Subject, "jwt update cache resulted in error", err)
 		} else {
 			respondToUpdate(s, resp, claim.Subject, "jwt updated cache", nil)
