@@ -6098,3 +6098,48 @@ func TestAuthCalloutConfigModeIssuerDisallowedByAllowedAlgorithms(t *testing.T) 
 	require_Error(t, err)
 	require_Contains(t, err.Error(), "auth_callout issuer")
 }
+
+func TestAuthCalloutConfigModeXWingXKeyDisallowedByAllowedAlgorithms(t *testing.T) {
+	issuerEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	issuerEdPub, _ := issuerEd.PublicKey()
+	xkp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteCurve, nkeys.AlgXWingMLDSA44)
+	require_NoError(t, err)
+	xpub, _ := xkp.PublicKey()
+
+	newServer := func(algs string) (*Server, error) {
+		t.Helper()
+		conf := createConfFile(t, fmt.Appendf(nil, `
+			port: -1
+			allowed_algorithms: [%s]
+			accounts {
+				AUTH: {
+					users: [{user: auth, password: secret}]
+				}
+			}
+			authorization {
+				auth_callout {
+					issuer: %s
+					xkey: %s
+					auth_users: [auth]
+					account: AUTH
+				}
+			}
+		`, algs, issuerEdPub, xpub))
+		defer removeFile(t, conf)
+		opts, err := ProcessConfigFile(conf)
+		require_NoError(t, err)
+		s, err := NewServer(opts)
+		if s != nil {
+			s.Shutdown()
+		}
+		return s, err
+	}
+
+	_, err = newServer(`"ed25519-nkey"`)
+	require_Error(t, err)
+	require_Contains(t, err.Error(), "auth_callout xkey")
+
+	_, err = newServer(`"ed25519-nkey", "ML-DSA-65"`)
+	require_NoError(t, err)
+}
