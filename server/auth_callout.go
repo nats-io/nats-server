@@ -140,7 +140,6 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 	s.mu.RUnlock()
 	respCh := make(chan string, 1)
 	var replied atomic.Bool
-	var raccIssuer string
 	var raccGen, targetGen uint64
 
 	decodeResponse := func(rc *client, rmsg []byte, acc *Account) (*jwt.UserClaims, string, error) {
@@ -217,7 +216,6 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 			if scope, ok, gen := acc.hasIssuerWithGen(cr.Issuer); !ok || scope != nil {
 				return nil, _EMPTY_, errors.New("auth callout signing key is unknown")
 			} else {
-				raccIssuer = cr.Issuer
 				raccGen = gen
 			}
 		} else if opts.AuthCallout == nil || cr.Issuer != canonicalKeyID(opts.AuthCallout.Issuer) {
@@ -465,9 +463,9 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 			return
 		}
 		if isOperatorMode {
-			if !racc.checkIssuerStillValid(raccIssuer, raccGen) || !targetAcc.checkIssuerStillValid(arc.Issuer, targetGen) {
+			if !racc.signersUnchangedSince(raccGen) || !targetAcc.signersUnchangedSince(targetGen) {
 				c.authViolation()
-				respCh <- "Auth callout signing key is no longer valid"
+				respCh <- "Auth callout signing keys changed during the callout"
 				return
 			}
 		}

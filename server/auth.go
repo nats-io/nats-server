@@ -1207,8 +1207,8 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options, isR
 			return false
 		}
 		// Recheck signer if active account signers changed while auth was in flight.
-		if !acc.checkIssuerStillValid(juc.Issuer, signerGen) {
-			c.Debugf("User JWT issuer is no longer valid")
+		if !acc.signersUnchangedSince(signerGen) {
+			c.Debugf("Account signing keys changed while the user JWT was verified")
 			return false
 		}
 
