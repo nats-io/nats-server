@@ -9997,12 +9997,10 @@ func TestJWTPQCrossAccountActivation(t *testing.T) {
 }
 
 func TestJWTPQ2AccountPrincipalStrictAndLiveEviction(t *testing.T) {
-	now := time.Now().UTC()
 	opEd, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	opEdPub, _ := opEd.PublicKey()
 	opPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	opPQPub, _ := opPQ.PublicKey()
-	opPQID, _ := opPQ.ID()
 
 	oc := jwt.NewOperatorClaims(opPQPub)
 	oc.Name = "OP-PQ2"
@@ -10019,12 +10017,6 @@ func TestJWTPQ2AccountPrincipalStrictAndLiveEviction(t *testing.T) {
 	accSK, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	accSKPub, _ := accSK.PublicKey()
 
-	// Start with classical account JWT signed by opEd.
-	origAC := jwt.NewAccountClaims(accOldPub)
-	origAC.Name = "TENANT"
-	origJWT, err := origAC.Encode(opEd)
-	require_NoError(t, err)
-
 	// Upgrade A_old -> P1 (keeping immutable sub = A_old and retaining A_old in SigningKeys).
 	migratedAC := jwt.NewAccountClaims(accOldPub)
 	migratedAC.Name = "TENANT"
@@ -10032,9 +10024,6 @@ func TestJWTPQ2AccountPrincipalStrictAndLiveEviction(t *testing.T) {
 	migratedAC.SigningKeys.Add(accOldPub, accSKPub)
 	migratedJWT, err := migratedAC.Encode(opPQ)
 	require_NoError(t, err)
-	_ = origJWT
-	_ = opPQID
-	_ = now
 
 	mr := &MemAccResolver{}
 	require_NoError(t, mr.Store(accOldPub, migratedJWT))
@@ -10131,7 +10120,6 @@ func TestJWTPQ2AccountPrincipalStrictAndLiveEviction(t *testing.T) {
 	require_Equal(t, acc.Name, accOldPub)
 	require_Equal(t, acc.principalPublicKey(), accP2Pub)
 	require_True(t, ncSK.IsConnected())
-	_ = strictJWT
 }
 
 func TestJWTPQ2ColdSysBootstrapPolicy(t *testing.T) {
@@ -10557,7 +10545,6 @@ func TestJWTPQ2NonceDomainSeparation(t *testing.T) {
 
 	uKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
 	uPub, _ := uKP.PublicKey()
-	uSeed, _ := uKP.Seed()
 	uc := jwt.NewUserClaims(uPub)
 	uc.ProxyRequired = true
 	uJWT, err := uc.Encode(accKP)
@@ -10658,7 +10645,6 @@ func TestJWTPQ2NonceDomainSeparation(t *testing.T) {
 	sNKLeaf := RunServer(nkLeafOpts)
 	defer sNKLeaf.Shutdown()
 	checkLeafNodeConnectedCount(t, sNK, 1)
-	_ = uSeed
 }
 
 func TestJWTPQOperatorIdentityAndExpiryRenewal(t *testing.T) {

@@ -2372,12 +2372,10 @@ func TestJetStreamAccountResolverNoFetchIfNotMember(t *testing.T) {
 }
 
 func TestJetStreamJWTPQImmutableAccountIdentity(t *testing.T) {
-	now := time.Now().UTC()
 	opEd, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	opEdPub, _ := opEd.PublicKey()
 	opPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	opPQPub, _ := opPQ.PublicKey()
-	opPQID, _ := opPQ.ID()
 	sysKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	sysPub, _ := sysKP.PublicKey()
 	sysID, _ := sysKP.ID()
@@ -2482,9 +2480,6 @@ func TestJetStreamJWTPQImmutableAccountIdentity(t *testing.T) {
 	rotatedJWT, err := acOld.Encode(opPQ)
 	require_NoError(t, err)
 	require_NoError(t, mr.Store(accOldPub, rotatedJWT))
-	_ = opPQID
-	_ = acOldJWT
-	_ = now
 
 	acc, err := s.LookupAccount(accOldPub)
 	require_NoError(t, err)
