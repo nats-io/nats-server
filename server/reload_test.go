@@ -9506,7 +9506,7 @@ func TestReloadTrustedOperatorUpdatesVarzAndAllowsUnrelatedReloadWhenExpired(t *
 
 	// Wait until operator is expired.
 	checkFor(t, 5*time.Second, 100*time.Millisecond, func() error {
-		if time.Now().UTC().Unix() < ocExp.Expires {
+		if time.Now().UTC().Unix() <= ocExp.Expires {
 			return fmt.Errorf("waiting for operator expiry")
 		}
 		return nil
@@ -9517,6 +9517,15 @@ func TestReloadTrustedOperatorUpdatesVarzAndAllowsUnrelatedReloadWhenExpired(t *
 	require_NoError(t, s.Reload())
 	require_Equal(t, s.getOpts().MaxPayload, int32(2*1024*1024))
 
+	// Populate the cached /varz before the renewal, like a monitoring scrape would.
+	httpVarz := func() *Varz {
+		rr := httptest.NewRecorder()
+		s.HandleVarz(rr, httptest.NewRequest("GET", "/varz", nil))
+		var hv Varz
+		require_NoError(t, json.Unmarshal(rr.Body.Bytes(), &hv))
+		return &hv
+	}
+	httpVarz()
 	// Renew operator with a new JWT and verify /varz reflects the updated operator JWT & claim.
 	ocRenew := jwt.NewOperatorClaims(opPub)
 	ocRenew.Name = "OP-RENEWED"
@@ -9526,8 +9535,7 @@ func TestReloadTrustedOperatorUpdatesVarzAndAllowsUnrelatedReloadWhenExpired(t *
 	require_NoError(t, os.WriteFile(opFile, []byte(opRenewJWT), 0600))
 	require_NoError(t, s.Reload())
 
-	v, err := s.Varz(nil)
-	require_NoError(t, err)
+	v := httpVarz()
 	require_Len(t, len(v.TrustedOperatorsJwt), 1)
 	require_Equal(t, v.TrustedOperatorsJwt[0], opRenewJWT)
 	require_Len(t, len(v.TrustedOperatorsClaim), 1)
