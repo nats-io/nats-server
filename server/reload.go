@@ -2050,9 +2050,17 @@ func (s *Server) CheckReloadOptions(newOpts *Options) error {
 	curOpts := s.getOpts()
 	newOpts = prepareReloadOptions(curOpts, newOpts)
 	s.mu.Unlock()
+	defer closeNewResolver(curOpts, newOpts)
 
 	_, err := checkReloadOptions(s, curOpts, newOpts)
 	return err
+}
+
+// closeNewResolver closes the account resolver of newOpts, unless curOpts uses it.
+func closeNewResolver(curOpts, newOpts *Options) {
+	if r := newOpts.AccountResolver; r != nil && r != curOpts.AccountResolver {
+		r.Close()
+	}
 }
 
 // prepareReloadOptions applies the command line flags and defaults to the new options,
@@ -2120,6 +2128,7 @@ func checkReload(curOpts, newOpts *Options) error {
 	// A running server reloads from the same file, so ignore a different path.
 	newOpts.ConfigFile = curOpts.ConfigFile
 	newOpts = prepareReloadOptions(curOpts, newOpts)
+	defer closeNewResolver(curOpts, newOpts)
 	_, err := checkReloadOptions(nil, curOpts, newOpts)
 	return err
 }

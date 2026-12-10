@@ -9708,6 +9708,87 @@ func TestReloadDirResolverFetchTimeoutRejectedAndProcessConfigFileClosesOnError(
 	require_Error(t, err)
 }
 
+func TestConfigReloadCheckAndConstructorsCloseResolvers(t *testing.T) {
+	countExpiring := func() int {
+		buf := make([]byte, 1<<24)
+		n := runtime.Stack(buf, true)
+		return strings.Count(string(buf[:n]), "(*DirJWTStore).startExpiring.func")
+	}
+	checkNoLeak := func(t *testing.T, baseline int) {
+		t.Helper()
+		checkFor(t, 2*time.Second, 20*time.Millisecond, func() error {
+			if n := countExpiring(); n > baseline {
+				return fmt.Errorf("expected at most %d store goroutines, got %d", baseline, n)
+			}
+			return nil
+		})
+	}
+
+	baseline := countExpiring()
+	_, err := NewDirAccResolver(t.TempDir(), 0, 0, NoDelete, FetchTimeout(-1))
+	require_Error(t, err)
+	_, err = NewCacheDirAccResolver(t.TempDir(), 0, time.Hour, FetchTimeout(-1))
+	require_Error(t, err)
+	checkNoLeak(t, baseline)
+
+	opKP, err := nkeys.CreateOperator()
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+	sysKP, err := nkeys.CreateAccount()
+	require_NoError(t, err)
+	sysPub, _ := sysKP.PublicKey()
+	oc := jwt.NewOperatorClaims(opPub)
+	oc.SystemAccount = sysPub
+	opJWT, err := oc.Encode(opKP)
+	require_NoError(t, err)
+
+	conf := createConfFile(t, fmt.Appendf(nil, `
+		listen: 127.0.0.1:-1
+		operator: %q
+		resolver: {
+			type: full
+			dir: %q
+		}
+	`, opJWT, t.TempDir()))
+	defer removeFile(t, conf)
+
+	// ProcessConfigFile closes the resolver it created before returning a parse error.
+	badConf := createConfFile(t, fmt.Appendf(nil, `
+		operator: %q
+		resolver: {
+			type: full
+			dir: %q
+		}
+		unknown_directive_for_test: true
+	`, opJWT, t.TempDir()))
+	defer removeFile(t, badConf)
+	_, err = ProcessConfigFile(badConf)
+	require_Error(t, err)
+	checkNoLeak(t, baseline)
+
+	// CheckReload closes the resolver of the new options.
+	curOpts, err := ProcessConfigFile(conf)
+	require_NoError(t, err)
+	defer curOpts.AccountResolver.Close()
+	newOpts, err := ProcessConfigFile(conf)
+	require_NoError(t, err)
+	require_NoError(t, CheckReload(curOpts, newOpts))
+	checkNoLeak(t, baseline+1)
+
+	// CheckReloadOptions closes the resolver of the new options, but not the running one.
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+	baseline = countExpiring()
+	newOpts, err = ProcessConfigFile(conf)
+	require_NoError(t, err)
+	require_NoError(t, s.CheckReloadOptions(newOpts))
+	checkNoLeak(t, baseline)
+	clone := s.getOpts().Clone()
+	clone.TrustedKeys = nil
+	require_NoError(t, s.CheckReloadOptions(clone))
+	require_Equal(t, countExpiring(), baseline)
+}
+
 func TestConfigReloadFeatureFlags(t *testing.T) {
 	tmpl := `
 		listen: 127.0.0.1:-1
