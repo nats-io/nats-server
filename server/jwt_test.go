@@ -2593,6 +2593,50 @@ func TestJWTAccountClaimsRefreshOverlapsClaimsUpdate(t *testing.T) {
 	}
 }
 
+func TestJWTSignerRecheckFailsOnAnySignerChange(t *testing.T) {
+	s := opTrustBasicSetup()
+	defer s.Shutdown()
+	buildMemAccResolver(s)
+
+	akp, _ := nkeys.CreateAccount()
+	apub, _ := akp.PublicKey()
+	sk1, _ := nkeys.CreateAccount()
+	sk1Pub, _ := sk1.PublicKey()
+	sk2, _ := nkeys.CreateAccount()
+	sk2Pub, _ := sk2.PublicKey()
+
+	ac := jwt.NewAccountClaims(apub)
+	ac.SigningKeys.Add(sk1Pub)
+	ajwt, err := ac.Encode(oKp)
+	require_NoError(t, err)
+	addAccountToMemResolver(s, apub, ajwt)
+	acc, err := s.LookupAccount(apub)
+	require_NoError(t, err)
+
+	_, ok, gen := acc.hasIssuerWithGen(sk1Pub)
+	require_True(t, ok)
+
+	// A claims update that keeps the signers keeps an in-flight check valid.
+	ac.Name = "renamed"
+	s.UpdateAccountClaims(acc, ac)
+	require_True(t, acc.signersUnchangedSince(gen))
+
+	// Adding a signer fails it, even for a signer that is still valid.
+	ac.SigningKeys.Add(sk2Pub)
+	s.UpdateAccountClaims(acc, ac)
+	_, ok = acc.hasIssuer(sk1Pub)
+	require_True(t, ok)
+	require_False(t, acc.signersUnchangedSince(gen))
+
+	// And so does changing the scope of a signer.
+	_, _, gen = acc.hasIssuerWithGen(sk1Pub)
+	scope := jwt.NewUserScope()
+	scope.Key = sk1Pub
+	ac.SigningKeys.AddScopedSigner(scope)
+	s.UpdateAccountClaims(acc, ac)
+	require_False(t, acc.signersUnchangedSince(gen))
+}
+
 func TestJWTAccountImportSignerRemoved(t *testing.T) {
 	s := opTrustBasicSetup()
 	defer s.Shutdown()

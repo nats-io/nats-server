@@ -3593,7 +3593,9 @@ func (a *Account) hasIssuerWithGen(issuer string) (jwt.Scope, bool, uint64) {
 	return scope, ok, gen
 }
 
-func (a *Account) checkIssuerStillValid(issuer string, gen uint64) bool {
+// signersUnchangedSince reports whether the account's signing keys and their scopes are unchanged
+// since gen was read. Any signer change fails it, not only one to the signer in use.
+func (a *Account) signersUnchangedSince(gen uint64) bool {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.signerGen == gen
