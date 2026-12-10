@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -86,9 +87,9 @@ func TestJetStreamJWTLimits(t *testing.T) {
 		}
 	}
 	// create system account
-	sysKp, _ := nkeys.CreateAccount()
+	sysKp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	sysPub, _ := sysKp.PublicKey()
-	sysUKp, _ := nkeys.CreateUser()
+	sysUKp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, oKp.Algorithm())
 	sysUSeed, _ := sysUKp.Seed()
 	uclaim := newJWTTestUserClaims()
 	uclaim.Subject, _ = sysUKp.PublicKey()
@@ -103,7 +104,7 @@ func TestJetStreamJWTLimits(t *testing.T) {
 	// limits exceeding actual configured value of DiskStorage
 	limitsExceeded := jwt.JetStreamLimits{MemoryStorage: 8192 * 1024, DiskStorage: 16384 * 1024, Streams: 5, Consumer: 6}
 	// create account using jetstream with both limits
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	aPub, _ := akp.PublicKey()
 	claim := jwt.NewAccountClaims(aPub)
 	claim.Limits.JetStreamLimits = limits1
@@ -119,7 +120,7 @@ func TestJetStreamJWTLimits(t *testing.T) {
 	aJwt4, err := claim.Encode(oKp)
 	require_NoError(t, err)
 	// account user
-	uKp, _ := nkeys.CreateUser()
+	uKp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 	uSeed, _ := uKp.Seed()
 	uclaim = newJWTTestUserClaims()
 	uclaim.Subject, _ = uKp.PublicKey()
@@ -214,7 +215,7 @@ func TestJetStreamJWTDisallowBearer(t *testing.T) {
 	sysJwt := encodeClaim(t, jwt.NewAccountClaims(syspub), syspub)
 	sysCreds := newUser(t, sysKp)
 
-	accKp, err := nkeys.CreateAccount()
+	accKp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	require_NoError(t, err)
 	accIdPub, err := accKp.PublicKey()
 	require_NoError(t, err)
@@ -926,12 +927,12 @@ func TestJetStreamJWTExpiredAccountNotCountedTowardLimits(t *testing.T) {
 	opClaim.SigningKeys.Add(skPk)
 	opJwt, err := opClaim.Encode(op)
 	require_NoError(t, err)
-	createAccountAndUser := func(pubKey, jwt1, creds1 *string) {
+	createAccountAndUser := func(pubKey, jwt1, creds1 *string, jsLimits jwt.JetStreamLimits) {
 		t.Helper()
 		kp, _ := nkeys.CreateAccount()
 		*pubKey, _ = kp.PublicKey()
 		claim := jwt.NewAccountClaims(*pubKey)
-		claim.Limits.JetStreamLimits = jwt.JetStreamLimits{MemoryStorage: 7 * 1024 * 1024, DiskStorage: 7 * 1024 * 1024, Streams: 10}
+		claim.Limits.JetStreamLimits = jsLimits
 		var err error
 		*jwt1, err = claim.Encode(sk)
 		require_NoError(t, err)
@@ -959,7 +960,8 @@ func TestJetStreamJWTExpiredAccountNotCountedTowardLimits(t *testing.T) {
 	}
 
 	var syspub, sysjwt, sysCreds string
-	createAccountAndUser(&syspub, &sysjwt, &sysCreds)
+	createAccountAndUser(&syspub, &sysjwt, &sysCreds, jwt.JetStreamLimits{})
+	sysid := canonicalKeyID(syspub)
 
 	dirSrv := t.TempDir()
 	conf := createConfFile(t, []byte(fmt.Sprintf(`
@@ -973,7 +975,10 @@ func TestJetStreamJWTExpiredAccountNotCountedTowardLimits(t *testing.T) {
 			dir: '%s'
 			timeout: "500ms"
 		}
-    `, opJwt, dirSrv, syspub, dirSrv)))
+		resolver_preload: {
+			%s: %s
+		}
+    `, opJwt, dirSrv, sysid, dirSrv, sysid, sysjwt)))
 
 	s, _ := RunServerWithConfig(conf)
 	defer s.Shutdown()
@@ -981,12 +986,13 @@ func TestJetStreamJWTExpiredAccountNotCountedTowardLimits(t *testing.T) {
 	// update system account jwt
 	updateJwt(t, s.ClientURL(), sysCreds, sysjwt, 1)
 
+	jsLim := jwt.JetStreamLimits{MemoryStorage: 7 * 1024 * 1024, DiskStorage: 7 * 1024 * 1024, Streams: 10}
 	var apub, ajwt1, aCreds1 string
-	createAccountAndUser(&apub, &ajwt1, &aCreds1)
+	createAccountAndUser(&apub, &ajwt1, &aCreds1, jsLim)
 	// push jwt (for full resolver)
 	updateJwt(t, s.ClientURL(), sysCreds, ajwt1, 1)
 
-	ncA, jsA := jsClientConnect(t, s, nats.UserCredentials(aCreds1))
+	ncA, jsA := jsClientConnect(t, s, pqUserCredentials(t, aCreds1))
 	defer ncA.Close()
 
 	ai, err := jsA.AccountInfo()
@@ -994,18 +1000,18 @@ func TestJetStreamJWTExpiredAccountNotCountedTowardLimits(t *testing.T) {
 	require_True(t, ai.Limits.MaxMemory == 7*1024*1024)
 	ncA.Close()
 
-	nc := natsConnect(t, s.ClientURL(), nats.UserCredentials(sysCreds))
+	nc := natsConnect(t, s.ClientURL(), pqUserCredentials(t, sysCreds))
 	defer nc.Close()
-	resp, err := nc.Request(accDeleteReqSubj, generateRequest([]string{apub}, sk), time.Second)
+	resp, err := nc.Request(accDeleteReqSubj, generateRequest([]string{canonicalKeyID(apub)}, sk), time.Second)
 	require_NoError(t, err)
 	require_True(t, strings.Contains(string(resp.Data), `"message":"deleted 1 accounts"`))
 
 	var apub2, ajwt2, aCreds2 string
-	createAccountAndUser(&apub2, &ajwt2, &aCreds2)
+	createAccountAndUser(&apub2, &ajwt2, &aCreds2, jsLim)
 	// push jwt (for full resolver)
 	updateJwt(t, s.ClientURL(), sysCreds, ajwt2, 1)
 
-	ncB, jsB := jsClientConnect(t, s, nats.UserCredentials(aCreds2))
+	ncB, jsB := jsClientConnect(t, s, pqUserCredentials(t, aCreds2))
 	defer ncB.Close()
 
 	ai, err = jsB.AccountInfo()
@@ -1228,12 +1234,12 @@ func TestJetStreamJWTDeletedAccountDoesNotLeakSubscriptions(t *testing.T) {
 	opClaim.SigningKeys.Add(skPk)
 	opJwt, err := opClaim.Encode(op)
 	require_NoError(t, err)
-	createAccountAndUser := func(pubKey, jwt1, creds1 *string) {
+	createAccountAndUser := func(pubKey, jwt1, creds1 *string, jsLimits jwt.JetStreamLimits) {
 		t.Helper()
 		kp, _ := nkeys.CreateAccount()
 		*pubKey, _ = kp.PublicKey()
 		claim := jwt.NewAccountClaims(*pubKey)
-		claim.Limits.JetStreamLimits = jwt.JetStreamLimits{MemoryStorage: 7 * 1024 * 1024, DiskStorage: 7 * 1024 * 1024, Streams: 10}
+		claim.Limits.JetStreamLimits = jsLimits
 		var err error
 		*jwt1, err = claim.Encode(sk)
 		require_NoError(t, err)
@@ -1261,7 +1267,7 @@ func TestJetStreamJWTDeletedAccountDoesNotLeakSubscriptions(t *testing.T) {
 	}
 
 	var syspub, sysjwt, sysCreds string
-	createAccountAndUser(&syspub, &sysjwt, &sysCreds)
+	createAccountAndUser(&syspub, &sysjwt, &sysCreds, jwt.JetStreamLimits{})
 
 	dirSrv := t.TempDir()
 	conf := createConfFile(t, []byte(fmt.Sprintf(`
@@ -1275,7 +1281,10 @@ func TestJetStreamJWTDeletedAccountDoesNotLeakSubscriptions(t *testing.T) {
 			dir: '%s'
 			timeout: "500ms"
 		}
-	`, opJwt, dirSrv, syspub, dirSrv)))
+		resolver_preload: {
+			%s: %s
+		}
+	`, opJwt, dirSrv, canonicalKeyID(syspub), dirSrv, canonicalKeyID(syspub), sysjwt)))
 
 	s, _ := RunServerWithConfig(conf)
 	defer s.Shutdown()
@@ -1309,11 +1318,11 @@ func TestJetStreamJWTDeletedAccountDoesNotLeakSubscriptions(t *testing.T) {
 		t.Helper()
 
 		var apub, ajwt1, aCreds1 string
-		createAccountAndUser(&apub, &ajwt1, &aCreds1)
+		createAccountAndUser(&apub, &ajwt1, &aCreds1, jwt.JetStreamLimits{MemoryStorage: 7 * 1024 * 1024, DiskStorage: 7 * 1024 * 1024, Streams: 10})
 		// push jwt (for full resolver)
 		updateJwt(t, s.ClientURL(), sysCreds, ajwt1, 1)
 
-		ncA, jsA := jsClientConnect(t, s, nats.UserCredentials(aCreds1))
+		ncA, jsA := jsClientConnect(t, s, pqUserCredentials(t, aCreds1))
 		defer ncA.Close()
 
 		ai, err := jsA.AccountInfo()
@@ -1321,10 +1330,10 @@ func TestJetStreamJWTDeletedAccountDoesNotLeakSubscriptions(t *testing.T) {
 		require_True(t, ai.Limits.MaxMemory == 7*1024*1024)
 		ncA.Close()
 
-		nc := natsConnect(t, s.ClientURL(), nats.UserCredentials(sysCreds))
+		nc := natsConnect(t, s.ClientURL(), pqUserCredentials(t, sysCreds))
 		defer nc.Close()
 
-		resp, err := nc.Request(accDeleteReqSubj, generateRequest([]string{apub}, sk), time.Second)
+		resp, err := nc.Request(accDeleteReqSubj, generateRequest([]string{canonicalKeyID(apub)}, sk), time.Second)
 		require_NoError(t, err)
 		require_True(t, strings.Contains(string(resp.Data), `"message":"deleted 1 accounts"`))
 	}
@@ -1348,12 +1357,12 @@ func TestJetStreamJWTDeletedAccountIsReEnabled(t *testing.T) {
 	opClaim.SigningKeys.Add(skPk)
 	opJwt, err := opClaim.Encode(op)
 	require_NoError(t, err)
-	createAccountAndUser := func(pubKey, jwt1, creds1 *string) {
+	createAccountAndUser := func(pubKey, jwt1, creds1 *string, jsLimits jwt.JetStreamLimits) {
 		t.Helper()
 		kp, _ := nkeys.CreateAccount()
 		*pubKey, _ = kp.PublicKey()
 		claim := jwt.NewAccountClaims(*pubKey)
-		claim.Limits.JetStreamLimits = jwt.JetStreamLimits{MemoryStorage: 7 * 1024 * 1024, DiskStorage: 7 * 1024 * 1024, Streams: 10}
+		claim.Limits.JetStreamLimits = jsLimits
 		var err error
 		*jwt1, err = claim.Encode(sk)
 		require_NoError(t, err)
@@ -1382,7 +1391,8 @@ func TestJetStreamJWTDeletedAccountIsReEnabled(t *testing.T) {
 
 	// admin user
 	var syspub, sysjwt, sysCreds string
-	createAccountAndUser(&syspub, &sysjwt, &sysCreds)
+	createAccountAndUser(&syspub, &sysjwt, &sysCreds, jwt.JetStreamLimits{})
+	sysid := canonicalKeyID(syspub)
 
 	dirSrv := t.TempDir()
 	conf := createConfFile(t, []byte(fmt.Sprintf(`
@@ -1396,7 +1406,10 @@ func TestJetStreamJWTDeletedAccountIsReEnabled(t *testing.T) {
 			dir: '%s'
 			timeout: "500ms"
 		}
-	`, opJwt, dirSrv, syspub, dirSrv)))
+		resolver_preload: {
+			%s: %s
+		}
+	`, opJwt, dirSrv, sysid, dirSrv, sysid, sysjwt)))
 
 	s, _ := RunServerWithConfig(conf)
 	defer s.Shutdown()
@@ -1431,7 +1444,7 @@ func TestJetStreamJWTDeletedAccountIsReEnabled(t *testing.T) {
 	// push user account
 	updateJwt(t, s.ClientURL(), sysCreds, ajwt1, 1)
 
-	ncA, jsA := jsClientConnect(t, s, nats.UserCredentials(aCreds1))
+	ncA, jsA := jsClientConnect(t, s, pqUserCredentials(t, aCreds1))
 	defer ncA.Close()
 
 	jsA.AddStream(&nats.StreamConfig{Name: "foo"})
@@ -1446,11 +1459,11 @@ func TestJetStreamJWTDeletedAccountIsReEnabled(t *testing.T) {
 	require_True(t, ai.Tier.Streams == 1)
 
 	// connect with a different connection and delete the account.
-	nc := natsConnect(t, s.ClientURL(), nats.UserCredentials(sysCreds))
+	nc := natsConnect(t, s.ClientURL(), pqUserCredentials(t, sysCreds))
 	defer nc.Close()
 
 	// delete account
-	resp, err := nc.Request(accDeleteReqSubj, generateRequest([]string{apub}, sk), time.Second)
+	resp, err := nc.Request(accDeleteReqSubj, generateRequest([]string{canonicalKeyID(apub)}, sk), time.Second)
 	require_NoError(t, err)
 	require_True(t, strings.Contains(string(resp.Data), `"message":"deleted 1 accounts"`))
 
@@ -1465,7 +1478,7 @@ func TestJetStreamJWTDeletedAccountIsReEnabled(t *testing.T) {
 	updateJwt(t, s.ClientURL(), sysCreds, ajwt1, 1)
 
 	// expected to get authorization timeout at this time
-	_, err = nats.Connect(s.ClientURL(), nats.UserCredentials(aCreds1))
+	_, err = nats.Connect(s.ClientURL(), pqUserCredentials(t, aCreds1))
 	if !errors.Is(err, nats.ErrAuthorization) {
 		t.Errorf("Expected authorization issue on connect, got: %v", err)
 	}
@@ -1482,7 +1495,7 @@ func TestJetStreamJWTDeletedAccountIsReEnabled(t *testing.T) {
 	updateJwt(t, s.ClientURL(), sysCreds, ajwt1, 1)
 
 	// reconnect with the updated account
-	ncA, jsA = jsClientConnect(t, s, nats.UserCredentials(aCreds1))
+	ncA, jsA = jsClientConnect(t, s, pqUserCredentials(t, aCreds1))
 	defer ncA.Close()
 	ai, err = jsA.AccountInfo()
 	if err != nil {
@@ -2182,7 +2195,7 @@ func TestJetStreamJWTUpdateWithPreExistingStream(t *testing.T) {
 		}
 	}
 	createUserCreds := func(akp nkeys.KeyPair) string {
-		uKp1, _ := nkeys.CreateUser()
+		uKp1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 		uSeed1, _ := uKp1.Seed()
 		uclaim := newJWTTestUserClaims()
 		uclaim.Subject, _ = uKp1.PublicKey()
@@ -2191,9 +2204,9 @@ func TestJetStreamJWTUpdateWithPreExistingStream(t *testing.T) {
 		return genCredsFile(t, userJwt1, uSeed1)
 	}
 	// Create system account.
-	sysKp, _ := nkeys.CreateAccount()
+	sysKp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	sysPub, _ := sysKp.PublicKey()
-	sysUKp, _ := nkeys.CreateUser()
+	sysUKp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, sysKp.Algorithm())
 	sysUSeed, _ := sysUKp.Seed()
 	uclaim := newJWTTestUserClaims()
 	uclaim.Subject, _ = sysUKp.PublicKey()
@@ -2202,13 +2215,13 @@ func TestJetStreamJWTUpdateWithPreExistingStream(t *testing.T) {
 	sysKp.Seed()
 	sysCreds := genCredsFile(t, sysUserJwt, sysUSeed)
 	// Create exporting account.
-	akpE, _ := nkeys.CreateAccount()
+	akpE, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	aPubE, _ := akpE.PublicKey()
 	claimE := jwt.NewAccountClaims(aPubE)
 	aJwtE, err := claimE.Encode(oKp)
 	require_NoError(t, err)
 	// Create importing account.
-	akpI, _ := nkeys.CreateAccount()
+	akpI, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	aPubI, _ := akpI.PublicKey()
 	claimI := jwt.NewAccountClaims(aPubI)
 	claimI.Limits.JetStreamLimits = jwt.JetStreamLimits{MemoryStorage: 1024 * 1024, DiskStorage: 1024 * 1024}
@@ -2297,7 +2310,7 @@ func TestJetStreamAccountResolverNoFetchIfNotMember(t *testing.T) {
 	sysClaim.Name = "SYS"
 	sysJwt := encodeClaim(t, sysClaim, spub)
 	kp, _ := nkeys.CreateAccount()
-	aPub, _ := kp.PublicKey()
+	aPub, _ := kp.ID()
 
 	templ := `
 	listen: 127.0.0.1:-1
@@ -2356,4 +2369,165 @@ func TestJetStreamAccountResolverNoFetchIfNotMember(t *testing.T) {
 		js.processStreamAssignment(sa)
 	}
 	require_LessThan(t, time.Since(start), 100*time.Millisecond)
+}
+
+func TestJetStreamJWTPQImmutableAccountIdentity(t *testing.T) {
+	now := time.Now().UTC()
+	opEd, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	opEdPub, _ := opEd.PublicKey()
+	opPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opPQPub, _ := opPQ.PublicKey()
+	opPQID, _ := opPQ.ID()
+	sysKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	sysPub, _ := sysKP.PublicKey()
+	sysID, _ := sysKP.ID()
+
+	oc := jwt.NewOperatorClaims(opPQPub)
+	oc.Name = "OP-JS"
+	oc.SystemAccount = sysID
+	oc.SigningKeys.Add(opEdPub)
+	_, err := oc.Encode(opPQ)
+	require_NoError(t, err)
+
+	sysAC := jwt.NewAccountClaims(sysPub)
+	sysAC.Name = "SYS"
+	sysJWT, err := sysAC.Encode(opPQ)
+	require_NoError(t, err)
+
+	// 1. Classical account with JetStream enabled (sub = A_old).
+	accOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	accOldPub, _ := accOld.PublicKey()
+	accP1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accP1Pub, _ := accP1.PublicKey()
+
+	acOld := jwt.NewAccountClaims(accOldPub)
+	acOld.Name = "JS_MIG"
+	acOld.Limits.JetStreamLimits = jwt.JetStreamLimits{
+		MemoryStorage: 16 * 1024 * 1024,
+		DiskStorage:   16 * 1024 * 1024,
+		Streams:       10,
+		Consumer:      10,
+	}
+	acOldJWT, err := acOld.Encode(opEd)
+	require_NoError(t, err)
+
+	// 2. Brand-new PQ account (sub = APQ2...).
+	accPQBorn, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accPQBornPub, _ := accPQBorn.PublicKey()
+	accPQBornID, _ := accPQBorn.ID()
+	acPQBorn := jwt.NewAccountClaims(accPQBornPub)
+	acPQBorn.Name = "JS_PQ_BORN"
+	acPQBorn.Limits.JetStreamLimits = acOld.Limits.JetStreamLimits
+	acPQBornJWT, err := acPQBorn.Encode(opPQ)
+	require_NoError(t, err)
+
+	storeDir := t.TempDir()
+	mr := &MemAccResolver{}
+	require_NoError(t, mr.Store(sysID, sysJWT))
+	require_NoError(t, mr.Store(accOldPub, acOldJWT))
+	require_NoError(t, mr.Store(accPQBornID, acPQBornJWT))
+
+	startServer := func() *Server {
+		opts := DefaultOptions()
+		opts.Port = -1
+		opts.Cluster.Port = 0
+		opts.ServerName = "S1"
+		opts.JetStream = true
+		opts.StoreDir = storeDir
+		opts.TrustedOperators = []*jwt.OperatorClaims{oc}
+		opts.AccountResolver = mr
+		return RunServer(opts)
+	}
+	s := startServer()
+
+	makeCreds := func(alg nkeys.Alg, signer nkeys.KeyPair, signerPub, issAcc string) string {
+		ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, alg)
+		upub, _ := ukp.PublicKey()
+		useed, _ := ukp.Seed()
+		uc := jwt.NewUserClaims(upub)
+		uc.IssuerAccount = issAcc
+		ujwt, err := uc.Encode(signer)
+		require_NoError(t, err)
+		creds, err := jwt.FormatUserConfigWithKey(ujwt, useed, signerPub)
+		require_NoError(t, err)
+		f := filepath.Join(t.TempDir(), "u.creds")
+		require_NoError(t, os.WriteFile(f, creds, 0600))
+		return f
+	}
+
+	// Create stream & publish on classical account A_old.
+	ncOld, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, makeCreds(nkeys.AlgEd25519, accOld, accOldPub, "")))
+	require_NoError(t, err)
+	jsOld, err := ncOld.JetStream()
+	require_NoError(t, err)
+	_, err = jsOld.AddStream(&nats.StreamConfig{Name: "ORDERS", Subjects: []string{"orders.*"}, Storage: nats.FileStorage})
+	require_NoError(t, err)
+	_, err = jsOld.Publish("orders.1", []byte("before-rotation"))
+	require_NoError(t, err)
+	ncOld.Close()
+
+	// Create stream & publish on brand-new PQ account APQ2...
+	ncPQBorn, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, makeCreds(nkeys.AlgMLDSA44, accPQBorn, accPQBornPub, "")))
+	require_NoError(t, err)
+	jsPQBorn, err := ncPQBorn.JetStream()
+	require_NoError(t, err)
+	_, err = jsPQBorn.AddStream(&nats.StreamConfig{Name: "PQEVENTS", Subjects: []string{"pq.*"}, Storage: nats.FileStorage})
+	require_NoError(t, err)
+	_, err = jsPQBorn.Publish("pq.1", []byte("pq-born-msg"))
+	require_NoError(t, err)
+	ncPQBorn.Close()
+
+	// Roll A_old -> P1 directly (sub stays A_old forever — zero JetStream migration!).
+	acOld.PublicKey = accP1Pub
+	rotatedJWT, err := acOld.Encode(opPQ)
+	require_NoError(t, err)
+	require_NoError(t, mr.Store(accOldPub, rotatedJWT))
+	_ = opPQID
+	_ = acOldJWT
+	_ = now
+
+	acc, err := s.LookupAccount(accOldPub)
+	require_NoError(t, err)
+	require_NoError(t, s.updateAccountWithClaimJWT(acc, rotatedJWT))
+
+	// Connect with PQ principal P1 user and verify stream + messages are seamlessly intact!
+	ncP1, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, makeCreds(nkeys.AlgMLDSA44, accP1, accP1Pub, accOldPub)))
+	require_NoError(t, err)
+	jsP1, err := ncP1.JetStream()
+	require_NoError(t, err)
+	_, err = jsP1.Publish("orders.2", []byte("after-rotation"))
+	require_NoError(t, err)
+	msg1, err := jsP1.GetMsg("ORDERS", 1)
+	require_NoError(t, err)
+	require_Equal(t, string(msg1.Data), "before-rotation")
+	ncP1.Close()
+
+	// Verify JetStream storage directory is unconditionally <storeDir>/jetstream/<A_old> and <APQ2...>.
+	_, err = os.Stat(filepath.Join(storeDir, JetStreamStoreDir, accOldPub))
+	require_NoError(t, err)
+	_, err = os.Stat(filepath.Join(storeDir, JetStreamStoreDir, accPQBornID))
+	require_NoError(t, err)
+
+	// Full server restart: both migrated A_old and PQ-born APQ2... streams recover cleanly!
+	s.Shutdown()
+	s = startServer()
+	defer s.Shutdown()
+
+	ncP1After, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, makeCreds(nkeys.AlgMLDSA44, accP1, accP1Pub, accOldPub)))
+	require_NoError(t, err)
+	defer ncP1After.Close()
+	jsP1After, err := ncP1After.JetStream()
+	require_NoError(t, err)
+	msg2, err := jsP1After.GetMsg("ORDERS", 2)
+	require_NoError(t, err)
+	require_Equal(t, string(msg2.Data), "after-rotation")
+
+	ncPQAfter, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, makeCreds(nkeys.AlgMLDSA44, accPQBorn, accPQBornPub, "")))
+	require_NoError(t, err)
+	defer ncPQAfter.Close()
+	jsPQAfter, err := ncPQAfter.JetStream()
+	require_NoError(t, err)
+	pqMsg, err := jsPQAfter.GetMsg("PQEVENTS", 1)
+	require_NoError(t, err)
+	require_Equal(t, string(pqMsg.Data), "pq-born-msg")
 }

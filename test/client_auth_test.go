@@ -174,13 +174,27 @@ func (l *captureProxiesReloadLogger) Noticef(format string, args ...any) {
 }
 
 func TestProxyKeyVerification(t *testing.T) {
-	u1, _ := nkeys.CreateUser()
+	for _, alg := range []struct {
+		name string
+		alg  nkeys.Alg
+	}{
+		{"ed25519", nkeys.AlgEd25519},
+		{"mldsa44", nkeys.AlgMLDSA44},
+	} {
+		t.Run(alg.name, func(t *testing.T) {
+			testProxyKeyVerification(t, alg.alg)
+		})
+	}
+}
+
+func testProxyKeyVerification(t *testing.T, alg nkeys.Alg) {
+	u1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, alg)
 	u1Pub, _ := u1.PublicKey()
 
-	u2, _ := nkeys.CreateUser()
+	u2, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, alg)
 	u2Pub, _ := u2.PublicKey()
 
-	u3, _ := nkeys.CreateUser()
+	u3, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, alg)
 	u3Pub, _ := u3.PublicKey()
 
 	tmpl := `
@@ -232,7 +246,13 @@ func TestProxyKeyVerification(t *testing.T) {
 			c.Close()
 			t.Fatalf("Expected JSApiLevel to be set to %v, got %v", server.JSApiLevel, info.JSApiLevel)
 		}
-		sig, err := kp.Sign([]byte(info.Nonce))
+		var sig []byte
+		var err error
+		if kp.Algorithm().IsPostQuantum() {
+			sig, err = kp.SignWithContext([]byte(info.Nonce), nkeys.ContextProxyAuthNonceV1)
+		} else {
+			sig, err = kp.Sign([]byte(info.Nonce))
+		}
 		if err != nil {
 			c.Close()
 			t.Fatalf("Error signing nonce %q: %v", info.Nonce, err)
