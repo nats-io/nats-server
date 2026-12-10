@@ -9402,6 +9402,33 @@ func TestReloadUntrustedOperatorAndDisallowedAlgsInvalidateImports(t *testing.T)
 				require_NoError(t, err)
 				require_Equal(t, string(resp.Data), "restored")
 			}
+
+			// Re-issuing the exporter by a trusted operator, with the same exports, restores the imports.
+			if mode == "drop_operator" {
+				reissuedJWT, err := expAC.Encode(opNew)
+				require_NoError(t, err)
+				require_NoError(t, s.updateAccountWithClaimJWT(expAcc, reissuedJWT))
+				require_False(t, expAcc.expired.Load())
+
+				ncExp2, err := nats.Connect(s.ClientURL(), nats.UserCredentials(expCredsFile), nats.NoReconnect())
+				require_NoError(t, err)
+				defer ncExp2.Close()
+
+				_, err = ncExp2.Subscribe("pub.svc", func(m *nats.Msg) {
+					_ = m.Respond([]byte("reissued"))
+				})
+				require_NoError(t, err)
+				require_NoError(t, ncExp2.Flush())
+
+				require_NoError(t, ncExp2.Publish("pub.stream.test", []byte("reissued-stream")))
+				msg, err := subImp.NextMsg(2 * time.Second)
+				require_NoError(t, err)
+				require_Equal(t, string(msg.Data), "reissued-stream")
+
+				resp, err := ncImp.Request("pub.svc", []byte("ping2"), 2*time.Second)
+				require_NoError(t, err)
+				require_Equal(t, string(resp.Data), "reissued")
+			}
 		})
 	}
 }

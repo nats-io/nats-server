@@ -3773,7 +3773,10 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 	}
 
 	s.Debugf("Updating account claims: %s/%s", a.Name, ac.Name)
+	wasExpired := a.expired.Load()
 	a.checkExpiration(ac.Claims())
+	// A reload invalidates the imports from an account it expires, so recheck them once it's renewed.
+	renewed := wasExpired && !a.expired.Load()
 
 	a.mu.Lock()
 	if ac.Issuer != _EMPTY_ {
@@ -4083,7 +4086,7 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 		}
 	}
 	// Now check if stream exports have changed.
-	if !a.checkStreamExportsEqual(old) || signersChanged {
+	if !a.checkStreamExportsEqual(old) || signersChanged || renewed {
 		clients := map[*client]struct{}{}
 		// We need to check all accounts that have an import claim from this account.
 		awcsti := map[string]struct{}{}
@@ -4118,7 +4121,7 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 		}
 	}
 	// Now check if service exports have changed.
-	if !a.checkServiceExportsEqual(old) || signersChanged {
+	if !a.checkServiceExportsEqual(old) || signersChanged || renewed {
 		// We must only allow one goroutine to go through here, otherwise we could deadlock
 		// due to locking two accounts in succession.
 		s.mu.Lock()
