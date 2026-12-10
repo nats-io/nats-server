@@ -6143,3 +6143,37 @@ func TestAuthCalloutConfigModeXWingXKeyDisallowedByAllowedAlgorithms(t *testing.
 	_, err = newServer(`"ed25519-nkey", "ML-DSA-65"`)
 	require_NoError(t, err)
 }
+
+func TestAuthCalloutAltServerIDInIDZ(t *testing.T) {
+	conf := createConfFile(t, []byte(`
+		port: -1
+		allowed_algorithms: ["ed25519", "ML-DSA-44"]
+		system_account: SYS
+		accounts {
+			SYS: { users: [{user: sys, password: pwd}] }
+		}
+	`))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+	require_False(t, nkeys.Algorithm(s.ID()).IsPostQuantum())
+
+	sysNC, err := nats.Connect(s.ClientURL(), nats.UserInfo("sys", "pwd"))
+	require_NoError(t, err)
+	defer sysNC.Close()
+	idz := func() ServerID {
+		resp, err := sysNC.Request(fmt.Sprintf("$SYS.REQ.SERVER.%s.IDZ", s.ID()), nil, time.Second)
+		require_NoError(t, err)
+		var id ServerID
+		require_NoError(t, json.Unmarshal(resp.Data, &id))
+		return id
+	}
+	require_Len(t, len(idz().AltIDs), 0)
+
+	_, altID, err := s.authCalloutSigner(false)
+	require_NoError(t, err)
+	require_NotEqual(t, altID, s.ID())
+	id := idz()
+	require_Equal(t, id.ID, s.ID())
+	require_Len(t, len(id.AltIDs), 1)
+	require_Equal(t, id.AltIDs[0], altID)
+}
