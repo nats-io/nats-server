@@ -11730,15 +11730,19 @@ func TestJWTLegacyClassicalAccountQuirksTolerated(t *testing.T) {
 	skKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	skPub, _ := skKP.PublicKey()
+	scopedKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	scopedPub, _ := scopedKP.PublicKey()
 
 	// Construct a raw legacy v2.8.3-era classical account JWT containing:
 	// - the account's own key in signing_keys
-	// - duplicate signing keys
-	// - an invalid revocation key
+	// - duplicate signing keys, plain and scoped
+	// - an invalid revocation key, in the account and in an export
 	now := time.Now().UTC().Unix()
 	header := base64.RawURLEncoding.EncodeToString([]byte(`{"typ":"JWT","alg":"ed25519-nkey"}`))
-	payloadJSON := fmt.Sprintf(`{"jti":"legacy-test-1","iat":%d,"iss":%q,"name":"LEGACY","sub":%q,"nats":{"type":"account","version":2,"limits":{"conn":-1,"subs":-1,"payload":-1},"signing_keys":[%q,%q,%q],"revocations":{"INVALID_REVOCATION_KEY":%d}}}`,
-		now, opPub, accPub, accPub, skPub, skPub, now)
+	scoped := fmt.Sprintf(`{"kind":"user_scope","key":%q,"role":"r","template":{}}`, scopedPub)
+	payloadJSON := fmt.Sprintf(`{"jti":"legacy-test-1","iat":%d,"iss":%q,"name":"LEGACY","sub":%q,"nats":{"type":"account","version":2,"limits":{"conn":-1,"subs":-1,"payload":-1,"exports":-1},"signing_keys":[%q,%q,%q,%s,%s],"revocations":{"INVALID_REVOCATION_KEY":%d},"exports":[{"name":"svc","subject":"svc","type":"service","revocations":{"INVALID_REVOCATION_KEY":%d}}]}}`,
+		now, opPub, accPub, accPub, skPub, skPub, scoped, scoped, now, now)
 	payload := base64.RawURLEncoding.EncodeToString([]byte(payloadJSON))
 	signingInput := header + "." + payload
 	sig, err := opKP.Sign([]byte(signingInput))
@@ -11770,6 +11774,29 @@ func TestJWTLegacyClassicalAccountQuirksTolerated(t *testing.T) {
 	nc, err := nats.Connect(s.ClientURL(), nats.UserCredentials(credsFile), nats.NoReconnect())
 	require_NoError(t, err)
 	nc.Close()
+
+	// The scoped key listed twice signs users too, and the export is kept.
+	ucScoped := jwt.NewUserClaims(uPub)
+	ucScoped.IssuerAccount = accPub
+	ucScoped.UserPermissionLimits = jwt.UserPermissionLimits{}
+	uScopedJWT, err := ucScoped.Encode(scopedKP)
+	require_NoError(t, err)
+	scopedCreds, err := jwt.FormatUserConfig(uScopedJWT, uSeed)
+	require_NoError(t, err)
+	scopedCredsFile := filepath.Join(t.TempDir(), "legacy-scoped.creds")
+	require_NoError(t, os.WriteFile(scopedCredsFile, scopedCreds, 0600))
+	nc, err = nats.Connect(s.ClientURL(), nats.UserCredentials(scopedCredsFile), nats.NoReconnect())
+	require_NoError(t, err)
+	nc.Close()
+
+	acc, err := s.LookupAccount(accPub)
+	require_NoError(t, err)
+	acc.mu.RLock()
+	_, hasExport := acc.exports.services["svc"]
+	_, scopedOK := acc.hasIssuerNoLock(scopedPub)
+	acc.mu.RUnlock()
+	require_True(t, hasExport)
+	require_True(t, scopedOK)
 }
 
 func TestJWTStrictSigningKeyRejectsSelfListedAccountIdentityKey(t *testing.T) {
