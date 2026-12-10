@@ -9720,6 +9720,101 @@ func TestConfigReloadUnchangedOperatorNeedNotBeSelfSigned(t *testing.T) {
 	require_Contains(t, err.Error(), "must be self-signed")
 }
 
+func TestConfigReloadTrustedOperatorExpirationWarning(t *testing.T) {
+	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	sysPub, _ := sysKP.PublicKey()
+	sysID, _ := sysKP.ID()
+	sysJWT, err := jwt.NewAccountClaims(sysPub).Encode(opKP)
+	require_NoError(t, err)
+
+	encodeOp := func(expires int64) string {
+		t.Helper()
+		oc := jwt.NewOperatorClaims(opPub)
+		oc.Name = "OP"
+		oc.SystemAccount = sysID
+		oc.Expires = expires
+		opJWT, err := oc.Encode(opKP)
+		require_NoError(t, err)
+		return opJWT
+	}
+	render := func(opJWT string, debug bool) []byte {
+		return fmt.Appendf(nil, `
+			listen: 127.0.0.1:-1
+			debug: %v
+			operator: %q
+			system_account: %q
+			resolver: MEMORY
+			resolver_preload: {
+				%s: %q
+			}
+		`, debug, opJWT, sysID, sysID, sysJWT)
+	}
+
+	expWarning := func(expires int64) string {
+		return fmt.Sprintf(") has an expiration at %s;", time.Unix(expires, 0).UTC().Format(time.RFC3339))
+	}
+	logger := &captureWarnLogger{warn: make(chan string, 100)}
+	requireWarning := func(expected string) {
+		t.Helper()
+		for {
+			select {
+			case w := <-logger.warn:
+				if strings.HasPrefix(w, `Trusted operator "OP" (`) && strings.Contains(w, expected) {
+					return
+				}
+			case <-time.After(time.Second):
+				t.Fatalf("Expected warning %q", expected)
+			}
+		}
+	}
+	requireNoWarning := func() {
+		t.Helper()
+		for {
+			select {
+			case w := <-logger.warn:
+				require_False(t, strings.HasPrefix(w, "Trusted operator "))
+			default:
+				return
+			}
+		}
+	}
+
+	// Warned at startup.
+	exp := time.Now().Add(time.Hour).Unix()
+	conf := createConfFile(t, render(encodeOp(exp), false))
+	opts, err := ProcessConfigFile(conf)
+	require_NoError(t, err)
+	opts.NoLog, opts.NoSigs = false, true
+	s, err := NewServer(opts)
+	require_NoError(t, err)
+	s.SetLogger(logger, false, false)
+	s.Start()
+	defer s.Shutdown()
+	require_True(t, s.ReadyForConnections(5*time.Second))
+	requireWarning(expWarning(exp))
+
+	// Warned again when the reload renews the operator.
+	exp = time.Now().Add(2 * time.Hour).Unix()
+	opJWT := encodeOp(exp)
+	changeCurrentConfigContentWithNewContent(t, conf, render(opJWT, false))
+	require_NoError(t, s.Reload())
+	requireWarning(expWarning(exp))
+
+	// Not warned when the operator doesn't change.
+	changeCurrentConfigContentWithNewContent(t, conf, render(opJWT, true))
+	require_NoError(t, s.Reload())
+	requireNoWarning()
+
+	// Not warned once the operator no longer expires.
+	changeCurrentConfigContentWithNewContent(t, conf, render(encodeOp(0), false))
+	require_NoError(t, s.Reload())
+	requireNoWarning()
+}
+
 func TestCheckReloadExpiredOperator(t *testing.T) {
 	dir := t.TempDir()
 	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
