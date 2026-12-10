@@ -11046,15 +11046,18 @@ func TestJWTAllowedAlgorithmsEd25519ExpandsAndLogs(t *testing.T) {
 	credsFile := filepath.Join(t.TempDir(), "u.creds")
 	require_NoError(t, os.WriteFile(credsFile, creds, 0600))
 
-	conf := createConfFile(t, fmt.Appendf(nil, `
-		port: -1
-		allowed_algorithms: ["ed25519"]
-		operator: %s
-		resolver: MEMORY
-		resolver_preload: {
-			%s: %s
-		}
-	`, opJWT, accPub, acJWT))
+	render := func(algs string) []byte {
+		return fmt.Appendf(nil, `
+			listen: 127.0.0.1:-1
+			allowed_algorithms: [%s]
+			operator: %s
+			resolver: MEMORY
+			resolver_preload: {
+				%s: %s
+			}
+		`, algs, opJWT, accPub, acJWT)
+	}
+	conf := createConfFile(t, render(`"ed25519"`))
 	defer removeFile(t, conf)
 
 	opts, err := ProcessConfigFile(conf)
@@ -11074,6 +11077,24 @@ func TestJWTAllowedAlgorithmsEd25519ExpandsAndLogs(t *testing.T) {
 	nc, err := nats.Connect(s.ClientURL(), nats.UserCredentials(credsFile), nats.NoReconnect())
 	require_NoError(t, err)
 	nc.Close()
+
+	// Reloading to only "ed25519-nkey" closes nothing, and back to "ed25519" expands and logs again.
+	nc, err = nats.Connect(s.ClientURL(), nats.UserCredentials(credsFile), nats.NoReconnect())
+	require_NoError(t, err)
+	defer nc.Close()
+	changeCurrentConfigContentWithNewContent(t, conf, render(`"ed25519-nkey"`))
+	require_NoError(t, s.Reload())
+	logger = &captureAllowedAlgNoticeLogger{}
+	s.SetLogger(logger, false, false)
+	changeCurrentConfigContentWithNewContent(t, conf, render(`"ed25519", "ML-DSA-44"`))
+	require_NoError(t, s.Reload())
+	require_True(t, logger.hasNotice(`Expanded allowed_algorithms "ed25519" to also include "ed25519-nkey"`))
+	require_True(t, nc.IsConnected())
+	require_NoError(t, nc.Flush())
+
+	nc2, err := nats.Connect(s.ClientURL(), nats.UserCredentials(credsFile), nats.NoReconnect())
+	require_NoError(t, err)
+	nc2.Close()
 }
 
 func TestJWTAllowedAlgorithmsMLDSAIsCaseSensitive(t *testing.T) {
