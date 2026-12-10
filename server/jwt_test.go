@@ -10522,11 +10522,18 @@ func TestJWTPQ2NonceDomainSeparation(t *testing.T) {
 	require_Contains(t, rawDialWithCtx(clientAddr, uJWT, "", uKP, "", proxyKP, nkeys.ContextProxyAuthNonceV1), "Authorization Violation")
 	// Leaf context replayed on client port -> rejected
 	require_Contains(t, rawDialWithCtx(clientAddr, uJWT, "", uKP, nkeys.ContextLeafAuthNonceV1, proxyKP, nkeys.ContextProxyAuthNonceV1), "Authorization Violation")
-	// JWT context replayed on client port -> rejected
-	require_Contains(t, rawDialWithCtx(clientAddr, uJWT, "", uKP, nkeys.ContextJWTV2, proxyKP, nkeys.ContextProxyAuthNonceV1), "Authorization Violation")
+	// Proxy context replayed as user signature on client port -> rejected
+	require_Contains(t, rawDialWithCtx(clientAddr, uJWT, "", uKP, nkeys.ContextProxyAuthNonceV1, proxyKP, nkeys.ContextProxyAuthNonceV1), "Authorization Violation")
 	// Wrong proxy context (client context or empty) -> rejected
 	require_Contains(t, rawDialWithCtx(clientAddr, uJWT, "", uKP, nkeys.ContextClientAuthNonceV1, proxyKP, ""), "Authorization Violation")
 	require_Contains(t, rawDialWithCtx(clientAddr, uJWT, "", uKP, nkeys.ContextClientAuthNonceV1, proxyKP, nkeys.ContextClientAuthNonceV1), "Authorization Violation")
+	// PQ JWT signed with non-empty FIPS 204 context (non-RFC 9964) -> rejected
+	uJWTParts := strings.Split(uJWT, ".")
+	require_Equal(t, len(uJWTParts), 3)
+	nonEmptyCtxSig, err := accKP.SignWithContext([]byte(uJWTParts[0]+"."+uJWTParts[1]), "NATS jwt v2")
+	require_NoError(t, err)
+	nonEmptyCtxUJWT := uJWTParts[0] + "." + uJWTParts[1] + "." + base64.RawURLEncoding.EncodeToString(nonEmptyCtxSig)
+	require_Contains(t, rawDialWithCtx(clientAddr, nonEmptyCtxUJWT, "", uKP, nkeys.ContextClientAuthNonceV1, proxyKP, nkeys.ContextProxyAuthNonceV1), "Authorization Violation")
 
 	// Leaf port rejects client context and empty context, accepts ContextLeafAuthNonceV1!
 	require_Contains(t, rawDialWithCtx(leafAddr, leafUJWT, "", leafUKP, "", nil, ""), "Authorization Violation")
