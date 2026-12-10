@@ -28,6 +28,172 @@ import (
 // All JWTs once encoded start with this
 const jwtPrefix = "eyJ"
 
+// canonicalKeyID returns the canonical NKey ID for a full public key (56 chars for
+// Ed25519; 60/85/111 chars for ML-DSA-44/65/87), or returns pubOrID unchanged if it
+// is already an ID or invalid.
+func canonicalKeyID(pubOrID string) string {
+	if pubOrID == _EMPTY_ {
+		return _EMPTY_
+	}
+	if id, err := nkeys.IDFromPublicKey(pubOrID); err == nil {
+		return id
+	}
+	return pubOrID
+}
+
+type supportedAlgorithm struct {
+	jwtAlg  string
+	nkeyAlg nkeys.Alg
+}
+
+// supportedAlgorithms is the single ordered source of truth for allowed_algorithms
+// validation, JWT-to-NKey mapping, and server key algorithm preference.
+var supportedAlgorithms = []supportedAlgorithm{
+	{jwtAlg: jwt.AlgorithmMLDSA44, nkeyAlg: nkeys.AlgMLDSA44},
+	{jwtAlg: jwt.AlgorithmMLDSA65, nkeyAlg: nkeys.AlgMLDSA65},
+	{jwtAlg: jwt.AlgorithmMLDSA87, nkeyAlg: nkeys.AlgMLDSA87},
+	{jwtAlg: jwt.AlgorithmNkey, nkeyAlg: nkeys.AlgEd25519},
+	{jwtAlg: jwt.AlgorithmNkeyOld, nkeyAlg: nkeys.AlgEd25519},
+}
+
+func lookupSupportedAlgorithm(alg string) (supportedAlgorithm, bool) {
+	for _, sa := range supportedAlgorithms {
+		if strings.EqualFold(sa.jwtAlg, alg) {
+			return sa, true
+		}
+	}
+	return supportedAlgorithm{}, false
+}
+
+func validateAllowedAlgorithms(algs []string) error {
+	for _, alg := range algs {
+		if _, ok := lookupSupportedAlgorithm(alg); !ok {
+			return fmt.Errorf("unsupported algorithm %q in allowed_algorithms", alg)
+		}
+	}
+	return nil
+}
+
+// expandAllowedAlgorithms returns the effective allowed JWT algorithm list.
+// When "ed25519" is specified without "ed25519-nkey", "ed25519-nkey" is added
+// so v2 classical JWTs are accepted alongside v1 JWTs.
+func expandAllowedAlgorithms(algs []string) ([]string, bool) {
+	if len(algs) == 0 {
+		return nil, false
+	}
+	out := make([]string, 0, len(algs)+1)
+	var hasEdOld, hasEdNkey bool
+	for _, a := range algs {
+		out = append(out, a)
+		switch strings.ToLower(a) {
+		case jwt.AlgorithmNkeyOld:
+			hasEdOld = true
+		case jwt.AlgorithmNkey:
+			hasEdNkey = true
+		}
+	}
+	if hasEdOld && !hasEdNkey {
+		out = append(out, jwt.AlgorithmNkey)
+		return out, true
+	}
+	return out, false
+}
+
+func allowedKeyAlgsFromList(algs []string) map[nkeys.Alg]struct{} {
+	m := make(map[nkeys.Alg]struct{}, len(supportedAlgorithms))
+	if len(algs) == 0 {
+		for _, sa := range supportedAlgorithms {
+			m[sa.nkeyAlg] = struct{}{}
+		}
+		return m
+	}
+	for _, a := range algs {
+		if sa, ok := lookupSupportedAlgorithm(a); ok {
+			m[sa.nkeyAlg] = struct{}{}
+		}
+	}
+	return m
+}
+
+func preferredPQServerKeyAlg(opts *Options) nkeys.Alg {
+	var algs []string
+	if opts != nil {
+		algs = opts.AllowedAlgorithms
+	}
+	allowed := allowedKeyAlgsFromList(algs)
+	if opts != nil {
+		for _, op := range opts.TrustedOperators {
+			if alg := nkeys.Algorithm(op.Subject); alg.IsPostQuantum() {
+				if _, ok := allowed[alg]; ok {
+					return alg
+				}
+			}
+		}
+		for _, tk := range opts.TrustedKeys {
+			if alg := nkeys.Algorithm(tk); alg.IsPostQuantum() {
+				if _, ok := allowed[alg]; ok {
+					return alg
+				}
+			}
+		}
+	}
+	for _, sa := range supportedAlgorithms {
+		if sa.nkeyAlg.IsPostQuantum() {
+			if _, ok := allowed[sa.nkeyAlg]; ok {
+				return sa.nkeyAlg
+			}
+		}
+	}
+	return nkeys.AlgUnknown
+}
+
+func serverKeyAlgForOptions(opts *Options) nkeys.Alg {
+	var algs []string
+	if opts != nil {
+		algs = opts.AllowedAlgorithms
+	}
+	allowed := allowedKeyAlgsFromList(algs)
+	_, edAllowed := allowed[nkeys.AlgEd25519]
+
+	// Determine whether the server is configured for a post-quantum operator
+	// or disallows classical Ed25519. Pure classical deployments stay on
+	// Ed25519 so INFO.server_id and classical auth-callout server.id remain
+	// identical and 56-char compatible.
+	preferPQ := !edAllowed
+	if !preferPQ && opts != nil {
+		if len(opts.TrustedOperators) > 0 {
+			for _, op := range opts.TrustedOperators {
+				if nkeys.Algorithm(op.Subject).IsPostQuantum() {
+					preferPQ = true
+					break
+				}
+			}
+		} else {
+			for _, tk := range opts.TrustedKeys {
+				if nkeys.Algorithm(tk).IsPostQuantum() {
+					preferPQ = true
+					break
+				}
+			}
+		}
+	}
+
+	if preferPQ {
+		if pqAlg := preferredPQServerKeyAlg(opts); pqAlg.IsPostQuantum() {
+			return pqAlg
+		}
+	}
+	if edAllowed {
+		return nkeys.AlgEd25519
+	}
+	for _, sa := range supportedAlgorithms {
+		if _, ok := allowed[sa.nkeyAlg]; ok {
+			return sa.nkeyAlg
+		}
+	}
+	return supportedAlgorithms[0].nkeyAlg
+}
+
 // ReadOperatorJWT will read a jwt file for an operator claim. This can be a decorated file.
 func ReadOperatorJWT(jwtfile string) (*jwt.OperatorClaims, error) {
 	_, claim, err := readOperatorJWT(jwtfile)
@@ -64,10 +230,16 @@ func wipeSlice(buf []byte) {
 	}
 }
 
-// validateTrustedOperators will check that we do not have conflicts with
-// assigned trusted keys and trusted operators. If operators are defined we
-// will expand the trusted keys in options.
-func validateTrustedOperators(o *Options) error {
+func firstBlockingValidationIssue(vr *jwt.ValidationResults, includeTimeChecks bool) *jwt.ValidationIssue {
+	for _, issue := range vr.Issues {
+		if issue.Blocking || (includeTimeChecks && issue.TimeCheck) {
+			return issue
+		}
+	}
+	return nil
+}
+
+func validateTrustedOperatorsWithTimeCheck(o *Options, checkTime bool) error {
 	if len(o.TrustedOperators) == 0 {
 		// if we have no operator, default sentinel shouldn't be set
 		if o.DefaultSentinel != _EMPTY_ {
@@ -76,9 +248,20 @@ func validateTrustedOperators(o *Options) error {
 		return nil
 	}
 	if o.DefaultSentinel != _EMPTY_ {
-		juc, err := jwt.DecodeUserClaims(o.DefaultSentinel)
-		if err != nil {
+		ut, err := jwt.ParseUnverified(o.DefaultSentinel)
+		if err != nil || ut.Type() != jwt.UserClaim {
 			return fmt.Errorf("default sentinel JWT not valid")
+		}
+		juc, ok := ut.UnverifiedClaims().(*jwt.UserClaims)
+		if !ok {
+			return fmt.Errorf("default sentinel JWT not valid")
+		}
+		// Self-verify classical Ed25519 sentinels eagerly; PQ sentinels will be
+		// cryptographically verified against the account key at connect time.
+		if !nkeys.Algorithm(juc.Issuer).IsPostQuantum() {
+			if _, err := ut.Verify(nil); err != nil {
+				return fmt.Errorf("default sentinel JWT not valid")
+			}
 		}
 
 		if !juc.BearerToken && juc.IssuerAccount != "" && juc.HasEmptyPermissions() {
@@ -105,10 +288,16 @@ func validateTrustedOperators(o *Options) error {
 		if op.SystemAccount == _EMPTY_ {
 			continue
 		}
-		if operatorSystemAccount != _EMPTY_ && op.SystemAccount != operatorSystemAccount {
+		opSysID := canonicalKeyID(op.SystemAccount)
+		if operatorSystemAccount != _EMPTY_ && opSysID != operatorSystemAccount {
 			return fmt.Errorf("system_account in operator JWTs must be identical")
 		}
-		operatorSystemAccount = op.SystemAccount
+		operatorSystemAccount = opSysID
+	}
+	if o.SystemAccount != _EMPTY_ {
+		if !nkeys.IsValidAccountID(o.SystemAccount) {
+			return fmt.Errorf("system_account %q is not a valid account ID", o.SystemAccount)
+		}
 	}
 	if o.SystemAccount != _EMPTY_ && operatorSystemAccount != _EMPTY_ && o.SystemAccount != operatorSystemAccount {
 		return fmt.Errorf("system_account in config and operator JWT must be identical")
@@ -124,8 +313,41 @@ func validateTrustedOperators(o *Options) error {
 		}
 	}
 
+	expandedAlgs, _ := expandAllowedAlgorithms(o.AllowedAlgorithms)
+	allowedKeyAlgs := allowedKeyAlgsFromList(expandedAlgs)
+	var allowedJWTAlgs map[string]struct{}
+	if len(expandedAlgs) > 0 {
+		allowedJWTAlgs = make(map[string]struct{}, len(expandedAlgs))
+		for _, a := range expandedAlgs {
+			allowedJWTAlgs[strings.ToLower(a)] = struct{}{}
+		}
+	}
 	srvMajor, srvMinor, srvUpdate, _ := versionComponents(VERSION)
 	for _, opc := range o.TrustedOperators {
+		// Validate operator claims without letting optional URL formatting issues
+		// block server startup or config reload.
+		opCopy := *opc
+		opCopy.AccountServerURL = _EMPTY_
+		opCopy.OperatorServiceURLs = nil
+		vr := jwt.CreateValidationResults()
+		opCopy.Validate(vr)
+		if issue := firstBlockingValidationIssue(vr, checkTime); issue != nil {
+			return fmt.Errorf("operator %s is not valid: %v", opc.Subject, issue)
+		}
+		if _, ok := allowedKeyAlgs[nkeys.Algorithm(opc.Issuer)]; !ok {
+			return fmt.Errorf("operator %s uses disallowed algorithm %q", opc.Subject, nkeys.Algorithm(opc.Issuer))
+		}
+		if len(allowedJWTAlgs) > 0 {
+			if rawJWT := findOperatorRawJWT(o, opc.Subject); rawJWT != _EMPTY_ {
+				if ut, err := jwt.ParseUnverified(rawJWT); err == nil {
+					if alg := ut.Algorithm(); alg != _EMPTY_ {
+						if _, ok := allowedJWTAlgs[strings.ToLower(alg)]; !ok {
+							return fmt.Errorf("operator %s uses disallowed JWT algorithm %q", opc.Subject, alg)
+						}
+					}
+				}
+			}
+		}
 		if major, minor, update, err := jwt.ParseServerVersion(opc.AssertServerVersion); err != nil {
 			return fmt.Errorf("operator %s expects version %s got error instead: %s",
 				opc.Subject, opc.AssertServerVersion, err)
@@ -150,9 +372,21 @@ func validateTrustedOperators(o *Options) error {
 			o.TrustedKeys = make([]string, 0, 4)
 		}
 		if !opc.StrictSigningKeyUsage {
-			o.TrustedKeys = append(o.TrustedKeys, opc.Subject)
+			if pub := opc.SubjectPublicKey(); pub != _EMPTY_ {
+				o.TrustedKeys = append(o.TrustedKeys, pub)
+			} else {
+				o.TrustedKeys = append(o.TrustedKeys, opc.Subject)
+			}
 		}
-		o.TrustedKeys = append(o.TrustedKeys, opc.SigningKeys...)
+		for _, key := range opc.SigningKeys {
+			if opc.StrictSigningKeyUsage && canonicalKeyID(key) == opc.Subject {
+				continue
+			}
+			o.TrustedKeys = append(o.TrustedKeys, key)
+		}
+	}
+	if len(o.TrustedOperators) > 0 && len(o.TrustedKeys) == 0 {
+		return fmt.Errorf("trusted operators produced no usable signing keys")
 	}
 	for _, key := range o.TrustedKeys {
 		if !nkeys.IsValidPublicOperatorKey(key) {
@@ -161,8 +395,8 @@ func validateTrustedOperators(o *Options) error {
 	}
 	if len(o.resolverPinnedAccounts) > 0 {
 		for key := range o.resolverPinnedAccounts {
-			if !nkeys.IsValidPublicAccountKey(key) {
-				return fmt.Errorf("pinned account key %q is not a valid public account nkey", key)
+			if !nkeys.IsValidAccountID(key) {
+				return fmt.Errorf("pinned account key %q is not a valid account ID", key)
 			}
 		}
 		// ensure the system account (belonging to the operator can always connect)

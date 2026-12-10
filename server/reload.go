@@ -29,6 +29,7 @@ import (
 	"github.com/klauspost/compress/s2"
 
 	"github.com/nats-io/jwt/v2"
+	"github.com/nats-io/nkeys"
 	"github.com/nats-io/nuid"
 )
 
@@ -689,6 +690,456 @@ func (m *maxControlLineOption) Apply(server *Server) {
 	}
 	server.mu.Unlock()
 	server.Noticef("Reloaded: max_control_line = %d", mcl)
+}
+
+type maxConnectLineOption struct {
+	noopOption
+	newValue int32
+}
+
+func (m *maxConnectLineOption) Apply(server *Server) {
+	mccl := m.newValue
+	server.mu.Lock()
+	conns := make([]*client, 0, len(server.clients)+len(server.routes)+len(server.leafs))
+	for _, c := range server.clients {
+		conns = append(conns, c)
+	}
+	server.forEachRoute(func(r *client) {
+		conns = append(conns, r)
+	})
+	for _, c := range server.leafs {
+		conns = append(conns, c)
+	}
+	server.mu.Unlock()
+	if server.gateway.enabled {
+		server.getInboundGatewayConnections(&conns)
+		server.getOutboundGatewayConnections(&conns)
+	}
+	for _, c := range conns {
+		atomic.StoreInt32(&c.mccl, mccl)
+	}
+	server.Noticef("Reloaded: max_connect_line = %d", mccl)
+}
+
+type allowedAlgorithmsOption struct {
+	noopOption
+	newValue []string
+}
+
+func (a *allowedAlgorithmsOption) Apply(server *Server) {
+	server.mu.Lock()
+	expandedEd := server.setAllowedAlgorithmsLocked(a.newValue)
+	server.mu.Unlock()
+	if expandedEd {
+		server.Noticef("Expanded allowed_algorithms %q to also include %q", jwt.AlgorithmNkeyOld, jwt.AlgorithmNkey)
+	}
+	server.Noticef("Reloaded: allowed_algorithms = %v", a.newValue)
+}
+
+func (s *Server) isAccountAllowedByPolicy(acc *Account) bool {
+	if acc == nil || acc == s.gacc {
+		return true
+	}
+	acc.mu.RLock()
+	aIssuer := acc.Issuer
+	claimAlg := acc.claimAlg
+	claimJWT := acc.claimJWT
+	acc.mu.RUnlock()
+	if aIssuer != _EMPTY_ && !s.isTrustedIssuerIgnoringExpiry(aIssuer) {
+		return false
+	}
+	if claimAlg == _EMPTY_ && claimJWT != _EMPTY_ {
+		if ut, err := jwt.ParseUnverified(claimJWT); err == nil {
+			claimAlg = ut.Algorithm()
+		}
+	}
+	if claimAlg != _EMPTY_ && !s.isJWTAlgorithmAllowed(claimAlg) {
+		return false
+	}
+	return true
+}
+
+// enforceAllowedAlgorithmsAfterReload runs after trusted operators and
+// reloadAuthorization have settled so simultaneous SIGHUP updates to operator,
+// resolver_preload, and allowed_algorithms do not falsely evict valid sessions.
+func (s *Server) enforceAllowedAlgorithmsAfterReload() {
+	s.mu.Lock()
+	conns := make([]*client, 0, len(s.clients)+len(s.leafs))
+	for _, c := range s.clients {
+		conns = append(conns, c)
+	}
+	for _, c := range s.leafs {
+		conns = append(conns, c)
+	}
+	var loadedAccs []*Account
+	s.accounts.Range(func(_, v any) bool {
+		acc := v.(*Account)
+		if acc != s.gacc {
+			loadedAccs = append(loadedAccs, acc)
+		}
+		return true
+	})
+	s.mu.Unlock()
+
+	for _, acc := range loadedAccs {
+		if !s.isAccountAllowedByPolicy(acc) {
+			acc.expired.Store(true)
+		} else if acc.expired.Load() {
+			acc.mu.RLock()
+			claimJWT := acc.claimJWT
+			acc.mu.RUnlock()
+			if claimJWT != _EMPTY_ {
+				// Re-enabling a previously expired account still requires full verification
+				// (including an active non-expired operator), failing safe when expired.
+				if ac, _, err := s.verifyAccountClaims(claimJWT); err == nil && ac != nil {
+					// Skip if a newer claim update landed after our snapshot.
+					acc.mu.RLock()
+					unchanged := acc.claimJWT == claimJWT
+					acc.mu.RUnlock()
+					if unchanged {
+						acc.checkExpiration(&ac.ClaimsData)
+					}
+				}
+			}
+		}
+	}
+
+	for _, c := range conns {
+		c.mu.Lock()
+		if isInternalClient(c.kind) {
+			c.mu.Unlock()
+			continue
+		}
+		var jwtAlg, pubKey, proxyKey string
+		var isBearer bool
+		if c.user != nil {
+			jwtAlg = c.user.jwtAlg
+			isBearer = c.user.bearerToken
+		}
+		isAuthCallout := c.flags.isSet(authCallout)
+		if !isAuthCallout && !isBearer {
+			if c.pubKey != _EMPTY_ {
+				pubKey = c.pubKey
+			} else if c.opts.Nkey != _EMPTY_ {
+				pubKey = c.opts.Nkey
+			}
+		}
+		proxyKey = c.proxyKey
+		acc := c.acc
+		c.mu.Unlock()
+
+		disallowed := false
+		if jwtAlg != _EMPTY_ && !s.isJWTAlgorithmAllowed(jwtAlg) {
+			disallowed = true
+		}
+		if !disallowed && pubKey != _EMPTY_ {
+			if alg := nkeys.Algorithm(pubKey); alg != nkeys.AlgUnknown && !s.isKeyAlgorithmAllowed(alg) {
+				disallowed = true
+			}
+		}
+		if !disallowed && proxyKey != _EMPTY_ {
+			if alg := nkeys.Algorithm(proxyKey); alg != nkeys.AlgUnknown && !s.isKeyAlgorithmAllowed(alg) {
+				disallowed = true
+			}
+		}
+		if !disallowed && acc != nil && !s.isAccountAllowedByPolicy(acc) {
+			disallowed = true
+		}
+		if disallowed {
+			c.Debugf("Closing connection using disallowed algorithm after reload")
+			c.closeConnection(AuthenticationViolation)
+		}
+	}
+
+	// Revalidate all cross-account stream and service imports (both public and
+	// token-protected) against the updated trust and allowed_algorithms policies.
+	s.revalidateAllCrossAccountImports()
+}
+
+func (s *Server) revalidateAllCrossAccountImports() {
+	// Collect unique exporter accounts first, then acquire each exporter's cmu
+	// outside s.mu (matching locksordering.txt: Account.cmu -> Server -> Account.mu)
+	// so revalidation never observes an exporter's exports map mid-rebuild.
+	exporters := map[*Account]struct{}{}
+	s.accounts.Range(func(_, v any) bool {
+		acc := v.(*Account)
+		acc.mu.RLock()
+		for _, im := range acc.imports.streams {
+			if im != nil && im.acc != nil && im.acc != acc {
+				exporters[im.acc] = struct{}{}
+			}
+		}
+		for _, sis := range acc.imports.services {
+			for _, si := range sis {
+				if si != nil && si.acc != nil && si.acc != acc {
+					exporters[si.acc] = struct{}{}
+				}
+			}
+		}
+		acc.mu.RUnlock()
+		return true
+	})
+
+	clients := map[*client]struct{}{}
+	awcsti := map[string]struct{}{}
+
+	for expAcc := range exporters {
+		expAcc.cmu.Lock()
+		expAllowed := s.isAccountAllowedByPolicy(expAcc)
+		s.mu.Lock()
+		s.accounts.Range(func(_, v any) bool {
+			acc := v.(*Account)
+			if acc == expAcc {
+				return true
+			}
+			acc.mu.Lock()
+			for _, im := range acc.imports.streams {
+				if im != nil && im.acc == expAcc {
+					var valid bool
+					if !expAllowed {
+						valid = false
+					} else {
+						valid = expAcc.checkStreamImportAuthorized(acc, im.from, im.claim)
+					}
+					if im.invalid != !valid {
+						im.invalid = !valid
+						awcsti[acc.Name] = struct{}{}
+						for c := range acc.clients {
+							if !isInternalClient(c.kind) {
+								clients[c] = struct{}{}
+							}
+						}
+					}
+				}
+			}
+			for _, sis := range acc.imports.services {
+				for _, si := range sis {
+					if si != nil && si.acc == expAcc {
+						if !expAllowed {
+							si.invalid = true
+						} else {
+							si.invalid = !expAcc.checkServiceImportAuthorized(acc, si.to, si.claim)
+						}
+					}
+				}
+			}
+			acc.mu.Unlock()
+			return true
+		})
+		s.mu.Unlock()
+		expAcc.cmu.Unlock()
+	}
+
+	for c := range clients {
+		c.processSubsOnConfigReload(awcsti)
+	}
+}
+
+type trustedOperatorsOption struct {
+	noopOption
+}
+
+func (t *trustedOperatorsOption) Apply(server *Server) {
+	server.mu.Lock()
+	if !server.processTrustedKeys() {
+		server.mu.Unlock()
+		server.Errorf("Reloaded: failed to process trusted operator keys")
+		return
+	}
+	server.lastOpExpErr.Store(0)
+	opts := server.getOpts()
+	server.mu.Unlock()
+	for _, claim := range opts.TrustedOperators {
+		if claim.Expires > 0 {
+			server.Warnf("Trusted operator %q (%s) has an expiration at %s; renew and reload before expiry to avoid authentication outage",
+				claim.Name, claim.Subject, time.Unix(claim.Expires, 0).UTC().Format(time.RFC3339))
+		}
+	}
+	server.Noticef("Reloaded: trusted operators")
+}
+
+// enforceTrustedOperatorsAfterReload refreshes loaded accounts (strictness changes,
+// cold SYS bootstrap placeholder, issuer trust) after reloadAuthorization finishes.
+func (s *Server) enforceTrustedOperatorsAfterReload() {
+	s.mu.Lock()
+	conns := make([]*client, 0, len(s.clients)+len(s.leafs))
+	for _, c := range s.clients {
+		conns = append(conns, c)
+	}
+	for _, c := range s.leafs {
+		conns = append(conns, c)
+	}
+	var loadedAccs []*Account
+	s.accounts.Range(func(_, v any) bool {
+		acc := v.(*Account)
+		if acc != s.gacc {
+			loadedAccs = append(loadedAccs, acc)
+		}
+		return true
+	})
+	opts := s.getOpts()
+	allowColdSys := s.allowColdSysBootstrapKey(opts)
+	sysIssuer := getSystemAccountIssuer(opts.TrustedOperators, opts.SystemAccount)
+	s.mu.Unlock()
+
+	sysAcc := s.SystemAccount()
+	for _, acc := range loadedAccs {
+		acc.mu.RLock()
+		aIssuer := acc.Issuer
+		claimJWT := acc.claimJWT
+		acc.mu.RUnlock()
+		if claimJWT != _EMPTY_ {
+			if !s.isAccountAllowedByPolicy(acc) {
+				acc.expired.Store(true)
+			} else if aIssuer != _EMPTY_ && s.isTrustedIssuer(aIssuer) {
+				if ac, _, err := s.verifyAccountClaims(claimJWT); err == nil && ac != nil {
+					// Skip if a newer claim update landed after our snapshot.
+					acc.mu.RLock()
+					unchanged := acc.claimJWT == claimJWT
+					acc.mu.RUnlock()
+					if unchanged {
+						_ = s.updateAccountClaimsWithRefresh(acc, ac, claimJWT, false)
+					}
+				}
+			}
+		} else if acc == sysAcc {
+			acc.mu.Lock()
+			if sysIssuer != _EMPTY_ {
+				acc.Issuer = sysIssuer
+			}
+			var hadKeys bool
+			var sysClients []*client
+			if !allowColdSys {
+				hadKeys = len(acc.signingKeys) > 0
+				acc.signingKeys = nil
+				acc.signingKeyPubs = nil
+				if hadKeys {
+					acc.signerGen++
+				}
+				sysClients = acc.getClientsLocked()
+			}
+			acc.mu.Unlock()
+			if hadKeys {
+				for _, c := range sysClients {
+					c.mu.Lock()
+					internal := isInternalClient(c.kind)
+					c.mu.Unlock()
+					if internal {
+						continue
+					}
+					c.closeConnection(AuthenticationViolation)
+				}
+			}
+		}
+	}
+
+	for _, c := range conns {
+		c.mu.Lock()
+		if isInternalClient(c.kind) {
+			c.mu.Unlock()
+			continue
+		}
+		acc := c.acc
+		c.mu.Unlock()
+		if acc == nil {
+			continue
+		}
+		if !s.isAccountAllowedByPolicy(acc) {
+			c.Debugf("Closing connection whose account issuer is no longer trusted after operator reload")
+			c.closeConnection(AuthenticationViolation)
+		}
+	}
+
+	s.revalidateAllCrossAccountImports()
+}
+
+func findOperatorRawJWT(opts *Options, subject string) string {
+	if opts == nil || subject == _EMPTY_ {
+		return _EMPTY_
+	}
+	for _, raw := range opts.operatorJWT {
+		if raw == _EMPTY_ {
+			continue
+		}
+		if ut, err := jwt.ParseUnverified(raw); err == nil && ut.Subject() == subject {
+			return raw
+		}
+	}
+	return _EMPTY_
+}
+
+// validateTrustedOperatorsReload checks whether a TrustedOperators reload from
+// oldOpts to newOpts is allowed. Same-subject updates require identical
+// SystemAccount and a valid self-signed JWT verified against the active
+// operator's public key; changing operator subjects requires a restart.
+func validateTrustedOperatorsReload(oldOpts, newOpts *Options) error {
+	oldOps := oldOpts.TrustedOperators
+	newOps := newOpts.TrustedOperators
+	if len(oldOps) == 0 || len(oldOps) != len(newOps) {
+		return errors.New("operator count changed")
+	}
+
+	oldSeen := make(map[string]struct{}, len(oldOps))
+	for _, op := range oldOps {
+		if _, dup := oldSeen[op.Subject]; dup {
+			return fmt.Errorf("duplicate operator subject %q in current config", op.Subject)
+		}
+		oldSeen[op.Subject] = struct{}{}
+	}
+	newBySubj := make(map[string]*jwt.OperatorClaims, len(newOps))
+	for _, op := range newOps {
+		if _, dup := newBySubj[op.Subject]; dup {
+			return fmt.Errorf("duplicate operator subject %q in new config", op.Subject)
+		}
+		newBySubj[op.Subject] = op
+	}
+
+	expandedAlgs, _ := expandAllowedAlgorithms(newOpts.AllowedAlgorithms)
+	var verifyOpts []jwt.VerifyOption
+	if len(expandedAlgs) > 0 {
+		verifyOpts = []jwt.VerifyOption{jwt.WithAllowedAlgorithms(expandedAlgs...)}
+	}
+
+	matchedNew := make(map[string]struct{}, len(newOps))
+	for _, oldOp := range oldOps {
+		newOp, ok := newBySubj[oldOp.Subject]
+		if !ok {
+			return fmt.Errorf("operator subject change from %q requires a server restart", oldOp.Subject)
+		}
+		if canonicalKeyID(oldOp.SystemAccount) != canonicalKeyID(newOp.SystemAccount) {
+			return fmt.Errorf("system_account changed for operator %q", oldOp.Subject)
+		}
+		if !newOp.IsSelfSigned() {
+			return fmt.Errorf("updated operator %q must be self-signed", newOp.Subject)
+		}
+		// Verify any changed same-subject operator directly against the active operator's public key.
+		if !reflect.DeepEqual(oldOp, newOp) {
+			oldPub := oldOp.SubjectPublicKey()
+			if oldPub == _EMPTY_ {
+				return fmt.Errorf("missing active operator public key for %q", oldOp.Subject)
+			}
+			if newOp.SubjectPublicKey() != oldPub {
+				return fmt.Errorf("operator public key changed for %q", oldOp.Subject)
+			}
+			newRaw := findOperatorRawJWT(newOpts, newOp.Subject)
+			if newRaw == _EMPTY_ {
+				return fmt.Errorf("missing raw operator JWT for updated operator %q", newOp.Subject)
+			}
+			decoded, verr := jwt.DecodeWithKey(newRaw, oldPub, verifyOpts...)
+			if verr != nil {
+				return fmt.Errorf("updated operator %q failed verification against active key: %w", newOp.Subject, verr)
+			}
+			decodedOp, ok := decoded.(*jwt.OperatorClaims)
+			if !ok || !reflect.DeepEqual(decodedOp, newOp) {
+				return fmt.Errorf("updated operator %q claims do not match verified JWT", newOp.Subject)
+			}
+		}
+		matchedNew[newOp.Subject] = struct{}{}
+	}
+	if len(matchedNew) != len(newOps) {
+		return errors.New("unmatched operators in new config")
+	}
+	return nil
 }
 
 // maxPayloadOption implements the option interface for the `max_payload`
@@ -1519,7 +1970,13 @@ func (s *Server) Reload() error {
 		// TODO: Dump previous good config to a .bak file?
 		return err
 	}
-	return s.ReloadOptions(newOpts)
+	if err := s.ReloadOptions(newOpts); err != nil {
+		if newOpts.AccountResolver != nil {
+			newOpts.AccountResolver.Close()
+		}
+		return err
+	}
+	return nil
 }
 
 // waitForStartup blocks until Start() has finished. It returns
@@ -1646,7 +2103,7 @@ func prepareReloadOptions(curOpts, newOpts *Options) *Options {
 // Both options are changed by the check and should not be re-used.
 func CheckReload(curOpts, newOpts *Options) error {
 	setBaselineOptions(curOpts)
-	if err := validateOptions(curOpts); err != nil {
+	if err := validateOptionsWithOperatorTimeCheck(curOpts, false); err != nil {
 		return err
 	}
 	return checkReload(curOpts, newOpts)
@@ -1700,6 +2157,24 @@ func (s *Server) reloadOptions(curOpts, newOpts *Options) error {
 	// Create a context that is used to pass special info that we may need
 	// while applying the new options.
 	ctx := reloadContext{oldClusterPerms: curOpts.Cluster.Permissions}
+	// Preserve an already-started DirAccResolver/CacheDirAccResolver before publishing
+	// newOpts so s.getOpts().AccountResolver never references a closed/unstarted copy.
+	s.mu.Lock()
+	if s.accResolver != nil && newOpts.AccountResolver != nil && s.accResolver != newOpts.AccountResolver {
+		switch cur := s.accResolver.(type) {
+		case *DirAccResolver:
+			if next, ok := newOpts.AccountResolver.(*DirAccResolver); ok && cur.Server != nil && cur.directory == next.directory {
+				next.Close()
+				newOpts.AccountResolver = cur
+			}
+		case *CacheDirAccResolver:
+			if next, ok := newOpts.AccountResolver.(*CacheDirAccResolver); ok && cur.Server != nil && cur.directory == next.directory {
+				next.Close()
+				newOpts.AccountResolver = cur
+			}
+		}
+	}
+	s.mu.Unlock()
 	s.setOpts(newOpts)
 	s.applyOptions(&ctx, changed)
 	return nil
@@ -1719,10 +2194,57 @@ func checkReloadOptions(s *Server, curOpts, newOpts *Options) ([]option, error) 
 	// effects of calling validateOptions(), in that some default values
 	// may be set, etc... but that should be ok since the current options
 	// went through the same process on startup/previous reload.
-	if err := validateOptions(newOpts); err != nil {
+	// Allow unrelated reloads (e.g. TLS cert rotation) to proceed when the
+	// trusted operators themselves are unchanged, even if an operator is expired.
+	checkOperatorTime := true
+	if curOpts != nil && len(curOpts.TrustedOperators) > 0 && sameTrustedOperators(curOpts.TrustedOperators, newOpts.TrustedOperators) {
+		checkOperatorTime = false
+	}
+	if err := validateOptionsWithOperatorTimeCheck(newOpts, checkOperatorTime); err != nil {
+		return nil, err
+	}
+	if err := validateResolverPreloadsForOpts(newOpts); err != nil {
 		return nil, err
 	}
 	return diffOptions(s, curOpts, newOpts)
+}
+
+// sameTrustedOperators reports whether a and b contain the same operator claims
+// regardless of slice order, without mutating either slice (imposeOrder sorts
+// TrustedOperators in place during diffOptions).
+func sameTrustedOperators(a, b []*jwt.OperatorClaims) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	sa := append([]*jwt.OperatorClaims(nil), a...)
+	sb := append([]*jwt.OperatorClaims(nil), b...)
+	cmpOp := func(x, y *jwt.OperatorClaims) int {
+		if x == nil || y == nil {
+			if x == y {
+				return 0
+			}
+			if x == nil {
+				return -1
+			}
+			return 1
+		}
+		if c := cmp.Compare(x.Issuer, y.Issuer); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(x.Subject, y.Subject); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(x.IssuedAt, y.IssuedAt); c != 0 {
+			return c
+		}
+		return cmp.Compare(x.ID, y.ID)
+	}
+	slices.SortFunc(sa, cmpOp)
+	slices.SortFunc(sb, cmpOp)
+	return reflect.DeepEqual(sa, sb)
 }
 
 // For the purpose of comparing, impose a order on slice data types where order does not matter
@@ -1813,10 +2335,20 @@ func diffOptions(s *Server, oldOpts, newOpts *Options) ([]option, error) {
 			return nil, err
 		}
 
-		// accounts and users (referencing accounts) will always differ as accounts
-		// contain internal state, say locks etc..., so we don't bother here.
-		// This also avoids races with atomic stats counters
-		if optName != "accounts" && optName != "users" {
+		// accounts, users (referencing accounts), and accountresolver contain
+		// internal state (locks, atomic counters, background goroutines), so
+		// avoid reflect.DeepEqual on them to prevent data races.
+		if optName == "accountresolver" {
+			if oldValue == nil && newValue == nil {
+				continue
+			}
+			if oldValue != nil && newValue != nil {
+				ov, nv := reflect.ValueOf(oldValue), reflect.ValueOf(newValue)
+				if ov.Type() == nv.Type() && ov.Kind() == reflect.Pointer && ov.Pointer() == nv.Pointer() {
+					continue
+				}
+			}
+		} else if optName != "accounts" && optName != "users" {
 			if changed := !reflect.DeepEqual(oldValue, newValue); !changed {
 				// Check to make sure we are running JetStream if we think we should be.
 				if optName == "jetstream" && newValue.(bool) {
@@ -1925,6 +2457,15 @@ func diffOptions(s *Server, oldOpts, newOpts *Options) ([]option, error) {
 			diffOpts = append(diffOpts, &portsFileDirOption{newValue: newValue.(string), oldValue: oldValue.(string)})
 		case "maxcontrolline":
 			diffOpts = append(diffOpts, &maxControlLineOption{newValue: newValue.(int32)})
+		case "maxconnectline":
+			diffOpts = append(diffOpts, &maxConnectLineOption{newValue: newValue.(int32)})
+		case "trustedoperators":
+			if err := validateTrustedOperatorsReload(oldOpts, newOpts); err != nil {
+				return nil, fmt.Errorf("%w for %s: %v", ErrConfigReloadNotSupported, field.Name, err)
+			}
+			diffOpts = append(diffOpts, &trustedOperatorsOption{})
+		case "allowedalgorithms":
+			diffOpts = append(diffOpts, &allowedAlgorithmsOption{newValue: newValue.([]string)})
 		case "maxpayload":
 			diffOpts = append(diffOpts, &maxPayloadOption{newValue: newValue.(int32)})
 		case "pinginterval":
@@ -1945,10 +2486,14 @@ func diffOptions(s *Server, oldOpts, newOpts *Options) ([]option, error) {
 		case "accounts":
 			diffOpts = append(diffOpts, &accountsOption{})
 		case "resolver", "accountresolver", "accountsresolver":
-			// We can't move from no resolver to one. So check for that.
+			// We can't move from no resolver to one, switch resolver types, or mutate
+			// immutable directory-resolver configuration on reload.
 			if (oldValue == nil && newValue != nil) ||
 				(oldValue != nil && newValue == nil) {
 				return nil, fmt.Errorf("%w for moving to or from an account resolver", ErrConfigReloadNotSupported)
+			}
+			if err := validateAccountResolverReload(oldValue, newValue); err != nil {
+				return nil, err
 			}
 			diffOpts = append(diffOpts, &accountsOption{})
 		case "accountresolvertlsconfig":
@@ -2227,6 +2772,45 @@ func copyRemoteGWConfigsWithoutTLSConfig(current []*RemoteGatewayOpts) []*Remote
 	return rgws
 }
 
+func validateAccountResolverReload(oldValue, newValue any) error {
+	if oldValue == nil || newValue == nil {
+		return nil
+	}
+	if reflect.TypeOf(oldValue) != reflect.TypeOf(newValue) {
+		return fmt.Errorf("%w for changing account resolver type", ErrConfigReloadNotSupported)
+	}
+	sameDirStore := func(a, b *DirJWTStore) bool {
+		if a == nil || b == nil {
+			return a == b
+		}
+		if a.directory != b.directory || a.deleteType != b.deleteType || a.readonly != b.readonly || a.shard != b.shard {
+			return false
+		}
+		var aLim, bLim int64
+		var aTTL, bTTL time.Duration
+		if a.expiration != nil {
+			aLim, aTTL = a.expiration.limit, a.expiration.ttl
+		}
+		if b.expiration != nil {
+			bLim, bTTL = b.expiration.limit, b.expiration.ttl
+		}
+		return aLim == bLim && aTTL == bTTL
+	}
+	switch cur := oldValue.(type) {
+	case *DirAccResolver:
+		next := newValue.(*DirAccResolver)
+		if !sameDirStore(cur.DirJWTStore, next.DirJWTStore) || cur.syncInterval != next.syncInterval || cur.fetchTimeout != next.fetchTimeout {
+			return fmt.Errorf("%w for changing directory account resolver configuration", ErrConfigReloadNotSupported)
+		}
+	case *CacheDirAccResolver:
+		next := newValue.(*CacheDirAccResolver)
+		if !sameDirStore(cur.DirJWTStore, next.DirJWTStore) || cur.ttl != next.ttl || cur.fetchTimeout != next.fetchTimeout {
+			return fmt.Errorf("%w for changing cache directory account resolver configuration", ErrConfigReloadNotSupported)
+		}
+	}
+	return nil
+}
+
 func (s *Server) applyOptions(ctx *reloadContext, opts []option) {
 	var (
 		reloadLogging      = false
@@ -2237,10 +2821,18 @@ func (s *Server) applyOptions(ctx *reloadContext, opts []option) {
 		reloadJetstream    = false
 		jsEnabled          = false
 		isStatszChange     = false
+		enforceAllowedAlgs = false
+		enforceTrustedOps  = false
 		co                 *clusterOption
 	)
 	for _, opt := range opts {
 		opt.Apply(s)
+		switch opt.(type) {
+		case *allowedAlgorithmsOption:
+			enforceAllowedAlgs = true
+		case *trustedOperatorsOption:
+			enforceTrustedOps = true
+		}
 		if opt.IsLoggingChange() {
 			reloadLogging = true
 		}
@@ -2276,6 +2868,12 @@ func (s *Server) applyOptions(ctx *reloadContext, opts []option) {
 	}
 	if reloadAuth {
 		s.reloadAuthorization(closeCallouts)
+	}
+	if enforceTrustedOps {
+		s.enforceTrustedOperatorsAfterReload()
+	}
+	if enforceAllowedAlgs {
+		s.enforceAllowedAlgorithmsAfterReload()
 	}
 	if reloadClusterPerms {
 		s.reloadClusterPermissions(ctx.oldClusterPerms)
@@ -2433,8 +3031,11 @@ func (s *Server) reloadAuthorization(closeCallouts bool) {
 		// Double check any JetStream configs.
 		checkJetStream = s.getJetStream() != nil
 	} else if opts.AccountResolver != nil {
-		s.configureResolver()
-		if _, ok := s.accResolver.(*MemAccResolver); ok {
+		prevResolver := s.accResolver
+		if err := s.configureResolverWithReload(true); err != nil {
+			s.accResolver = prevResolver
+			s.Errorf("Reloaded: failed to configure account resolver: %v", err)
+		} else if _, ok := s.accResolver.(*MemAccResolver); ok {
 			// Check preloads so we can issue warnings etc if needed.
 			s.checkResolvePreloads()
 			// With a memory resolver we want to do something similar to configured accounts.
@@ -2447,17 +3048,30 @@ func (s *Server) reloadAuthorization(closeCallouts bool) {
 					return true
 				}
 				accName := acc.GetName()
+				acc.mu.RLock()
+				curJWT := acc.claimJWT
+				incomplete := acc.incomplete
+				acc.mu.RUnlock()
 				// Release server lock for following actions
 				s.mu.Unlock()
-				accClaims, claimJWT, _ := s.fetchAccountClaims(accName)
-				if accClaims != nil {
-					if err := s.updateAccountWithClaimJWT(acc, claimJWT); err != nil {
-						s.Noticef("Reloaded: deleting account [bad claims]: %q", accName)
-						s.accounts.Delete(k)
-					}
-				} else {
+				claimJWT, fetchErr := s.fetchRawAccountClaims(accName)
+				if fetchErr != nil || claimJWT == _EMPTY_ {
 					s.Noticef("Reloaded: deleting account [removed]: %q", accName)
 					s.accounts.Delete(k)
+				} else if curJWT != _EMPTY_ && curJWT == claimJWT && !incomplete && !acc.IsExpired() && s.isAccountAllowedByPolicy(acc) {
+					// Account claim is unchanged and its issuer is still configured and permitted by policy;
+					// preserve it even if the trusted operator JWT expired in flight.
+				} else {
+					accClaims, verifiedJWT, _ := s.verifyAccountClaims(claimJWT)
+					if accClaims != nil && accClaims.Subject == accName {
+						if err := s.updateAccountWithClaimJWT(acc, verifiedJWT); err != nil {
+							s.Noticef("Reloaded: deleting account [bad claims]: %q", accName)
+							s.accounts.Delete(k)
+						}
+					} else {
+						s.Noticef("Reloaded: deleting account [removed]: %q", accName)
+						s.accounts.Delete(k)
+					}
 				}
 				// Regrab server lock.
 				s.mu.Lock()
@@ -2544,7 +3158,7 @@ func (s *Server) reloadAuthorization(closeCallouts bool) {
 		callout := c.kind == CLIENT && s.trustedKeys == nil && c.isAuthorizedByCallout()
 		// Disconnect any unauthorized clients.
 		// Ignore internal clients and clients already authorized by callout.
-		if (c.kind == CLIENT || c.kind == LEAF) && !callout && !s.isClientAuthorized(c) {
+		if (c.kind == CLIENT || c.kind == LEAF) && !callout && !s.isClientAuthorizedWithReload(c, true) {
 			c.authViolation()
 			continue
 		}
