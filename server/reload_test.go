@@ -10167,6 +10167,38 @@ func TestConfigReloadFeatureFlags(t *testing.T) {
 	})
 }
 
+func TestConfigReloadClonedOptionsDeriveMaxConnectLineAgain(t *testing.T) {
+	s := RunServer(DefaultOptions())
+	defer s.Shutdown()
+	require_Equal(t, s.getOpts().MaxConnectLine, MAX_CONTROL_LINE_SIZE)
+
+	// Adding PQ algorithms to a clone raises the derived default.
+	opts := s.getOpts().Clone()
+	opts.AllowedAlgorithms = []string{jwt.AlgorithmMLDSA44}
+	require_NoError(t, s.ReloadOptions(opts))
+	require_Equal(t, s.getOpts().MaxConnectLine, MAX_CONNECT_LINE_SIZE)
+
+	// And removing them lowers it again.
+	opts = s.getOpts().Clone()
+	opts.AllowedAlgorithms = nil
+	require_NoError(t, s.ReloadOptions(opts))
+	require_Equal(t, s.getOpts().MaxConnectLine, MAX_CONTROL_LINE_SIZE)
+
+	// An explicit value equal to the derived default is kept too.
+	opts = s.getOpts().Clone()
+	opts.MaxConnectLine = MAX_CONTROL_LINE_SIZE
+	opts.AllowedAlgorithms = []string{jwt.AlgorithmMLDSA44}
+	require_NoError(t, s.ReloadOptions(opts))
+	require_Equal(t, s.getOpts().MaxConnectLine, MAX_CONTROL_LINE_SIZE)
+
+	// An explicit value is kept.
+	opts = s.getOpts().Clone()
+	opts.MaxConnectLine = 8192
+	opts.AllowedAlgorithms = []string{jwt.AlgorithmMLDSA44}
+	require_NoError(t, s.ReloadOptions(opts))
+	require_Equal(t, s.getOpts().MaxConnectLine, 8192)
+}
+
 func TestConfigReloadFeatureFlagsLogging(t *testing.T) {
 	conf := createConfFile(t, []byte(`
 		listen: 127.0.0.1:-1
