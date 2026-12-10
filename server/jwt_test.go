@@ -2482,6 +2482,37 @@ func TestJWTSignerRecheckFailsOnAnySignerChange(t *testing.T) {
 	require_False(t, acc.signersUnchangedSince(gen))
 }
 
+func TestJWTAccountClaimsRefreshSkipsReplacedClaims(t *testing.T) {
+	s := opTrustBasicSetup()
+	defer s.Shutdown()
+	buildMemAccResolver(s)
+
+	akp, _ := nkeys.CreateAccount()
+	apub, _ := akp.PublicKey()
+	ac := jwt.NewAccountClaims(apub)
+	snapshotJWT, err := ac.Encode(oKp)
+	require_NoError(t, err)
+	addAccountToMemResolver(s, apub, snapshotJWT)
+	acc, err := s.LookupAccount(apub)
+	require_NoError(t, err)
+	snapshot, _, err := s.verifyAccountClaims(snapshotJWT)
+	require_NoError(t, err)
+
+	// A claim update lands after a reload took its snapshot.
+	ac.Exports.Add(&jwt.Export{Subject: "foo", Type: jwt.Stream})
+	newerJWT, err := ac.Encode(oKp)
+	require_NoError(t, err)
+	require_NoError(t, s.updateAccountWithClaimJWT(acc, newerJWT))
+
+	// Reapplying the snapshot must not roll the update back.
+	require_NoError(t, s.updateAccountClaimsWithRefresh(acc, snapshot, snapshotJWT, false, true))
+	acc.mu.RLock()
+	claimJWT, exports := acc.claimJWT, len(acc.exports.streams)
+	acc.mu.RUnlock()
+	require_Equal(t, claimJWT, newerJWT)
+	require_Len(t, exports, 1)
+}
+
 func TestJWTAccountImportSignerRemoved(t *testing.T) {
 	s := opTrustBasicSetup()
 	defer s.Shutdown()

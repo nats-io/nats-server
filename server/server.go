@@ -2799,7 +2799,7 @@ func (s *Server) updateAccountWithClaimJWT(acc *Account, claimJWT string) error 
 	}
 	accClaims, _, err := s.verifyAccountClaims(claimJWT)
 	if err == nil && accClaims != nil {
-		return s.updateAccountClaimsWithRefresh(acc, accClaims, claimJWT, true)
+		return s.updateAccountClaimsWithRefresh(acc, accClaims, claimJWT, true, false)
 	}
 	return err
 }
