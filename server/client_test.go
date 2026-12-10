@@ -5374,6 +5374,23 @@ func TestMaxConnectLineDefaults(t *testing.T) {
 	oAllowedPQ.AllowedAlgorithms = []string{"ML-DSA-44", "ed25519-nkey"}
 	setBaselineOptions(oAllowedPQ)
 	require_Equal(t, oAllowedPQ.MaxConnectLine, int32(MAX_CONNECT_LINE_SIZE))
+
+	// 7. A trusted proxy with a PQ key defaults max_connect_line to 64 KiB, with an Ed25519 key it doesn't.
+	for _, tc := range []struct {
+		alg      nkeys.Alg
+		expected int32
+	}{
+		{nkeys.AlgEd25519, MAX_CONTROL_LINE_SIZE},
+		{nkeys.AlgMLDSA87, MAX_CONNECT_LINE_SIZE},
+	} {
+		proxyKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, tc.alg)
+		require_NoError(t, err)
+		proxyPub, _ := proxyKP.PublicKey()
+		oProxy := DefaultOptions()
+		oProxy.Proxies = &ProxiesConfig{Trusted: []*ProxyConfig{{Key: proxyPub}}}
+		setBaselineOptions(oProxy)
+		require_Equal(t, oProxy.MaxConnectLine, tc.expected)
+	}
 }
 
 func TestMaxConnectLineEnforcementAndReload(t *testing.T) {
