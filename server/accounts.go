@@ -5236,6 +5236,7 @@ func NewDirAccResolver(path string, limit int64, syncInterval time.Duration, del
 
 	res := &DirAccResolver{store, nil, syncInterval, DEFAULT_ACCOUNT_FETCH_TIMEOUT}
 	if err := res.apply(opts...); err != nil {
+		store.Close()
 		return nil, err
 	}
 	return res, nil
@@ -5322,6 +5323,7 @@ func NewCacheDirAccResolver(path string, limit int64, ttl time.Duration, opts ..
 	}
 	res := &CacheDirAccResolver{DirAccResolver{store, nil, 0, DEFAULT_ACCOUNT_FETCH_TIMEOUT}, ttl}
 	if err := res.apply(opts...); err != nil {
+		store.Close()
 		return nil, err
 	}
 	return res, nil
