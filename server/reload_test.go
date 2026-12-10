@@ -9674,6 +9674,52 @@ func TestConfigReloadUnrelatedWhileSameSubjectOperatorIsExpired(t *testing.T) {
 	require_Equal(t, s.getOpts().MaxPayload, int32(2*1024*1024))
 }
 
+func TestConfigReloadUnchangedOperatorNeedNotBeSelfSigned(t *testing.T) {
+	signer, err := nkeys.CreateOperator()
+	require_NoError(t, err)
+	opA, err := nkeys.CreateOperator()
+	require_NoError(t, err)
+	opAPub, _ := opA.PublicKey()
+	opB, err := nkeys.CreateOperator()
+	require_NoError(t, err)
+	opBPub, _ := opB.PublicKey()
+
+	encodeOp := func(kp nkeys.KeyPair, pub, name string) (string, *jwt.OperatorClaims) {
+		t.Helper()
+		oc := jwt.NewOperatorClaims(pub)
+		oc.Name = name
+		opJWT, err := oc.Encode(kp)
+		require_NoError(t, err)
+		decoded, err := jwt.DecodeOperatorClaims(opJWT)
+		require_NoError(t, err)
+		return opJWT, decoded
+	}
+	opsFor := func(jwts ...string) *Options {
+		t.Helper()
+		o := &Options{operatorJWT: jwts}
+		for _, raw := range jwts {
+			oc, err := jwt.DecodeOperatorClaims(raw)
+			require_NoError(t, err)
+			o.TrustedOperators = append(o.TrustedOperators, oc)
+		}
+		return o
+	}
+
+	opAJWT, ocA := encodeOp(signer, opAPub, "OP-A")
+	require_False(t, ocA.IsSelfSigned())
+	opBJWT, _ := encodeOp(opB, opBPub, "OP-B")
+	opB2JWT, _ := encodeOp(opB, opBPub, "OP-B2")
+
+	// Renaming OP-B while OP-A is unchanged.
+	require_NoError(t, validateTrustedOperatorsReload(opsFor(opAJWT, opBJWT), opsFor(opAJWT, opB2JWT)))
+
+	// A changed operator must still be self-signed.
+	opA2JWT, _ := encodeOp(signer, opAPub, "OP-A2")
+	err = validateTrustedOperatorsReload(opsFor(opAJWT, opBJWT), opsFor(opA2JWT, opBJWT))
+	require_Error(t, err)
+	require_Contains(t, err.Error(), "must be self-signed")
+}
+
 func TestCheckReloadExpiredOperator(t *testing.T) {
 	dir := t.TempDir()
 	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
