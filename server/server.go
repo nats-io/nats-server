@@ -773,9 +773,8 @@ func NewServer(opts *Options) (*Server, error) {
 	pub, _ := kp.ID()
 
 	// Maintain a classical Ed25519 server keypair strictly for backwards-compatible
-	// auth-callout request signing, and a PQ ML-DSA server keypair so servers that
-	// start classical and SIGHUP-rotate to a PQ operator can immediately sign PQ
-	// auth-callout requests without restarting.
+	// auth-callout request signing, and a PQ ML-DSA server keypair so a classical
+	// server can sign PQ auth-callout requests, e.g. for an ML-DSA config-mode issuer.
 	legacyKP, legacyPub := kp, pub
 	if kp.Algorithm() != nkeys.AlgEd25519 {
 		legacyKP, _ = nkeys.CreatePairWithAlg(nkeys.PrefixByteServer, nkeys.AlgEd25519)
