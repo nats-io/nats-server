@@ -18,6 +18,8 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -239,7 +241,9 @@ func firstBlockingValidationIssue(vr *jwt.ValidationResults, includeTimeChecks b
 	return nil
 }
 
-func validateTrustedOperatorsWithTimeCheck(o *Options, checkTime bool) error {
+// validateTrustedOperatorsWithTimeCheck validates the trusted operators.
+// An operator unchanged from activeOps is not rejected for its expiry or not-before time.
+func validateTrustedOperatorsWithTimeCheck(o *Options, activeOps []*jwt.OperatorClaims) error {
 	if len(o.TrustedOperators) == 0 {
 		// if we have no operator, default sentinel shouldn't be set
 		if o.DefaultSentinel != _EMPTY_ {
@@ -331,7 +335,10 @@ func validateTrustedOperatorsWithTimeCheck(o *Options, checkTime bool) error {
 		opCopy.OperatorServiceURLs = nil
 		vr := jwt.CreateValidationResults()
 		opCopy.Validate(vr)
-		if issue := firstBlockingValidationIssue(vr, checkTime); issue != nil {
+		unchanged := slices.ContainsFunc(activeOps, func(active *jwt.OperatorClaims) bool {
+			return reflect.DeepEqual(active, opc)
+		})
+		if issue := firstBlockingValidationIssue(vr, !unchanged); issue != nil {
 			return fmt.Errorf("operator %s is not valid: %v", opc.Subject, issue)
 		}
 		if _, ok := allowedKeyAlgs[nkeys.Algorithm(opc.Issuer)]; !ok {

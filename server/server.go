@@ -1253,10 +1253,12 @@ func validatePinnedCerts(pinned PinnedCertSet) error {
 }
 
 func validateOptions(o *Options) error {
-	return validateOptionsWithOperatorTimeCheck(o, true)
+	return validateOptionsWithOperatorTimeCheck(o, nil)
 }
 
-func validateOptionsWithOperatorTimeCheck(o *Options, checkOperatorTime bool) error {
+// validateOptionsWithOperatorTimeCheck validates the options like validateOptions,
+// but an operator unchanged from activeOps may be expired or not yet valid.
+func validateOptionsWithOperatorTimeCheck(o *Options, activeOps []*jwt.OperatorClaims) error {
 	if o.LameDuckDuration > 0 && o.LameDuckGracePeriod >= o.LameDuckDuration {
 		return fmt.Errorf("lame duck grace period (%v) should be strictly lower than lame duck duration (%v)",
 			o.LameDuckGracePeriod, o.LameDuckDuration)
@@ -1272,7 +1274,7 @@ func validateOptionsWithOperatorTimeCheck(o *Options, checkOperatorTime bool) er
 		return err
 	}
 	// Check that the trust configuration is correct.
-	if err := validateTrustedOperatorsWithTimeCheck(o, checkOperatorTime); err != nil {
+	if err := validateTrustedOperatorsWithTimeCheck(o, activeOps); err != nil {
 		return err
 	}
 	// Check on leaf nodes which will require a system

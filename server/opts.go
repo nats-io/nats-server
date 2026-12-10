@@ -6748,7 +6748,12 @@ func ConfigureOptions(fs *flag.FlagSet, args []string, printVersion, printHelp, 
 	if opts.CheckConfig {
 		copts := opts.Clone()
 		setBaselineOptions(copts)
-		if err = validateOptionsWithOperatorTimeCheck(copts, opts.CheckReloadTo == _EMPTY_); err != nil {
+		// When checking a reload, these are the options of a server that's already running.
+		var activeOps []*jwt.OperatorClaims
+		if opts.CheckReloadTo != _EMPTY_ {
+			activeOps = copts.TrustedOperators
+		}
+		if err = validateOptionsWithOperatorTimeCheck(copts, activeOps); err != nil {
 			return nil, err
 		}
 		// Check whether a server running with these options can reload the config file.

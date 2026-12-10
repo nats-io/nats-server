@@ -2103,7 +2103,7 @@ func prepareReloadOptions(curOpts, newOpts *Options) *Options {
 // Both options are changed by the check and should not be re-used.
 func CheckReload(curOpts, newOpts *Options) error {
 	setBaselineOptions(curOpts)
-	if err := validateOptionsWithOperatorTimeCheck(curOpts, false); err != nil {
+	if err := validateOptionsWithOperatorTimeCheck(curOpts, curOpts.TrustedOperators); err != nil {
 		return err
 	}
 	return checkReload(curOpts, newOpts)
@@ -2194,57 +2194,15 @@ func checkReloadOptions(s *Server, curOpts, newOpts *Options) ([]option, error) 
 	// effects of calling validateOptions(), in that some default values
 	// may be set, etc... but that should be ok since the current options
 	// went through the same process on startup/previous reload.
-	// Allow unrelated reloads (e.g. TLS cert rotation) to proceed when the
-	// trusted operators themselves are unchanged, even if an operator is expired.
-	checkOperatorTime := true
-	if curOpts != nil && len(curOpts.TrustedOperators) > 0 && sameTrustedOperators(curOpts.TrustedOperators, newOpts.TrustedOperators) {
-		checkOperatorTime = false
-	}
-	if err := validateOptionsWithOperatorTimeCheck(newOpts, checkOperatorTime); err != nil {
+	// Allow unrelated reloads (e.g. TLS cert rotation), and renewing one operator,
+	// while an unchanged operator is expired.
+	if err := validateOptionsWithOperatorTimeCheck(newOpts, curOpts.TrustedOperators); err != nil {
 		return nil, err
 	}
 	if err := validateResolverPreloadsForOpts(newOpts); err != nil {
 		return nil, err
 	}
 	return diffOptions(s, curOpts, newOpts)
-}
-
-// sameTrustedOperators reports whether a and b contain the same operator claims
-// regardless of slice order, without mutating either slice (imposeOrder sorts
-// TrustedOperators in place during diffOptions).
-func sameTrustedOperators(a, b []*jwt.OperatorClaims) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	if len(a) == 0 {
-		return true
-	}
-	sa := append([]*jwt.OperatorClaims(nil), a...)
-	sb := append([]*jwt.OperatorClaims(nil), b...)
-	cmpOp := func(x, y *jwt.OperatorClaims) int {
-		if x == nil || y == nil {
-			if x == y {
-				return 0
-			}
-			if x == nil {
-				return -1
-			}
-			return 1
-		}
-		if c := cmp.Compare(x.Issuer, y.Issuer); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(x.Subject, y.Subject); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(x.IssuedAt, y.IssuedAt); c != 0 {
-			return c
-		}
-		return cmp.Compare(x.ID, y.ID)
-	}
-	slices.SortFunc(sa, cmpOp)
-	slices.SortFunc(sb, cmpOp)
-	return reflect.DeepEqual(sa, sb)
 }
 
 // For the purpose of comparing, impose a order on slice data types where order does not matter

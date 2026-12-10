@@ -9534,6 +9534,146 @@ func TestReloadTrustedOperatorUpdatesVarzAndAllowsUnrelatedReloadWhenExpired(t *
 	require_Equal(t, v.TrustedOperatorsClaim[0].Name, "OP-RENEWED")
 }
 
+func TestConfigReloadRenewOperatorWhileAnotherIsExpired(t *testing.T) {
+	opA, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opAPub, _ := opA.PublicKey()
+	opB, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opBPub, _ := opB.PublicKey()
+	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	sysPub, _ := sysKP.PublicKey()
+
+	exp := time.Now().Add(2 * time.Second).Unix()
+	encodeOp := func(kp nkeys.KeyPair, pub, name string, expires int64) string {
+		t.Helper()
+		oc := jwt.NewOperatorClaims(pub)
+		oc.Name = name
+		oc.SystemAccount = sysPub
+		oc.Expires = expires
+		opJWT, err := oc.Encode(kp)
+		require_NoError(t, err)
+		return opJWT
+	}
+	opAJWT := encodeOp(opA, opAPub, "OP-A", exp)
+	opBJWT := encodeOp(opB, opBPub, "OP-B", exp)
+
+	sysJWT, err := jwt.NewAccountClaims(sysPub).Encode(opA)
+	require_NoError(t, err)
+	accAKP, err := nkeys.CreateAccount()
+	require_NoError(t, err)
+	accAPub, _ := accAKP.PublicKey()
+	accAJWT, err := jwt.NewAccountClaims(accAPub).Encode(opA)
+	require_NoError(t, err)
+	accBKP, err := nkeys.CreateAccount()
+	require_NoError(t, err)
+	accBPub, _ := accBKP.PublicKey()
+	accBJWT, err := jwt.NewAccountClaims(accBPub).Encode(opB)
+	require_NoError(t, err)
+
+	render := func(opBJWT string) []byte {
+		return fmt.Appendf(nil, `
+			listen: 127.0.0.1:-1
+			operators: [%q, %q]
+			system_account: %q
+			resolver: MEMORY
+			resolver_preload: {
+				%s: %q
+				%s: %q
+				%s: %q
+			}
+		`, opAJWT, opBJWT, sysPub, sysPub, sysJWT, accAPub, accAJWT, accBPub, accBJWT)
+	}
+
+	conf := createConfFile(t, render(opBJWT))
+	defer removeFile(t, conf)
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	ncA := natsConnect(t, s.ClientURL(), createUserCreds(t, s, accAKP), nats.NoReconnect())
+	defer ncA.Close()
+	ncB := natsConnect(t, s.ClientURL(), createUserCreds(t, s, accBKP), nats.NoReconnect())
+	defer ncB.Close()
+
+	for time.Now().Unix() <= exp {
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	// Replacing OP-B by another expired JWT is rejected.
+	changeCurrentConfigContentWithNewContent(t, conf, render(encodeOp(opB, opBPub, "OP-B2", exp)))
+	err = s.Reload()
+	require_Error(t, err)
+	require_Contains(t, err.Error(), fmt.Sprintf("operator %s is not valid", canonicalKeyID(opBPub)), "expired")
+
+	// Renewing OP-B succeeds while the unchanged OP-A stays expired, also on later reloads.
+	changeCurrentConfigContentWithNewContent(t, conf, render(encodeOp(opB, opBPub, "OP-B", 0)))
+	require_NoError(t, s.Reload())
+	require_NoError(t, s.Reload())
+
+	// Existing connections under both operators survive.
+	require_NoError(t, ncA.Flush())
+	require_NoError(t, ncB.Flush())
+
+	// New logins work under the renewed OP-B, but not under the expired OP-A.
+	nc, err := nats.Connect(s.ClientURL(), createUserCreds(t, s, accBKP))
+	require_NoError(t, err)
+	nc.Close()
+	_, err = nats.Connect(s.ClientURL(), createUserCreds(t, s, accAKP))
+	require_True(t, errors.Is(err, nats.ErrAuthorization))
+}
+
+func TestConfigReloadUnrelatedWhileSameSubjectOperatorIsExpired(t *testing.T) {
+	opKP, err := nkeys.CreateOperator()
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+	sysKP, err := nkeys.CreateAccount()
+	require_NoError(t, err)
+	sysPub, _ := sysKP.PublicKey()
+
+	encodeOp := func(name string, expires int64) string {
+		t.Helper()
+		oc := jwt.NewOperatorClaims(opPub)
+		oc.Name = name
+		oc.SystemAccount = sysPub
+		oc.Expires = expires
+		opJWT, err := oc.Encode(opKP)
+		require_NoError(t, err)
+		return opJWT
+	}
+	exp := time.Now().Add(2 * time.Second).Unix()
+	opJWT := encodeOp("OP", 0)
+	opExpJWT := encodeOp("OP-EXP", exp)
+
+	sysJWT, err := jwt.NewAccountClaims(sysPub).Encode(opKP)
+	require_NoError(t, err)
+
+	render := func(maxPayload int) []byte {
+		return fmt.Appendf(nil, `
+			listen: 127.0.0.1:-1
+			max_payload: %d
+			operators: [%q, %q]
+			system_account: %q
+			resolver: MEMORY
+			resolver_preload: {
+				%s: %q
+			}
+		`, maxPayload, opJWT, opExpJWT, sysPub, sysPub, sysJWT)
+	}
+
+	conf := createConfFile(t, render(1024*1024))
+	defer removeFile(t, conf)
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	// Wait until OP-EXP is expired.
+	time.Sleep(time.Until(time.Unix(exp+1, 0)))
+
+	changeCurrentConfigContentWithNewContent(t, conf, render(2*1024*1024))
+	require_NoError(t, s.Reload())
+	require_Equal(t, s.getOpts().MaxPayload, int32(2*1024*1024))
+}
+
 func TestCheckReloadExpiredOperator(t *testing.T) {
 	dir := t.TempDir()
 	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
