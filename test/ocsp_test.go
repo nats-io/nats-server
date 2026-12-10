@@ -16,8 +16,11 @@ package test
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/tls"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -4275,6 +4278,110 @@ func TestOCSPAlwaysUnauthorizedSignerDoesNotShutdown(t *testing.T) {
 	)
 	if err != nil {
 		t.Fatalf("Expected server to not shutdown, got: %v", err)
+	}
+	nc.Close()
+}
+
+func TestOCSPResponderClockAhead(t *testing.T) {
+	const (
+		caCert     = "configs/certs/ocsp/ca-cert.pem"
+		caKey      = "configs/certs/ocsp/ca-key.pem"
+		serverCert = "configs/certs/ocsp/server-cert.pem"
+		serverKey  = "configs/certs/ocsp/server-key.pem"
+	)
+	ca, err := tls.LoadX509KeyPair(caCert, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := tls.LoadX509KeyPair(serverCert, serverKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The responder's clock is ahead of ours, so ThisUpdate is in the future.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	responder := &http.Server{Handler: http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+		now := time.Now().Add(2 * time.Second)
+		resp, err := ocsp.CreateResponse(ca.Leaf, ca.Leaf, ocsp.Response{
+			Status:       ocsp.Good,
+			SerialNumber: leaf.Leaf.SerialNumber,
+			ThisUpdate:   now,
+			NextUpdate:   now.Add(time.Hour),
+		}, ca.PrivateKey.(crypto.Signer))
+		if err != nil {
+			http.Error(rw, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		rw.Header().Set("Content-Type", "application/ocsp-response")
+		rw.Write(resp)
+	})}
+	go responder.Serve(ln)
+	defer responder.Close()
+
+	opts := server.Options{}
+	opts.Host = "127.0.0.1"
+	opts.NoLog = true
+	opts.NoSigs = true
+	opts.Port = -1
+	opts.TLSCert = serverCert
+	opts.TLSKey = serverKey
+	opts.TLSCaCert = caCert
+	opts.TLSTimeout = 5
+	opts.TLSConfig, err = server.GenTLSConfig(&server.TLSConfigOpts{
+		CertFile: opts.TLSCert,
+		KeyFile:  opts.TLSKey,
+		CaFile:   opts.TLSCaCert,
+		Timeout:  opts.TLSTimeout,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// With no clock skew allowed, the response is rejected.
+	noSkew := time.Duration(0)
+	opts.OCSPConfig = &server.OCSPConfig{
+		Mode:             server.OCSPModeAlways,
+		OverrideURLs:     []string{fmt.Sprintf("http://%s", ln.Addr())},
+		AllowedClockSkew: &noSkew,
+	}
+	if _, err := server.NewServer(&opts); err == nil || !strings.Contains(err.Error(), "allowed clock skew 0s") {
+		t.Fatalf("Expected ThisUpdate error, got: %v", err)
+	}
+
+	// The default allows it. The failed NewServer turned Port -1 into 0;
+	// reset it, or this one would take the default port.
+	opts.OCSPConfig.AllowedClockSkew = nil
+	opts.Port = -1
+	srv, err := server.NewServer(&opts)
+	if err != nil {
+		t.Fatalf("Expected server to accept the OCSP response, got: %v", err)
+	}
+	srv.Start()
+	defer srv.Shutdown()
+	if !srv.ReadyForConnections(5 * time.Second) {
+		t.Fatal("Server not ready")
+	}
+
+	nc, err := nats.Connect(fmt.Sprintf("tls://localhost:%d", opts.Port),
+		nats.Secure(&tls.Config{
+			VerifyConnection: func(s tls.ConnectionState) error {
+				resp, err := GetOCSPStatus(s)
+				if err != nil {
+					return err
+				}
+				if resp.Status != ocsp.Good {
+					return fmt.Errorf("invalid staple")
+				}
+				return nil
+			},
+		}),
+		nats.RootCAs(caCert),
+		nats.ErrorHandler(noOpErrHandler),
+	)
+	if err != nil {
+		t.Fatal(err)
 	}
 	nc.Close()
 }

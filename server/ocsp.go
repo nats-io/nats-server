@@ -41,6 +41,7 @@ const (
 	defaultOCSPStoreDir      = "ocsp"
 	defaultOCSPCheckInterval = 24 * time.Hour
 	minOCSPCheckInterval     = 2 * time.Minute
+	maxOCSPAllowedClockSkew  = 5 * time.Minute
 )
 
 type OCSPMode uint8
@@ -103,7 +104,7 @@ func (oc *OCSPMonitor) getStatus() ([]byte, *ocsp.Response, error) {
 	raw, resp := oc.getCacheStatus()
 	if len(raw) > 0 && resp != nil {
 		// Check if the OCSP is still valid.
-		if err := validOCSPResponse(resp); err == nil {
+		if err := validOCSPResponse(resp, oc.srv.ocspAllowedClockSkew()); err == nil {
 			return raw, resp, nil
 		}
 	}
@@ -165,7 +166,7 @@ func (oc *OCSPMonitor) parseStatus(raw []byte) (*ocsp.Response, error) {
 	if !certidp.ValidDelegationCheck(oc.Issuer, resp) {
 		return nil, errors.New("OCSP response signer missing authorization by CA to act as OCSP signer")
 	}
-	if err := validOCSPResponse(resp); err != nil {
+	if err := validOCSPResponse(resp, oc.srv.ocspAllowedClockSkew()); err != nil {
 		return nil, err
 	}
 	return resp, nil
@@ -523,8 +524,8 @@ func (srv *Server) NewOCSPMonitor(config *tlsConfigKind) (*tls.Config, *OCSPMoni
 					return fmt.Errorf("OCSP staple's signer missing authorization by CA to act as OCSP signer")
 				}
 
-				// Check that the OCSP response is effective, take defaults for clockskew and default validity
-				peerOpts := certidp.OCSPPeerConfig{ClockSkew: -1, TTLUnsetNextUpdate: -1}
+				// Check that the OCSP response is effective, take our clockskew and the default validity
+				peerOpts := certidp.OCSPPeerConfig{ClockSkew: srv.ocspAllowedClockSkew().Seconds(), TTLUnsetNextUpdate: -1}
 				sLog := certidp.Log{Debugf: srv.Debugf}
 				if !certidp.OCSPResponseCurrent(resp, &peerOpts, &sLog) {
 					return fmt.Errorf("OCSP staple from %s peer not current", kind)
@@ -984,17 +985,28 @@ func ocspStatusString(n int) string {
 	}
 }
 
-func validOCSPResponse(r *ocsp.Response) error {
+func validOCSPResponse(r *ocsp.Response, skew time.Duration) error {
 	// Time validation not handled by ParseResponse.
 	// https://tools.ietf.org/html/rfc6960#section-4.2.2.1
-	if !r.NextUpdate.IsZero() && r.NextUpdate.Before(time.Now()) {
+	now := time.Now()
+	if !r.NextUpdate.IsZero() && r.NextUpdate.Before(now) {
 		t := r.NextUpdate.Format(time.RFC3339Nano)
-		return fmt.Errorf("invalid ocsp NextUpdate, is past time: %s", t)
+		return fmt.Errorf("invalid ocsp NextUpdate, is past time: %s (now %s)", t, now.UTC().Format(time.RFC3339Nano))
 	}
-	if r.ThisUpdate.After(time.Now()) {
+	// Allow for the OCSP responder's clock being ahead of ours.
+	if r.ThisUpdate.After(now.Add(skew)) {
 		t := r.ThisUpdate.Format(time.RFC3339Nano)
-		return fmt.Errorf("invalid ocsp ThisUpdate, is future time: %s", t)
+		return fmt.Errorf("invalid ocsp ThisUpdate, is future time: %s (now %s, allowed clock skew %v)", t, now.UTC().Format(time.RFC3339Nano), skew)
 	}
 
 	return nil
+}
+
+// ocspAllowedClockSkew returns the clock difference allowed when checking
+// OCSP responses, from the ocsp config or the default.
+func (s *Server) ocspAllowedClockSkew() time.Duration {
+	if oc := s.getOpts().OCSPConfig; oc != nil && oc.AllowedClockSkew != nil {
+		return *oc.AllowedClockSkew
+	}
+	return certidp.DefaultAllowedClockSkew
 }
