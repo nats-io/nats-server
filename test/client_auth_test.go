@@ -180,6 +180,9 @@ func TestProxyKeyVerification(t *testing.T) {
 	}{
 		{"ed25519", nkeys.AlgEd25519},
 		{"mldsa44", nkeys.AlgMLDSA44},
+		// Their signatures only fit the CONNECT with the larger max_connect_line default.
+		{"mldsa65", nkeys.AlgMLDSA65},
+		{"mldsa87", nkeys.AlgMLDSA87},
 	} {
 		t.Run(alg.name, func(t *testing.T) {
 			testProxyKeyVerification(t, alg.alg)
