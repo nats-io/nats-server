@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -241,6 +242,8 @@ type ServerID struct {
 	Name string `json:"name"`
 	Host string `json:"host"`
 	ID   string `json:"id"`
+	// AltIDs are the other server IDs that sign auth callout requests, which address this server too.
+	AltIDs []string `json:"alt_ids,omitempty"`
 }
 
 // Type for our server capabilities.
@@ -2330,6 +2333,12 @@ func (s *Server) idzReq(sub *subscription, c *client, _ *Account, subject, reply
 		Name: s.info.Name,
 		Host: s.info.Host,
 		ID:   s.info.ID,
+	}
+	if s.sys != nil {
+		for altID := range s.sys.altServerIDs {
+			id.AltIDs = append(id.AltIDs, altID)
+		}
+		slices.Sort(id.AltIDs)
 	}
 	s.sendInternalMsg(reply, _EMPTY_, nil, &id)
 }
