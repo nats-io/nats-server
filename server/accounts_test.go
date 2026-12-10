@@ -4961,3 +4961,48 @@ func TestAccountUserPermissionsAccountFunctionsNotResolved(t *testing.T) {
 	require_False(t, c.perms.sub.deny.HasInterest("deny."+hash+".x"))
 	require_True(t, c.perms.sub.deny.HasInterest("deny.{{account-hash()}}.x"))
 }
+
+func TestAccountImportQueueSubUnsubscribeClosesShadowSubs(t *testing.T) {
+	conf := createConfFile(t, []byte(`
+		listen: 127.0.0.1:-1
+		accounts {
+			A { users: [{user: a, password: a}], exports: [{stream: "out.>"}] }
+			B { users: [{user: b, password: b}], imports: [{stream: {account: A, subject: "out.>"}}] }
+		}
+	`))
+	s, opts := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	nc := natsConnect(t, fmt.Sprintf("nats://b:b@%s:%d", opts.Host, opts.Port))
+	defer nc.Close()
+
+	sub, err := nc.QueueSubscribeSync("out.x", "g")
+	require_NoError(t, err)
+	require_NoError(t, nc.Flush())
+
+	accA, err := s.lookupAccount("A")
+	require_NoError(t, err)
+
+	shadows := func() []*subscription {
+		r := accA.sl.Match("out.x")
+		var subs []*subscription
+		for _, qsubs := range r.qsubs {
+			subs = append(subs, qsubs...)
+		}
+		return subs
+	}
+	stale := shadows()
+	require_Len(t, len(stale), 1)
+	require_False(t, stale[0].isClosed())
+
+	require_NoError(t, sub.Unsubscribe())
+	require_NoError(t, nc.Flush())
+
+	checkFor(t, time.Second, 10*time.Millisecond, func() error {
+		if n := len(shadows()); n != 0 {
+			return fmt.Errorf("expected no shadow subscription, got %d", n)
+		}
+		return nil
+	})
+	require_True(t, stale[0].isClosed())
+}
