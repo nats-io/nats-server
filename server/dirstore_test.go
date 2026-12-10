@@ -1509,3 +1509,65 @@ func TestDirStoreMergeVerifiesDeleteTombstone(t *testing.T) {
 	require_NoError(t, err)
 	require_True(t, fi.ModTime().Before(time.Now().Add(-30*time.Minute)))
 }
+
+func TestDirStoreSaveUpdateRefusesOlderJWT(t *testing.T) {
+	dir := t.TempDir()
+	dirStore, err := NewExpiringDirJWTStore(dir, false, false, NoDelete, time.Millisecond*50, 5, true, 0, nil)
+	require_NoError(t, err)
+	defer dirStore.Close()
+	var changed int
+	dirStore.changed = func(string) { changed++ }
+
+	accountKey, err := nkeys.CreateAccount()
+	require_NoError(t, err)
+	pubKey, err := accountKey.PublicKey()
+	require_NoError(t, err)
+
+	account := jwt.NewAccountClaims(pubKey)
+	account.Name = "old"
+	olderJWT, err := account.Encode(accountKey)
+	require_NoError(t, err)
+	for time.Now().Unix() <= account.IssuedAt {
+		time.Sleep(50 * time.Millisecond)
+	}
+	account.Name = "new"
+	newerJWT, err := account.Encode(accountKey)
+	require_NoError(t, err)
+	// Same issue time as newerJWT, with other content.
+	account.Name = "new-too"
+	sameTimeJWT, err := account.Encode(accountKey)
+	require_NoError(t, err)
+	if account.IssuedAt != decodeUnverified(newerJWT).IssuedAt {
+		t.Skip("the clock moved to the next second between two encodes")
+	}
+
+	loaded := func(expected string) {
+		t.Helper()
+		fromStore, err := dirStore.LoadAcc(pubKey)
+		require_NoError(t, err)
+		require_Equal(t, expected, fromStore)
+	}
+
+	// The first JWT, and then a newer one, are stored.
+	require_NoError(t, dirStore.saveUpdate(pubKey, olderJWT))
+	loaded(olderJWT)
+	require_NoError(t, dirStore.saveUpdate(pubKey, newerJWT))
+	loaded(newerJWT)
+	require_Equal(t, changed, 2)
+
+	// An older JWT is refused, with an error.
+	err = dirStore.saveUpdate(pubKey, olderJWT)
+	require_Error(t, err, errJWTOlderThanStored)
+	loaded(newerJWT)
+	require_Equal(t, changed, 2)
+
+	// A JWT with the same issue time is stored. There is no order between the two.
+	require_NoError(t, dirStore.saveUpdate(pubKey, sameTimeJWT))
+	loaded(sameTimeJWT)
+	require_NoError(t, dirStore.saveUpdate(pubKey, newerJWT))
+	loaded(newerJWT)
+
+	// A sync does not return an error for an older JWT.
+	require_NoError(t, dirStore.saveIfNewer(pubKey, olderJWT))
+	loaded(newerJWT)
+}

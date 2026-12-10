@@ -45,6 +45,9 @@ const (
 // Returned if a delete is ignored, since the JWT was re-issued after it.
 var errJWTReissued = errors.New("jwt was re-issued after the delete")
 
+// Returned for a claims update with a JWT that was issued before the stored one.
+var errJWTOlderThanStored = errors.New("jwt is older than the stored jwt, it must be re-issued")
+
 // validatePathExists checks that the provided path exists and is a dir if requested
 func validatePathExists(path string, dir bool) (string, error) {
 	if path == _EMPTY_ {
@@ -718,6 +721,24 @@ func (store *DirJWTStore) readFile(path string) ([]byte, error) {
 // Assumes the lock is NOT held, and only updates if the jwt is new, or the one on disk is older
 // When changed, invokes jwt changed callback
 func (store *DirJWTStore) saveIfNewer(publicKey string, theJWT string) error {
+	return store.saveUnlessOlder(publicKey, theJWT, false)
+}
+
+// saveUpdate stores a JWT from a claims update request. It refuses a JWT that
+// was issued before the stored one. Without this check, a claims update with
+// an old JWT of the account brings back the signing keys that the account had
+// then, and drops the revocations that it got later.
+// Assumes the lock is NOT held. When changed, invokes jwt changed callback
+func (store *DirJWTStore) saveUpdate(publicKey string, theJWT string) error {
+	return store.saveUnlessOlder(publicKey, theJWT, true)
+}
+
+// saveUnlessOlder stores theJWT unless the JWT on disk is newer and still valid.
+// A sync (update false) keeps the JWT on disk without an error, and a JWT with
+// the same issue time wins by its content, so that all servers keep the same
+// one. A claims update (update true) returns an error if the JWT on disk was
+// issued later or was deleted, and always takes a JWT with the same issue time.
+func (store *DirJWTStore) saveUnlessOlder(publicKey string, theJWT string, update bool) error {
 	if store.readonly {
 		return fmt.Errorf("store is read-only")
 	}
@@ -751,7 +772,8 @@ func (store *DirJWTStore) saveIfNewer(publicKey string, theJWT string) error {
 			store.Unlock()
 			return err
 		}
-		if string(existing) == theJWT {
+		// A claims update with the JWT on disk still runs the changed callback.
+		if !update && string(existing) == theJWT {
 			store.Unlock()
 			return nil
 		}
@@ -772,12 +794,16 @@ func (store *DirJWTStore) saveIfNewer(publicKey string, theJWT string) error {
 				return fmt.Errorf("subject of existing and new jwt do not match")
 			}
 			existingWins := existingJWT.IssuedAt > newJWT.IssuedAt ||
-				(existingJWT.IssuedAt == newJWT.IssuedAt && string(existing) >= theJWT)
+				(!update && existingJWT.IssuedAt == newJWT.IssuedAt && string(existing) >= theJWT)
 			if existingWins {
+				var olderErr error
+				if update {
+					olderErr = errJWTOlderThanStored
+				}
 				verifyFn := store.verify
 				if verifyFn == nil {
 					store.Unlock()
-					return nil
+					return olderErr
 				}
 				if verifiedUntrusted == nil || !bytes.Equal(verifiedUntrusted, existing) {
 					// Verify outside store.Lock() to preserve lock ordering
@@ -785,7 +811,7 @@ func (store *DirJWTStore) saveIfNewer(publicKey string, theJWT string) error {
 					store.Unlock()
 					_, verr := verifyFn(string(existing))
 					if verr == nil {
-						return nil
+						return olderErr
 					}
 					verifiedUntrusted = existing
 					store.Lock()
@@ -800,6 +826,9 @@ func (store *DirJWTStore) saveIfNewer(publicKey string, theJWT string) error {
 	// Don't bring back an account that was deleted after this JWT was issued.
 	if deleted, err := store.isDeleted(path, incomingAC.IssuedAt); err != nil || deleted {
 		store.Unlock()
+		if err == nil && update {
+			err = fmt.Errorf("jwt was deleted, it must be re-issued")
+		}
 		return err
 	}
 	cb := store.changed
