@@ -863,19 +863,26 @@ func (s *Server) revalidateAllCrossAccountImports() {
 	// Collect unique exporter accounts first, then acquire each exporter's cmu
 	// outside s.mu (matching locksordering.txt: Account.cmu -> Server -> Account.mu)
 	// so revalidation never observes an exporter's exports map mid-rebuild.
-	exporters := map[*Account]struct{}{}
+	// Map each exporter to its importers, so only those are visited below.
+	exporters := map[*Account]map[*Account]struct{}{}
+	addImporter := func(expAcc, acc *Account) {
+		if exporters[expAcc] == nil {
+			exporters[expAcc] = map[*Account]struct{}{}
+		}
+		exporters[expAcc][acc] = struct{}{}
+	}
 	s.accounts.Range(func(_, v any) bool {
 		acc := v.(*Account)
 		acc.mu.RLock()
 		for im := range acc.allStreamImports() {
 			if im != nil && im.acc != nil && im.acc != acc {
-				exporters[im.acc] = struct{}{}
+				addImporter(im.acc, acc)
 			}
 		}
 		for _, sis := range acc.imports.services {
 			for _, si := range sis {
 				if si != nil && si.acc != nil && si.acc != acc {
-					exporters[si.acc] = struct{}{}
+					addImporter(si.acc, acc)
 				}
 			}
 		}
@@ -886,15 +893,11 @@ func (s *Server) revalidateAllCrossAccountImports() {
 	clients := map[*client]struct{}{}
 	awcsti := map[string]struct{}{}
 
-	for expAcc := range exporters {
+	for expAcc, importers := range exporters {
 		expAcc.cmu.Lock()
 		expAllowed := s.isAccountAllowedByPolicy(expAcc)
 		s.mu.Lock()
-		s.accounts.Range(func(_, v any) bool {
-			acc := v.(*Account)
-			if acc == expAcc {
-				return true
-			}
+		for acc := range importers {
 			acc.mu.Lock()
 			for im := range acc.allStreamImports() {
 				if im != nil && im.acc == expAcc {
@@ -927,8 +930,7 @@ func (s *Server) revalidateAllCrossAccountImports() {
 				}
 			}
 			acc.mu.Unlock()
-			return true
-		})
+		}
 		s.mu.Unlock()
 		expAcc.cmu.Unlock()
 	}
