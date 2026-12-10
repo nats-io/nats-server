@@ -16,6 +16,7 @@ package server
 import (
 	"bufio"
 	"bytes"
+	"crypto/fips140"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -25,6 +26,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -559,7 +561,7 @@ func TestAuthCalloutMQTTJwtPassedInConnectOptions(t *testing.T) {
 		}
 	`, storeDir)
 
-	ukp, err := nkeys.CreateUser()
+	ukp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	upub, err := ukp.PublicKey()
 	require_NoError(t, err)
@@ -1253,7 +1255,7 @@ func TestAuthCalloutVerifiedUserCalloutsWithSig(t *testing.T) {
 // For creating the authorized users in operator mode.
 func createAuthServiceUser(t *testing.T, accKp nkeys.KeyPair) (pub, creds string) {
 	t.Helper()
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, accKp.Algorithm())
 	seed, _ := ukp.Seed()
 	upub, _ := ukp.PublicKey()
 	uclaim := newJWTTestUserClaims()
@@ -1277,7 +1279,7 @@ func createBasicAccountLeaf(t *testing.T, accKp nkeys.KeyPair) (creds string) {
 
 func createBasicAccountBearer(t *testing.T, accKp nkeys.KeyPair) string {
 	t.Helper()
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, accKp.Algorithm())
 	upub, _ := ukp.PublicKey()
 	uclaim := newJWTTestUserClaims()
 	uclaim.Name = "default_sentinel"
@@ -1297,7 +1299,7 @@ func createBasicAccountBearer(t *testing.T, accKp nkeys.KeyPair) string {
 
 func createBasicAccount(t *testing.T, name string, accKp nkeys.KeyPair, addDeny bool) (creds string) {
 	t.Helper()
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, accKp.Algorithm())
 	seed, _ := ukp.Seed()
 	upub, _ := ukp.PublicKey()
 	uclaim := newJWTTestUserClaims()
@@ -1318,7 +1320,7 @@ func createBasicAccount(t *testing.T, name string, accKp nkeys.KeyPair, addDeny 
 
 func createScopedUser(t *testing.T, accKp nkeys.KeyPair, sk nkeys.KeyPair) (creds string) {
 	t.Helper()
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, sk.Algorithm())
 	seed, _ := ukp.Seed()
 	upub, _ := ukp.PublicKey()
 	uclaim := newJWTTestUserClaims()
@@ -2092,6 +2094,7 @@ func TestAuthCalloutEncryptionUnavailable(t *testing.T) {
 			opts := &Options{}
 			if operator {
 				s.trustedKeys = []string{ojwt}
+				s.operatorMode.Store(true)
 				acc.extAuth = &jwt.ExternalAuthorization{XKey: curvePublic}
 			} else {
 				opts.AuthCallout = &AuthCallout{XKey: curvePublic}
@@ -2712,7 +2715,7 @@ func TestAuthCalloutOperatorModeAuthUserNkeyInjectionDoesNotSkipCallout(t *testi
 	defer ac.Cleanup()
 
 	// An ordinary user in the AUTH account, which must go through the callout.
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 	upubOrdinary, _ := ukp.PublicKey()
 	uclaim := newJWTTestUserClaims()
 	uclaim.Name = "ordinary"
@@ -3152,7 +3155,7 @@ func TestAuthCalloutBadUser(t *testing.T) {
 
 	handler := func(m *nats.Msg) {
 		_, si, _, _, _ := decodeAuthRequest(t, m.Data)
-		kp, err := nkeys.CreateUser()
+		kp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 		require_NoError(t, err)
 		upk, err := kp.PublicKey()
 		require_NoError(t, err)
@@ -4433,7 +4436,7 @@ func TestAuthCalloutLeafNodeOperatorModeMismatchedCreds(t *testing.T) {
 	ukp1, _ := nkeys.CreateUser()
 	seed1, _ := ukp1.Seed()
 
-	ukp2, _ := nkeys.CreateUser()
+	ukp2, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, ckp.Algorithm())
 	upub2, _ := ukp2.PublicKey()
 
 	// Create JWT for user2 but pair with seed from user1.
@@ -5273,4 +5276,825 @@ func (lingerDialer) Dial(network, address string) (net.Conn, error) {
 		tc.SetLinger(0)
 	}
 	return c, nil
+}
+
+func TestAuthCalloutPQDualXKeyAndCutover(t *testing.T) {
+	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPQPub, _ := opPQ.PublicKey()
+	sysKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	sysPub, _ := sysKP.PublicKey()
+	sysID, _ := sysKP.ID()
+	oc := jwt.NewOperatorClaims(opPQPub)
+	oc.Name = "OP-CALLOUT"
+	oc.SystemAccount = sysID
+	_, err = oc.Encode(opPQ)
+	require_NoError(t, err)
+	sysAC := jwt.NewAccountClaims(sysPub)
+	sysAC.Name = "SYS"
+	sysJWT, err := sysAC.Encode(opPQ)
+	require_NoError(t, err)
+
+	// Migrated callout account: immutable sub = A_old, PQ principal = P1, A_old temporarily in SigningKeys, plus PQ SK & scoped SK.
+	accOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	accOldPub, _ := accOld.PublicKey()
+	accP1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accP1Pub, _ := accP1.PublicKey()
+	accSK, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accSKPub, _ := accSK.PublicKey()
+	accScopedSK, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accScopedSKPub, _ := accScopedSK.PublicKey()
+
+	// Auth service users: one classical Ed25519 + one PQ ML-DSA-44.
+	svcEd, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	svcEdPub, _ := svcEd.PublicKey()
+	svcEdSeed, _ := svcEd.Seed()
+	svcPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	svcPQPub, _ := svcPQ.PublicKey()
+	svcPQID, _ := svcPQ.ID()
+	svcPQSeed, _ := svcPQ.Seed()
+
+	// Sentinel user for unauthenticated clients to trigger callout.
+	sentKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	sentPub, _ := sentKP.PublicKey()
+	sentUC := jwt.NewUserClaims(sentPub)
+	sentUC.BearerToken = true
+	sentUC.IssuerAccount = accOldPub
+	sentJWT, err := sentUC.Encode(accSK)
+	require_NoError(t, err)
+
+	xwingKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteCurve, nkeys.AlgXWingMLDSA44)
+	require_NoError(t, err)
+	xwingPub, _ := xwingKP.PublicKey()
+
+	buildAccJWT := func(authUsers []string, xkey string, strict bool) string {
+		ac := jwt.NewAccountClaims(accOldPub)
+		ac.Name = "CALLOUT"
+		ac.PublicKey = accP1Pub
+		ac.StrictSigningKeyUsage = strict
+		ac.SigningKeys.Add(accSKPub)
+		if !strict {
+			ac.SigningKeys.Add(accOldPub)
+		}
+		us := jwt.NewUserScope()
+		us.Key = accScopedSKPub
+		us.Role = "scoped"
+		ac.SigningKeys.AddScopedSigner(us)
+		ac.Authorization.AuthUsers.Add(authUsers...)
+		ac.Authorization.AllowedAccounts.Add(accOldPub)
+		ac.Authorization.XKey = xkey
+		tok, err := ac.Encode(opPQ)
+		require_NoError(t, err)
+		return tok
+	}
+
+	mr := &MemAccResolver{}
+	require_NoError(t, mr.Store(sysID, sysJWT))
+	// Phase A (rolling upgrade): mixed classical + PQ auth_users, no X-Wing XKey -> outbound stays Ed25519!
+	require_NoError(t, mr.Store(accOldPub, buildAccJWT([]string{svcEdPub, svcPQID}, "", false)))
+
+	opts := DefaultOptions()
+	opts.Port = -1
+	opts.TrustedOperators = []*jwt.OperatorClaims{oc}
+	opts.AccountResolver = mr
+	opts.DefaultSentinel = sentJWT
+	s := RunServer(opts)
+	defer s.Shutdown()
+
+	// Connect PQ auth service user.
+	svcUC := jwt.NewUserClaims(svcPQPub)
+	svcUC.IssuerAccount = accOldPub
+	svcJWT, err := svcUC.Encode(accSK)
+	require_NoError(t, err)
+	svcCreds, err := jwt.FormatUserConfigWithKey(svcJWT, svcPQSeed, accSKPub)
+	require_NoError(t, err)
+	svcCredsFile := filepath.Join(t.TempDir(), "svc.creds")
+	require_NoError(t, os.WriteFile(svcCredsFile, svcCreds, 0600))
+	_ = svcEdSeed
+
+	ncSvc, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, svcCredsFile))
+	require_NoError(t, err)
+	defer ncSvc.Close()
+
+	var (
+		mu             sync.Mutex
+		lastReqAlg     string
+		lastReqSubj    string
+		respSigner     nkeys.KeyPair = accP1
+		respIssAccount string        = accOldPub
+		useXWing       bool
+	)
+
+	_, err = ncSvc.Subscribe("$SYS.REQ.USER.AUTH", func(m *nats.Msg) {
+		mu.Lock()
+		signer := respSigner
+		issAcc := respIssAccount
+		decrypt := useXWing
+		mu.Unlock()
+
+		payload := m.Data
+		srvXKey := m.Header.Get("Nats-Server-Xkey")
+		if decrypt && srvXKey != "" {
+			var derr error
+			payload, derr = xwingKP.Open(payload, srvXKey)
+			if derr != nil {
+				t.Errorf("xwing open failed: %v", derr)
+				return
+			}
+		}
+		ut, perr := jwt.ParseUnverified(string(payload))
+		if perr != nil {
+			t.Errorf("parse req failed: %v", perr)
+			return
+		}
+		rc, derr := jwt.DecodeAuthorizationRequestClaims(string(payload))
+		if derr != nil {
+			t.Errorf("decode req failed: %v", derr)
+			return
+		}
+		mu.Lock()
+		lastReqAlg = ut.Algorithm()
+		lastReqSubj = rc.Subject
+		mu.Unlock()
+
+		uc := jwt.NewUserClaims(rc.UserNkey)
+		uc.IssuerAccount = accOldPub
+		uJWT, err := uc.Encode(accSK)
+		if err != nil {
+			t.Errorf("encode user failed: %v", err)
+			return
+		}
+		resp := jwt.NewAuthorizationResponseClaims(rc.UserNkey)
+		resp.Audience = rc.Server.ID
+		resp.IssuerAccount = issAcc
+		resp.Jwt = uJWT
+		respTok, err := resp.Encode(signer)
+		if err != nil {
+			t.Errorf("encode resp failed: %v", err)
+			return
+		}
+		out := []byte(respTok)
+		if decrypt && srvXKey != "" {
+			out, err = xwingKP.Seal(out, srvXKey)
+			if err != nil {
+				t.Errorf("xwing seal failed: %v", err)
+				return
+			}
+		}
+		_ = m.Respond(out)
+	})
+	require_NoError(t, err)
+	require_NoError(t, ncSvc.Flush())
+
+	// Phase A: outbound request is Ed25519 (subject = A_old), inbound accepts ML-DSA response signed by P1!
+	nc1, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+	require_NoError(t, err)
+	nc1.Close()
+	mu.Lock()
+	require_Equal(t, lastReqAlg, jwt.AlgorithmNkey)
+	require_Equal(t, lastReqSubj, accOldPub)
+	mu.Unlock()
+
+	// Phase A2: inbound also accepts classical Ed25519 response signed by A_old (while in SigningKeys).
+	mu.Lock()
+	respSigner = accOld
+	respIssAccount = ""
+	mu.Unlock()
+	nc2, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+	require_NoError(t, err)
+	nc2.Close()
+
+	// Outer response signed by P1 without IssuerAccount = A_old must be rejected.
+	mu.Lock()
+	respSigner = accP1
+	respIssAccount = ""
+	mu.Unlock()
+	ncBad, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+	if ncBad != nil {
+		ncBad.Close()
+	}
+	require_Error(t, err)
+
+	// Outer response signed by a scoped UserScope signing key must be rejected.
+	mu.Lock()
+	respSigner = accScopedSK
+	respIssAccount = accOldPub
+	mu.Unlock()
+	ncScopedBad, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+	if ncScopedBad != nil {
+		ncScopedBad.Close()
+	}
+	require_Error(t, err)
+
+	// Phase B: remove classical Ed25519 auth_user (all AuthUsers now PQ) -> outbound automatically cuts over to ML-DSA!
+	acc, err := s.LookupAccount(accOldPub)
+	require_NoError(t, err)
+	allPQJWT := buildAccJWT([]string{svcPQID}, "", false)
+	require_NoError(t, mr.Store(accOldPub, allPQJWT))
+	require_NoError(t, s.updateAccountWithClaimJWT(acc, allPQJWT))
+
+	mu.Lock()
+	respSigner = accSK
+	respIssAccount = accOldPub
+	mu.Unlock()
+	nc3, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+	require_NoError(t, err)
+	nc3.Close()
+	mu.Lock()
+	require_Equal(t, lastReqAlg, jwt.AlgorithmMLDSA44)
+	require_Equal(t, lastReqSubj, accOldPub)
+	mu.Unlock()
+
+	// Phase C: mixed AuthUsers + X-Wing XKey -> outbound cuts over to ML-DSA + X-Wing encryption!
+	// (X-Wing uses X25519+ChaCha20 internally, so server xkeys are disabled under strict FIPS 140-3.)
+	if !fips140.Enabled() {
+		xwingJWT := buildAccJWT([]string{svcEdPub, svcPQID}, xwingPub, false)
+		require_NoError(t, mr.Store(accOldPub, xwingJWT))
+		require_NoError(t, s.updateAccountWithClaimJWT(acc, xwingJWT))
+
+		mu.Lock()
+		useXWing = true
+		respSigner = accSK
+		respIssAccount = accOldPub
+		mu.Unlock()
+		nc4, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+		require_NoError(t, err)
+		nc4.Close()
+		mu.Lock()
+		require_Equal(t, lastReqAlg, jwt.AlgorithmMLDSA44)
+		require_Equal(t, lastReqSubj, accOldPub)
+		mu.Unlock()
+	}
+
+	// Phase D: Account.StrictSigningKeyUsage = true rejects outer response signed by P1, allows SK!
+	strictXKey := xwingPub
+	if fips140.Enabled() {
+		strictXKey = ""
+	}
+	strictJWT := buildAccJWT([]string{svcPQID}, strictXKey, true)
+	require_NoError(t, mr.Store(accOldPub, strictJWT))
+	require_NoError(t, s.updateAccountWithClaimJWT(acc, strictJWT))
+
+	mu.Lock()
+	respSigner = accP1
+	respIssAccount = accOldPub
+	mu.Unlock()
+	ncStrictBad, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+	if ncStrictBad != nil {
+		ncStrictBad.Close()
+	}
+	require_Error(t, err)
+	mu.Lock()
+	respSigner = accSK
+	respIssAccount = accOldPub
+	mu.Unlock()
+	nc5, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+	require_NoError(t, err)
+	nc5.Close()
+}
+
+func TestAuthCalloutNegativeSignerChecks(t *testing.T) {
+	// Operator-mode negative checks for both classical Ed25519 and PQ ML-DSA-44,
+	// covering plaintext and encrypted responses:
+	// 1. Scoped signing key rejected
+	// 2. Account identity key rejected under operator StrictSigningKeyUsage
+	// 3. Unknown signing key rejected (including when encrypted)
+	for _, alg := range []struct {
+		name      string
+		alg       nkeys.Alg
+		xkeyAlg   nkeys.Alg
+		encrypted bool
+	}{
+		{"ed25519_plain", nkeys.AlgEd25519, nkeys.AlgX25519, false},
+		{"ed25519_encrypted", nkeys.AlgEd25519, nkeys.AlgX25519, true},
+		{"mldsa44_plain", nkeys.AlgMLDSA44, nkeys.AlgXWingMLDSA44, false},
+		{"mldsa44_encrypted", nkeys.AlgMLDSA44, nkeys.AlgXWingMLDSA44, true},
+	} {
+		t.Run(alg.name, func(t *testing.T) {
+			if alg.encrypted && fips140.Enabled() {
+				t.Skip("server xkeys are disabled under strict FIPS 140-3")
+			}
+			opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, alg.alg)
+			require_NoError(t, err)
+			opPub, _ := opKP.PublicKey()
+			opSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, alg.alg)
+			require_NoError(t, err)
+			opSKPub, _ := opSK.PublicKey()
+
+			sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, alg.alg)
+			require_NoError(t, err)
+			sysPub, _ := sysKP.PublicKey()
+			sysID, _ := sysKP.ID()
+
+			oc := jwt.NewOperatorClaims(opPub)
+			oc.Name = "OP-STRICT"
+			oc.SystemAccount = sysID
+			oc.StrictSigningKeyUsage = true
+			oc.SigningKeys.Add(opSKPub)
+			_, err = oc.Encode(opKP)
+			require_NoError(t, err)
+
+			sysAC := jwt.NewAccountClaims(sysPub)
+			sysAC.Name = "SYS"
+			sysJWT, err := sysAC.Encode(opSK)
+			require_NoError(t, err)
+
+			accKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, alg.alg)
+			require_NoError(t, err)
+			accPub, _ := accKP.PublicKey()
+			accID, _ := accKP.ID()
+
+			unscopedSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, alg.alg)
+			require_NoError(t, err)
+			unscopedSKPub, _ := unscopedSK.PublicKey()
+
+			scopedSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, alg.alg)
+			require_NoError(t, err)
+			scopedSKPub, _ := scopedSK.PublicKey()
+
+			unknownKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, alg.alg)
+			require_NoError(t, err)
+
+			svcUser, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, alg.alg)
+			require_NoError(t, err)
+			svcUserPub, _ := svcUser.PublicKey()
+			svcUserID, _ := svcUser.ID()
+			svcUserSeed, _ := svcUser.Seed()
+
+			var xkp nkeys.KeyPair
+			var xpub string
+			if alg.encrypted {
+				xkp, err = nkeys.CreatePairWithAlg(nkeys.PrefixByteCurve, alg.xkeyAlg)
+				require_NoError(t, err)
+				xpub, _ = xkp.PublicKey()
+			}
+
+			ac := jwt.NewAccountClaims(accPub)
+			ac.Name = "AUTH"
+			ac.SigningKeys.Add(unscopedSKPub)
+			us := jwt.NewUserScope()
+			us.Key = scopedSKPub
+			us.Role = "scoped"
+			ac.SigningKeys.AddScopedSigner(us)
+			ac.Authorization.AuthUsers.Add(svcUserID)
+			ac.Authorization.AllowedAccounts.Add(accID)
+			ac.Authorization.XKey = xpub
+			acJWT, err := ac.Encode(opSK)
+			require_NoError(t, err)
+
+			// Auth service user must be signed by unscopedSK (since operator has StrictSigningKeyUsage).
+			svcUC := jwt.NewUserClaims(svcUserPub)
+			svcUC.IssuerAccount = accID
+			svcJWT, err := svcUC.Encode(unscopedSK)
+			require_NoError(t, err)
+			var svcCreds []byte
+			if alg.alg.IsPostQuantum() {
+				svcCreds, err = jwt.FormatUserConfigWithKey(svcJWT, svcUserSeed, unscopedSKPub)
+			} else {
+				svcCreds, err = jwt.FormatUserConfig(svcJWT, svcUserSeed)
+			}
+			require_NoError(t, err)
+			svcFile := filepath.Join(t.TempDir(), "svc.creds")
+			require_NoError(t, os.WriteFile(svcFile, svcCreds, 0600))
+
+			// Sentinel bearer user.
+			sentKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, alg.alg)
+			require_NoError(t, err)
+			sentPub, _ := sentKP.PublicKey()
+			sentUC := jwt.NewUserClaims(sentPub)
+			sentUC.BearerToken = true
+			sentUC.IssuerAccount = accID
+			sentJWT, err := sentUC.Encode(unscopedSK)
+			require_NoError(t, err)
+
+			mr := &MemAccResolver{}
+			require_NoError(t, mr.Store(sysID, sysJWT))
+			require_NoError(t, mr.Store(accID, acJWT))
+			opts := DefaultOptions()
+			opts.Port = -1
+			opts.TrustedOperators = []*jwt.OperatorClaims{oc}
+			opts.AccountResolver = mr
+			opts.DefaultSentinel = sentJWT
+			s := RunServer(opts)
+			defer s.Shutdown()
+
+			var svcOpt nats.Option
+			if alg.alg.IsPostQuantum() {
+				svcOpt = pqUserCredentials(t, svcFile)
+			} else {
+				svcOpt = nats.UserCredentials(svcFile)
+			}
+			svcNC, err := nats.Connect(s.ClientURL(), svcOpt)
+			require_NoError(t, err)
+			defer svcNC.Close()
+
+			var mu sync.Mutex
+			var respSigner nkeys.KeyPair = unscopedSK
+			var respIssAcc = accID
+
+			_, err = svcNC.Subscribe(AuthCalloutSubject, func(m *nats.Msg) {
+				payload := m.Data
+				srvXKey := m.Header.Get(AuthRequestXKeyHeader)
+				if xkp != nil && srvXKey != "" {
+					var decErr error
+					payload, decErr = xkp.Open(payload, srvXKey)
+					if decErr != nil {
+						return
+					}
+				}
+				ut, uerr := jwt.ParseUnverified(string(payload))
+				if uerr != nil {
+					return
+				}
+				req, ok := ut.UnverifiedClaims().(*jwt.AuthorizationRequestClaims)
+				if !ok {
+					return
+				}
+				uc := jwt.NewUserClaims(req.UserNkey)
+				uc.IssuerAccount = accID
+				uJWT, uerr := uc.Encode(unscopedSK)
+				if uerr != nil {
+					return
+				}
+				mu.Lock()
+				signer := respSigner
+				issAcc := respIssAcc
+				mu.Unlock()
+				rc := jwt.NewAuthorizationResponseClaims(req.UserNkey)
+				rc.Audience = req.Server.ID
+				rc.IssuerAccount = issAcc
+				rc.Jwt = uJWT
+				rJWT, rerr := rc.Encode(signer)
+				if rerr != nil {
+					return
+				}
+				out := []byte(rJWT)
+				if xkp != nil && srvXKey != "" {
+					out, rerr = xkp.Seal(out, srvXKey)
+					if rerr != nil {
+						return
+					}
+				}
+				_ = m.Respond(out)
+			})
+			require_NoError(t, err)
+			require_NoError(t, svcNC.Flush())
+
+			// Sanity: valid unscoped signing key succeeds.
+			ncOK, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+			require_NoError(t, err)
+			ncOK.Close()
+
+			// Case 1: scoped signing key rejected.
+			mu.Lock()
+			respSigner = scopedSK
+			respIssAcc = accID
+			mu.Unlock()
+			ncBad, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+			if ncBad != nil {
+				ncBad.Close()
+			}
+			require_Error(t, err)
+
+			// Case 2: account identity key rejected under operator StrictSigningKeyUsage.
+			mu.Lock()
+			respSigner = accKP
+			respIssAcc = ""
+			mu.Unlock()
+			ncBad, err = nats.Connect(s.ClientURL(), nats.NoReconnect())
+			if ncBad != nil {
+				ncBad.Close()
+			}
+			require_Error(t, err)
+
+			// Case 3: unknown key rejected (even when encrypted).
+			mu.Lock()
+			respSigner = unknownKP
+			respIssAcc = accID
+			mu.Unlock()
+			ncBad, err = nats.Connect(s.ClientURL(), nats.NoReconnect())
+			if ncBad != nil {
+				ncBad.Close()
+			}
+			require_Error(t, err)
+		})
+	}
+
+	// Config-mode encrypted response signed by a key other than configured issuer is rejected.
+	t.Run("config_mode_encrypted_wrong_issuer", func(t *testing.T) {
+		if fips140.Enabled() {
+			t.Skip("server xkeys are disabled under strict FIPS 140-3")
+		}
+		issuerKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+		require_NoError(t, err)
+		issuerPub, _ := issuerKP.PublicKey()
+		otherKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+		require_NoError(t, err)
+		xkp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteCurve, nkeys.AlgX25519)
+		require_NoError(t, err)
+		xpub, _ := xkp.PublicKey()
+
+		conf := createConfFile(t, fmt.Appendf(nil, `
+			port: -1
+			accounts {
+				AUTH: {
+					users: [
+						{user: auth, password: secret}
+					]
+				}
+				APP: {}
+			}
+			authorization {
+				auth_callout {
+					issuer: %s
+					auth_users: [auth]
+					account: AUTH
+					xkey: %s
+				}
+			}
+		`, issuerPub, xpub))
+		defer removeFile(t, conf)
+		s, _ := RunServerWithConfig(conf)
+		defer s.Shutdown()
+
+		svcNC, err := nats.Connect(s.ClientURL(), nats.UserInfo("auth", "secret"))
+		require_NoError(t, err)
+		defer svcNC.Close()
+
+		var mu sync.Mutex
+		var signer nkeys.KeyPair = issuerKP
+		_, err = svcNC.Subscribe(AuthCalloutSubject, func(m *nats.Msg) {
+			srvXKey := m.Header.Get(AuthRequestXKeyHeader)
+			dec, derr := xkp.Open(m.Data, srvXKey)
+			if derr != nil {
+				return
+			}
+			ut, uerr := jwt.ParseUnverified(string(dec))
+			if uerr != nil {
+				return
+			}
+			req, ok := ut.UnverifiedClaims().(*jwt.AuthorizationRequestClaims)
+			if !ok {
+				return
+			}
+			uc := jwt.NewUserClaims(req.UserNkey)
+			uc.Audience = "APP"
+			uJWT, uerr := uc.Encode(issuerKP)
+			if uerr != nil {
+				return
+			}
+			mu.Lock()
+			sKP := signer
+			mu.Unlock()
+			rc := jwt.NewAuthorizationResponseClaims(req.UserNkey)
+			rc.Audience = req.Server.ID
+			rc.Jwt = uJWT
+			rJWT, rerr := rc.Encode(sKP)
+			if rerr != nil {
+				return
+			}
+			sealed, serr := xkp.Seal([]byte(rJWT), srvXKey)
+			if serr != nil {
+				return
+			}
+			_ = m.Respond(sealed)
+		})
+		require_NoError(t, err)
+		require_NoError(t, svcNC.Flush())
+
+		// Valid issuer succeeds.
+		ncOK, err := nats.Connect(s.ClientURL(), nats.UserInfo("bob", "pw"), nats.NoReconnect())
+		require_NoError(t, err)
+		ncOK.Close()
+
+		// Different account key (other than configured issuer) rejected even when encrypted.
+		mu.Lock()
+		signer = otherKP
+		mu.Unlock()
+		ncBad, err := nats.Connect(s.ClientURL(), nats.UserInfo("bob", "pw"), nats.NoReconnect())
+		if ncBad != nil {
+			ncBad.Close()
+		}
+		require_Error(t, err)
+	})
+}
+
+func TestAuthCalloutAltServerIDSystemRequests(t *testing.T) {
+	// PQ operator -> server primary ID is ML-DSA-44 (NPQ...).
+	// Classical Ed25519 callout account -> server signs callout request with legacy Ed25519 key (N... != s.ID()).
+	// Verify $SYS.REQ.SERVER.<req.Server.ID>.IDZ, VARZ, and KICK all work via the alternate server ID.
+	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPQPub, _ := opPQ.PublicKey()
+
+	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	sysPub, _ := sysKP.PublicKey()
+	sysID, _ := sysKP.ID()
+
+	oc := jwt.NewOperatorClaims(opPQPub)
+	oc.Name = "OP-ALTID"
+	oc.SystemAccount = sysID
+	_, err = oc.Encode(opPQ)
+	require_NoError(t, err)
+
+	sysAC := jwt.NewAccountClaims(sysPub)
+	sysAC.Name = "SYS"
+	sysJWT, err := sysAC.Encode(opPQ)
+	require_NoError(t, err)
+
+	sysUser, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	sysUserPub, _ := sysUser.PublicKey()
+	sysUserSeed, _ := sysUser.Seed()
+	sysUserJWT, err := jwt.NewUserClaims(sysUserPub).Encode(sysKP)
+	require_NoError(t, err)
+	sysCreds, err := jwt.FormatUserConfigWithKey(sysUserJWT, sysUserSeed, sysPub)
+	require_NoError(t, err)
+	sysFile := filepath.Join(t.TempDir(), "sys.creds")
+	require_NoError(t, os.WriteFile(sysFile, sysCreds, 0600))
+
+	// Classical Ed25519 callout account.
+	accEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	accEdPub, _ := accEd.PublicKey()
+	svcEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	svcEdPub, _ := svcEd.PublicKey()
+	svcEdSeed, _ := svcEd.Seed()
+	svcEdJWT, err := jwt.NewUserClaims(svcEdPub).Encode(accEd)
+	require_NoError(t, err)
+	svcEdCreds, err := jwt.FormatUserConfig(svcEdJWT, svcEdSeed)
+	require_NoError(t, err)
+	svcEdFile := filepath.Join(t.TempDir(), "svc.creds")
+	require_NoError(t, os.WriteFile(svcEdFile, svcEdCreds, 0600))
+
+	ac := jwt.NewAccountClaims(accEdPub)
+	ac.Name = "AUTH-ED"
+	ac.Authorization.AuthUsers.Add(svcEdPub)
+	ac.Authorization.AllowedAccounts.Add(accEdPub)
+	acJWT, err := ac.Encode(opPQ)
+	require_NoError(t, err)
+
+	sentEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	sentEdPub, _ := sentEd.PublicKey()
+	sentUC := jwt.NewUserClaims(sentEdPub)
+	sentUC.BearerToken = true
+	sentJWT, err := sentUC.Encode(accEd)
+	require_NoError(t, err)
+
+	mr := &MemAccResolver{}
+	require_NoError(t, mr.Store(sysID, sysJWT))
+	require_NoError(t, mr.Store(accEdPub, acJWT))
+
+	opts := DefaultOptions()
+	opts.Port = -1
+	opts.TrustedOperators = []*jwt.OperatorClaims{oc}
+	opts.AccountResolver = mr
+	opts.DefaultSentinel = sentJWT
+	s := RunServer(opts)
+	defer s.Shutdown()
+
+	svcNC, err := nats.Connect(s.ClientURL(), nats.UserCredentials(svcEdFile))
+	require_NoError(t, err)
+	defer svcNC.Close()
+
+	var mu sync.Mutex
+	var altServerID string
+	var clientCID uint64
+
+	_, err = svcNC.Subscribe(AuthCalloutSubject, func(m *nats.Msg) {
+		ut, uerr := jwt.ParseUnverified(string(m.Data))
+		if uerr != nil {
+			return
+		}
+		req, ok := ut.UnverifiedClaims().(*jwt.AuthorizationRequestClaims)
+		if !ok {
+			return
+		}
+		mu.Lock()
+		altServerID = req.Server.ID
+		clientCID = req.ClientInformation.ID
+		mu.Unlock()
+		uc := jwt.NewUserClaims(req.UserNkey)
+		uJWT, _ := uc.Encode(accEd)
+		rc := jwt.NewAuthorizationResponseClaims(req.UserNkey)
+		rc.Audience = req.Server.ID
+		rc.Jwt = uJWT
+		rJWT, _ := rc.Encode(accEd)
+		_ = m.Respond([]byte(rJWT))
+	})
+	require_NoError(t, err)
+	require_NoError(t, svcNC.Flush())
+
+	closedCh := make(chan struct{}, 1)
+	clientNC, err := nats.Connect(s.ClientURL(), nats.NoReconnect(), nats.ClosedHandler(func(_ *nats.Conn) {
+		select {
+		case closedCh <- struct{}{}:
+		default:
+		}
+	}))
+	require_NoError(t, err)
+	defer clientNC.Close()
+
+	mu.Lock()
+	gotAltID := altServerID
+	gotCID := clientCID
+	mu.Unlock()
+	require_NotEqual(t, gotAltID, "")
+	require_NotEqual(t, gotAltID, s.ID())
+	require_True(t, gotCID > 0)
+
+	sysNC, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, sysFile))
+	require_NoError(t, err)
+	defer sysNC.Close()
+
+	// $SYS.REQ.SERVER.<altID>.IDZ returns this server's canonical ID.
+	resp, err := sysNC.Request(fmt.Sprintf("$SYS.REQ.SERVER.%s.IDZ", gotAltID), nil, 2*time.Second)
+	require_NoError(t, err)
+	var idResp ServerID
+	require_NoError(t, json.Unmarshal(resp.Data, &idResp))
+	require_Equal(t, idResp.ID, s.ID())
+
+	// $SYS.REQ.SERVER.<altID>.VARZ succeeds.
+	resp, err = sysNC.Request(fmt.Sprintf("$SYS.REQ.SERVER.%s.VARZ", gotAltID), nil, 2*time.Second)
+	require_NoError(t, err)
+	require_Contains(t, string(resp.Data), s.ID())
+
+	// $SYS.REQ.SERVER.<altID>.KICK disconnects the callout-authenticated client by CID.
+	kickPayload, err := json.Marshal(&KickClientReq{CID: gotCID})
+	require_NoError(t, err)
+	_, err = sysNC.Request(fmt.Sprintf("$SYS.REQ.SERVER.%s.KICK", gotAltID), kickPayload, 2*time.Second)
+	require_NoError(t, err)
+
+	select {
+	case <-closedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Expected client to be disconnected via alternate server ID KICK")
+	}
+}
+
+func TestAuthCalloutConfigModeIssuerDisallowedByAllowedAlgorithms(t *testing.T) {
+	issuerEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	issuerEdPub, _ := issuerEd.PublicKey()
+
+	renderConf := func(algsLine string) []byte {
+		return fmt.Appendf(nil, `
+			port: -1
+			%s
+			accounts {
+				AUTH: {
+					users: [{user: auth, password: secret}]
+				}
+			}
+			authorization {
+				auth_callout {
+					issuer: %s
+					auth_users: [auth]
+					account: AUTH
+				}
+			}
+		`, algsLine, issuerEdPub)
+	}
+
+	// 1. Cold startup with Ed25519 issuer and PQ-only allowed_algorithms must fail.
+	confBad := createConfFile(t, renderConf(`allowed_algorithms: ["ML-DSA-44"]`))
+	defer removeFile(t, confBad)
+	optsBad, err := ProcessConfigFile(confBad)
+	require_NoError(t, err)
+	sBad, err := NewServer(optsBad)
+	if sBad != nil {
+		sBad.Shutdown()
+	}
+	require_Error(t, err)
+	require_Contains(t, err.Error(), "auth_callout issuer")
+
+	// 2. Reload tightening allowed_algorithms to ["ML-DSA-44"] while Ed25519 issuer is configured must fail.
+	conf := createConfFile(t, renderConf(""))
+	defer removeFile(t, conf)
+	s, opts := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	reloadConf := fmt.Sprintf(`
+		port: %d
+		allowed_algorithms: ["ML-DSA-44"]
+		accounts {
+			AUTH: {
+				users: [{user: auth, password: secret}]
+			}
+		}
+		authorization {
+			auth_callout {
+				issuer: %s
+				auth_users: [auth]
+				account: AUTH
+			}
+		}
+	`, opts.Port, issuerEdPub)
+	require_NoError(t, os.WriteFile(conf, []byte(reloadConf), 0600))
+	err = s.Reload()
+	require_Error(t, err)
+	require_Contains(t, err.Error(), "auth_callout issuer")
 }
