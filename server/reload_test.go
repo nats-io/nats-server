@@ -8334,7 +8334,7 @@ func testConfigReloadAddsAccountServiceImport(t *testing.T, sysLine string) {
 	}
 }
 
-func TestReloadPQAllowedAlgorithmsAndMaxConnectLine(t *testing.T) {
+func TestConfigReloadPQAllowedAlgorithmsAndMaxConnectLine(t *testing.T) {
 	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	opPQPub, _ := opPQ.PublicKey()
@@ -8450,7 +8450,7 @@ func TestReloadPQAllowedAlgorithmsAndMaxConnectLine(t *testing.T) {
 	require_True(t, strings.HasPrefix(l3, "+OK"))
 }
 
-func TestReloadPQAllowedAlgorithmsParentChainAndProxyKey(t *testing.T) {
+func TestConfigReloadPQAllowedAlgorithmsParentChainAndProxyKey(t *testing.T) {
 	// 1. Classical Ed25519 operator: tightening allowed_algorithms to ML-DSA-44 only
 	// must fail Reload() because the parent operator JWT/key is Ed25519!
 	opEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
@@ -8617,7 +8617,7 @@ func TestReloadPQAllowedAlgorithmsParentChainAndProxyKey(t *testing.T) {
 	}
 }
 
-func TestReloadPQOperatorSameSubjectAndRejectSubjectChange(t *testing.T) {
+func TestConfigReloadPQOperatorSameSubjectAndRejectSubjectChange(t *testing.T) {
 	// Classical O_old -> PQ O_new (ML-DSA-44) subject change requires a restart,
 	// while same-subject operator updates (adding/removing signing keys) succeed live on SIGHUP.
 	opOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
@@ -8742,7 +8742,7 @@ func TestReloadPQOperatorSameSubjectAndRejectSubjectChange(t *testing.T) {
 	require_True(t, ncOld.IsConnected())
 }
 
-func TestReloadPQ2AuditRegressions(t *testing.T) {
+func TestConfigReloadStrictSigningKeysAndPQOnlyAlgorithms(t *testing.T) {
 	// 1. Enabling Operator.StrictSigningKeyUsage on SIGHUP reload recomputes cached
 	//    account signers and immediately evicts live principal-signed clients!
 	opPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
@@ -8932,7 +8932,7 @@ func TestReloadPQ2AuditRegressions(t *testing.T) {
 	require_True(t, sDir.getOpts().AccountResolver == sDir.AccountResolver())
 }
 
-func TestReloadPQ2SanjayAuditRegressions(t *testing.T) {
+func TestConfigReloadPQOperatorRotationKeepsLiveClients(t *testing.T) {
 	now := time.Now().UTC()
 
 	// Setup: PQ O_old (ML-DSA-65) -> PQ O_new (ML-DSA-44), with O_old initially in O_new.SigningKeys,
@@ -9192,7 +9192,7 @@ func TestReloadPQ2SanjayAuditRegressions(t *testing.T) {
 	_ = now
 }
 
-func TestReloadUntrustedOperatorAndDisallowedAlgsInvalidateImports(t *testing.T) {
+func TestConfigReloadUntrustedOperatorAndDisallowedAlgsInvalidateImports(t *testing.T) {
 	// Verify that SIGHUP dropping an exporter's operator OR tightening allowed_algorithms
 	// marks the exporter account expired and immediately stops cross-account public
 	// stream and service exports/imports from routing messages.
@@ -9538,7 +9538,7 @@ func TestConfigReloadDisallowedExporterStopsJetStreamImport(t *testing.T) {
 	require_Equal(t, sm.Subject, "pub.3")
 }
 
-func TestReloadColdSysDoesNotCloseInternalClients(t *testing.T) {
+func TestConfigReloadColdSysDoesNotCloseInternalClients(t *testing.T) {
 	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	opPub, _ := opKP.PublicKey()
@@ -9607,7 +9607,7 @@ func TestReloadColdSysDoesNotCloseInternalClients(t *testing.T) {
 	require_True(t, s.EventsEnabled())
 }
 
-func TestReloadTrustedOperatorUpdatesVarzAndAllowsUnrelatedReloadWhenExpired(t *testing.T) {
+func TestConfigReloadTrustedOperatorUpdatesVarzAndAllowsUnrelatedReloadWhenExpired(t *testing.T) {
 	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	opPub, _ := opKP.PublicKey()
@@ -9757,7 +9757,7 @@ func TestCheckReloadExpiredOperator(t *testing.T) {
 	})
 }
 
-func TestReloadDirResolverFetchTimeoutRejectedAndProcessConfigFileClosesOnError(t *testing.T) {
+func TestConfigReloadDirResolverFetchTimeoutRejectedAndProcessConfigFileClosesOnError(t *testing.T) {
 	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	opPub, _ := opKP.PublicKey()
@@ -10020,7 +10020,7 @@ func TestConfigReloadFeatureFlagsLogging(t *testing.T) {
 	checkNoticeContains(t, l, "Reloaded: feature_flags, unsupported: js_ack_fc_v3")
 }
 
-func TestReloadMultiOperatorUnsortedAfterExpiry(t *testing.T) {
+func TestConfigReloadMultiOperatorUnsortedAfterExpiry(t *testing.T) {
 	opEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	opEdPub, _ := opEd.PublicKey()
@@ -10087,7 +10087,7 @@ func TestReloadMultiOperatorUnsortedAfterExpiry(t *testing.T) {
 	}
 }
 
-func TestReloadPreservesLiveClientsAndPreloadsWhenOperatorExpired(t *testing.T) {
+func TestConfigReloadPreservesLiveClientsAndPreloadsWhenOperatorExpired(t *testing.T) {
 	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	opPub, _ := opKP.PublicKey()
