@@ -421,22 +421,28 @@ func (store *DirJWTStore) Reload() error {
 	exp.hash = [sha256.Size]byte{}
 	store.Unlock()
 	return filepath.Walk(store.directory, func(path string, info os.FileInfo, err error) error {
-		if strings.HasSuffix(path, fileExtension) {
-			if theJwt, err := os.ReadFile(path); err == nil {
-				hash := sha256.Sum256(theJwt)
-				_, file := filepath.Split(path)
-				pkey := strings.TrimSuffix(file, fileExtension)
-				notify := isCache // for cache, issue cb even when file not present (may have been evicted)
-				if i, ok := idx[pkey]; ok {
-					notify = !bytes.Equal(i.Value.(*jwtItem).hash[:], hash[:])
-				}
-				store.Lock()
-				exp.track(pkey, &hash, string(theJwt))
-				store.Unlock()
-				if notify && changed != nil {
-					changed(pkey)
-				}
-			}
+		if !strings.HasSuffix(path, fileExtension) {
+			return nil
+		}
+		// Read and track the file under the lock, so that a concurrent
+		// delete or update can't leave the index out of sync with the files.
+		store.Lock()
+		theJwt, err := os.ReadFile(path)
+		if err != nil {
+			store.Unlock()
+			return nil
+		}
+		hash := sha256.Sum256(theJwt)
+		_, file := filepath.Split(path)
+		pkey := strings.TrimSuffix(file, fileExtension)
+		exp.track(pkey, &hash, string(theJwt))
+		store.Unlock()
+		notify := isCache // for cache, issue cb even when file not present (may have been evicted)
+		if i, ok := idx[pkey]; ok {
+			notify = !bytes.Equal(i.Value.(*jwtItem).hash[:], hash[:])
+		}
+		if notify && changed != nil {
+			changed(pkey)
 		}
 		return nil
 	})
@@ -512,8 +518,11 @@ func (store *DirJWTStore) write(path string, publicKey string, theJWT string) (b
 			// this write is an update, move to back
 			it := v.Value.(*jwtItem)
 			oldHash := it.hash[:]
+			// Only skip the write if the file is actually there.
 			if bytes.Equal(oldHash, newHash[:]) {
-				return false, nil
+				if _, err := os.Stat(path); err == nil {
+					return false, nil
+				}
 			}
 		} else if int64(store.expiration.Len()) >= store.expiration.limit {
 			if !store.expiration.evictOnLimit {
@@ -521,7 +530,8 @@ func (store *DirJWTStore) write(path string, publicKey string, theJWT string) (b
 			}
 			// this write is an add, pick the least recently used value for removal
 			i := store.expiration.lru.Front().Value.(*jwtItem)
-			if err := os.Remove(store.pathForKey(i.publicKey)); err != nil {
+			// A missing file was already removed, so just stop tracking it.
+			if err := os.Remove(store.pathForKey(i.publicKey)); err != nil && !os.IsNotExist(err) {
 				return false, err
 			} else {
 				store.expiration.unTrack(i.publicKey)
@@ -1015,7 +1025,9 @@ func (store *DirJWTStore) startExpiring(reCheck time.Duration, limit int64, evic
 			if pq.Len() > 0 {
 				if it := pq.heap[0]; it.expiration <= now {
 					path := store.pathForKey(it.publicKey)
-					if err := os.Remove(path); err == nil {
+					// A missing file was already removed. Untrack it, or it
+					// would block expiration of all the entries behind it.
+					if err := os.Remove(path); err == nil || os.IsNotExist(err) {
 						heap.Pop(pq)
 						pq.unTrack(it.publicKey)
 						xorAssign(&pq.hash, it.hash)
