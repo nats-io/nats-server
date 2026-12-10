@@ -1109,11 +1109,11 @@ func validateTrustedOperatorsReload(oldOpts, newOpts *Options) error {
 		if canonicalKeyID(oldOp.SystemAccount) != canonicalKeyID(newOp.SystemAccount) {
 			return fmt.Errorf("system_account changed for operator %q", oldOp.Subject)
 		}
-		if !newOp.IsSelfSigned() {
-			return fmt.Errorf("updated operator %q must be self-signed", newOp.Subject)
-		}
 		// Verify any changed same-subject operator directly against the active operator's public key.
 		if !reflect.DeepEqual(oldOp, newOp) {
+			if !newOp.IsSelfSigned() {
+				return fmt.Errorf("updated operator %q must be self-signed", newOp.Subject)
+			}
 			oldPub := oldOp.SubjectPublicKey()
 			if oldPub == _EMPTY_ {
 				return fmt.Errorf("missing active operator public key for %q", oldOp.Subject)
