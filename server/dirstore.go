@@ -705,19 +705,6 @@ func (store *DirJWTStore) save(publicKey string, theJWT string) error {
 	return err
 }
 
-func (store *DirJWTStore) readFile(path string) ([]byte, error) {
-	rel, err := filepath.Rel(store.directory, path)
-	if err != nil {
-		return nil, err
-	}
-	root, err := os.OpenRoot(store.directory)
-	if err != nil {
-		return nil, err
-	}
-	defer root.Close()
-	return root.ReadFile(rel)
-}
-
 // Assumes the lock is NOT held, and only updates if the jwt is new, or the one on disk is older
 // When changed, invokes jwt changed callback
 func (store *DirJWTStore) saveIfNewer(publicKey string, theJWT string) error {
@@ -764,7 +751,9 @@ func (store *DirJWTStore) saveUnlessOlder(publicKey string, theJWT string, updat
 	store.Lock()
 	var verifiedUntrusted []byte
 	for {
-		existing, err := store.readFile(path)
+		// Not through os.Root, which refuses symlinks out of the store that load and write follow.
+		// pathForKey already keeps the path inside the store.
+		existing, err := os.ReadFile(path)
 		if errors.Is(err, os.ErrNotExist) {
 			break
 		}
