@@ -5557,18 +5557,21 @@ func TestAuthCalloutNegativeSignerChecks(t *testing.T) {
 	// Operator-mode negative checks for both classical Ed25519 and PQ ML-DSA-44,
 	// covering plaintext and encrypted responses:
 	// 1. Scoped signing key rejected
-	// 2. Account identity key rejected under operator StrictSigningKeyUsage
+	// 2. Account identity key rejected under operator or account StrictSigningKeyUsage
 	// 3. Unknown signing key rejected (including when encrypted)
 	for _, alg := range []struct {
-		name      string
-		alg       nkeys.Alg
-		xkeyAlg   nkeys.Alg
-		encrypted bool
+		name          string
+		alg           nkeys.Alg
+		xkeyAlg       nkeys.Alg
+		encrypted     bool
+		accountStrict bool
 	}{
-		{"ed25519_plain", nkeys.AlgEd25519, nkeys.AlgX25519, false},
-		{"ed25519_encrypted", nkeys.AlgEd25519, nkeys.AlgX25519, true},
-		{"mldsa44_plain", nkeys.AlgMLDSA44, nkeys.AlgXWingMLDSA44, false},
-		{"mldsa44_encrypted", nkeys.AlgMLDSA44, nkeys.AlgXWingMLDSA44, true},
+		{"ed25519_plain", nkeys.AlgEd25519, nkeys.AlgX25519, false, false},
+		{"ed25519_encrypted", nkeys.AlgEd25519, nkeys.AlgX25519, true, false},
+		{"mldsa44_plain", nkeys.AlgMLDSA44, nkeys.AlgXWingMLDSA44, false, false},
+		{"mldsa44_encrypted", nkeys.AlgMLDSA44, nkeys.AlgXWingMLDSA44, true, false},
+		{"ed25519_plain_account_strict", nkeys.AlgEd25519, nkeys.AlgX25519, false, true},
+		{"mldsa44_encrypted_account_strict", nkeys.AlgMLDSA44, nkeys.AlgXWingMLDSA44, true, true},
 	} {
 		t.Run(alg.name, func(t *testing.T) {
 			if alg.encrypted && fips140.Enabled() {
@@ -5589,7 +5592,7 @@ func TestAuthCalloutNegativeSignerChecks(t *testing.T) {
 			oc := jwt.NewOperatorClaims(opPub)
 			oc.Name = "OP-STRICT"
 			oc.SystemAccount = sysID
-			oc.StrictSigningKeyUsage = true
+			oc.StrictSigningKeyUsage = !alg.accountStrict
 			oc.SigningKeys.Add(opSKPub)
 			_, err = oc.Encode(opKP)
 			require_NoError(t, err)
@@ -5639,6 +5642,7 @@ func TestAuthCalloutNegativeSignerChecks(t *testing.T) {
 			ac.Authorization.AuthUsers.Add(svcUserID)
 			ac.Authorization.AllowedAccounts.Add(accID)
 			ac.Authorization.XKey = xpub
+			ac.StrictSigningKeyUsage = alg.accountStrict
 			acJWT, err := ac.Encode(opSK)
 			require_NoError(t, err)
 
@@ -5745,38 +5749,39 @@ func TestAuthCalloutNegativeSignerChecks(t *testing.T) {
 			require_NoError(t, err)
 			ncOK.Close()
 
-			// Case 1: scoped signing key rejected.
-			mu.Lock()
-			respSigner = scopedSK
-			respIssAcc = accID
-			mu.Unlock()
-			ncBad, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
-			if ncBad != nil {
-				ncBad.Close()
+			logger := &captureWarnLogger{warn: make(chan string, 100)}
+			s.SetLogger(logger, false, false)
+			requireRejected := func(signer nkeys.KeyPair, issAcc string) {
+				t.Helper()
+				mu.Lock()
+				respSigner = signer
+				respIssAcc = issAcc
+				mu.Unlock()
+				ncBad, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+				if ncBad != nil {
+					ncBad.Close()
+				}
+				require_Error(t, err)
+				for {
+					select {
+					case w := <-logger.warn:
+						if w == "Auth callout signing key is unknown" {
+							return
+						}
+					case <-time.After(time.Second):
+						t.Fatal("Expected the auth callout signing key to be rejected as unknown")
+					}
+				}
 			}
-			require_Error(t, err)
 
-			// Case 2: account identity key rejected under operator StrictSigningKeyUsage.
-			mu.Lock()
-			respSigner = accKP
-			respIssAcc = ""
-			mu.Unlock()
-			ncBad, err = nats.Connect(s.ClientURL(), nats.NoReconnect())
-			if ncBad != nil {
-				ncBad.Close()
-			}
-			require_Error(t, err)
+			// Case 1: scoped signing key rejected.
+			requireRejected(scopedSK, accID)
+
+			// Case 2: account identity key rejected under operator or account StrictSigningKeyUsage.
+			requireRejected(accKP, "")
 
 			// Case 3: unknown key rejected (even when encrypted).
-			mu.Lock()
-			respSigner = unknownKP
-			respIssAcc = accID
-			mu.Unlock()
-			ncBad, err = nats.Connect(s.ClientURL(), nats.NoReconnect())
-			if ncBad != nil {
-				ncBad.Close()
-			}
-			require_Error(t, err)
+			requireRejected(unknownKP, accID)
 		})
 	}
 

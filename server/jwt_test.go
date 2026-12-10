@@ -10856,8 +10856,9 @@ func TestJWTPQExpiredPreloadDoesNotAbortDirResolverStartup(t *testing.T) {
 func TestJWTActivationNegativeSignerChecks(t *testing.T) {
 	// Verify for both classical Ed25519 and PQ ML-DSA-44 exporter accounts:
 	// 1. Activation signed by a scoped signing key is rejected.
-	// 2. Activation signed by the account identity key under operator StrictSigningKeyUsage is rejected.
-	// 3. Activation signed by a valid unscoped signing key succeeds.
+	// 2. Activation signed by the account identity key under operator or account StrictSigningKeyUsage is rejected.
+	// 3. Activation signed by an unknown key is rejected.
+	// 4. Activation signed by a valid unscoped signing key succeeds.
 	for _, tc := range []struct {
 		name string
 		alg  nkeys.Alg
@@ -10873,11 +10874,18 @@ func TestJWTActivationNegativeSignerChecks(t *testing.T) {
 			require_NoError(t, err)
 			opSKPub, _ := opSK.PublicKey()
 
-			oc := jwt.NewOperatorClaims(opPub)
-			oc.Name = "OP-STRICT"
-			oc.StrictSigningKeyUsage = true
-			oc.SigningKeys.Add(opSKPub)
-			_, err = oc.Encode(opKP)
+			newOperator := func(strict bool) *jwt.OperatorClaims {
+				oc := jwt.NewOperatorClaims(opPub)
+				oc.Name = "OP"
+				oc.StrictSigningKeyUsage = strict
+				oc.SigningKeys.Add(opSKPub)
+				_, err := oc.Encode(opKP)
+				require_NoError(t, err)
+				return oc
+			}
+			ocStrict, ocLoose := newOperator(true), newOperator(false)
+
+			unknownKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, tc.alg)
 			require_NoError(t, err)
 
 			expKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, tc.alg)
@@ -10915,6 +10923,9 @@ func TestJWTActivationNegativeSignerChecks(t *testing.T) {
 			})
 			expJWT, err := expAC.Encode(opSK)
 			require_NoError(t, err)
+			expAC.StrictSigningKeyUsage = true
+			expStrictJWT, err := expAC.Encode(opSK)
+			require_NoError(t, err)
 
 			makeActivation := func(signer nkeys.KeyPair, setIssuerAccount bool) string {
 				act := jwt.NewActivationClaims(impID)
@@ -10929,14 +10940,18 @@ func TestJWTActivationNegativeSignerChecks(t *testing.T) {
 			}
 
 			for _, sub := range []struct {
-				name       string
-				signer     nkeys.KeyPair
-				issAccount bool
-				expectOK   bool
+				name          string
+				signer        nkeys.KeyPair
+				issAccount    bool
+				accountStrict bool
+				expectOK      bool
 			}{
-				{"scoped_signer_rejected", expScopedSK, true, false},
-				{"identity_key_under_strict_rejected", expKP, false, false},
-				{"unscoped_signer_accepted", expUnscopedSK, true, true},
+				{"scoped_signer_rejected", expScopedSK, true, false, false},
+				{"identity_key_under_strict_rejected", expKP, false, false, false},
+				{"identity_key_under_account_strict_rejected", expKP, false, true, false},
+				{"unknown_signer_rejected", unknownKP, true, false, false},
+				{"unscoped_signer_accepted", expUnscopedSK, true, false, true},
+				{"unscoped_signer_under_account_strict_accepted", expUnscopedSK, true, true, true},
 			} {
 				t.Run(sub.name, func(t *testing.T) {
 					impAC := jwt.NewAccountClaims(impPub)
@@ -10952,8 +10967,13 @@ func TestJWTActivationNegativeSignerChecks(t *testing.T) {
 					impJWT, ierr := impAC.Encode(opSK)
 					require_NoError(t, ierr)
 
+					// Either the operator or the exporter account is strict.
+					oc, expAccJWT := ocStrict, expJWT
+					if sub.accountStrict {
+						oc, expAccJWT = ocLoose, expStrictJWT
+					}
 					mr := &MemAccResolver{}
-					require_NoError(t, mr.Store(expID, expJWT))
+					require_NoError(t, mr.Store(expID, expAccJWT))
 					require_NoError(t, mr.Store(impID, impJWT))
 
 					opts := DefaultOptions()
