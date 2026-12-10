@@ -3044,6 +3044,7 @@ type HealthzOptions struct {
 	JSServerOnly         bool   `json:"js-server-only,omitempty"`
 	JSMetaOnly           bool   `json:"js-meta-only,omitempty"`
 	LeafRemotesConnected bool   `json:"leaf-remotes-connected,omitempty"`
+	OperatorsValid       bool   `json:"operators-valid,omitempty"`
 	Account              string `json:"account,omitempty"`
 	Stream               string `json:"stream,omitempty"`
 	Consumer             string `json:"consumer,omitempty"`
@@ -3625,6 +3626,10 @@ func (s *Server) HandleHealthz(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	operatorsValid, err := decodeBool(w, r, "operators-valid")
+	if err != nil {
+		return
+	}
 
 	includeDetails, err := decodeBool(w, r, "details")
 	if err != nil {
@@ -3637,6 +3642,7 @@ func (s *Server) HandleHealthz(w http.ResponseWriter, r *http.Request) {
 		JSServerOnly:         jsServerOnly,
 		JSMetaOnly:           jsMetaOnly,
 		LeafRemotesConnected: leafRemotesConnected,
+		OperatorsValid:       operatorsValid,
 		Account:              r.URL.Query().Get("account"),
 		Stream:               r.URL.Query().Get("stream"),
 		Consumer:             r.URL.Query().Get("consumer"),
@@ -3742,6 +3748,20 @@ func (s *Server) healthz(opts *HealthzOptions) *HealthStatus {
 			}
 			for _, e := range errs {
 				health.Errors = append(health.Errors, HealthzError{Type: HealthzErrorConn, Error: e})
+			}
+			return health
+		}
+	}
+
+	// If requested, make sure a trusted operator is still valid, opt-in since a restart can't recover from it.
+	if opts.OperatorsValid {
+		if err := s.expiredTrustedOperatorsError(); err != nil {
+			health.StatusCode = http.StatusServiceUnavailable
+			health.Status = na
+			if !details {
+				health.Error = err.Error()
+			} else {
+				health.Errors = append(health.Errors, HealthzError{Type: HealthzErrorConn, Error: err.Error()})
 			}
 			return health
 		}

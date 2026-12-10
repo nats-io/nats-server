@@ -2134,6 +2134,36 @@ func (s *Server) resolveOperatorKeyWithTimeCheckLocked(issuerID string, checkTim
 	return _EMPTY_, false
 }
 
+// expiredTrustedOperatorsError returns an error once no trusted operator is valid anymore.
+// Logins and account updates then fail until a renewed operator JWT is reloaded.
+func (s *Server) expiredTrustedOperatorsError() error {
+	ops := s.getOpts().TrustedOperators
+	if len(ops) == 0 {
+		return nil
+	}
+	now := time.Now().Unix()
+	// Report the operator that expired last, or else the one that becomes valid first.
+	var expired, notYetValid *jwt.OperatorClaims
+	for _, op := range ops {
+		switch {
+		case op.Expires > 0 && now >= op.Expires:
+			if expired == nil || op.Expires > expired.Expires {
+				expired = op
+			}
+		case op.NotBefore > now:
+			if notYetValid == nil || op.NotBefore < notYetValid.NotBefore {
+				notYetValid = op
+			}
+		default:
+			return nil
+		}
+	}
+	if expired != nil {
+		return fmt.Errorf("trusted operator %q JWT expired at %s", expired.Subject, time.Unix(expired.Expires, 0).UTC().Format(time.RFC3339))
+	}
+	return fmt.Errorf("trusted operator %q JWT is not valid before %s", notYetValid.Subject, time.Unix(notYetValid.NotBefore, 0).UTC().Format(time.RFC3339))
+}
+
 func (s *Server) resolveOperatorKey(issuerID string) (string, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
