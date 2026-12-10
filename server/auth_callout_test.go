@@ -6040,6 +6040,110 @@ func TestAuthCalloutAltServerIDSystemRequests(t *testing.T) {
 	}
 }
 
+func TestAuthCalloutAltServerIDSystemRequestsPQIssuerConfigMode(t *testing.T) {
+	// Classical server, ML-DSA-44 config-mode issuer: the request is signed with the server's PQ alt key.
+	issuerKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	issuerPub, _ := issuerKP.PublicKey()
+
+	conf := createConfFile(t, fmt.Appendf(nil, `
+		port: -1
+		system_account: SYS
+		accounts {
+			AUTH: { users: [{user: auth, password: pwd}] }
+			SYS: { users: [{user: sys, password: pwd}] }
+		}
+		authorization {
+			auth_callout {
+				issuer: %s
+				auth_users: [auth, sys]
+				account: AUTH
+			}
+		}
+	`, issuerPub))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+	require_False(t, nkeys.Algorithm(s.ID()).IsPostQuantum())
+
+	authNC, err := nats.Connect(s.ClientURL(), nats.UserInfo("auth", "pwd"))
+	require_NoError(t, err)
+	defer authNC.Close()
+
+	var mu sync.Mutex
+	var altServerID string
+	var clientCID uint64
+	_, err = authNC.Subscribe(AuthCalloutSubject, func(m *nats.Msg) {
+		req, err := jwt.DecodeAuthorizationRequestClaims(string(m.Data))
+		if err != nil {
+			return
+		}
+		mu.Lock()
+		altServerID = req.Server.ID
+		clientCID = req.ClientInformation.ID
+		mu.Unlock()
+		uc := jwt.NewUserClaims(req.UserNkey)
+		uc.Audience = "AUTH"
+		uJWT, err := uc.Encode(issuerKP)
+		if err != nil {
+			return
+		}
+		rc := jwt.NewAuthorizationResponseClaims(req.UserNkey)
+		rc.Audience = req.Server.ID
+		rc.Jwt = uJWT
+		rJWT, err := rc.Encode(issuerKP)
+		if err != nil {
+			return
+		}
+		_ = m.Respond([]byte(rJWT))
+	})
+	require_NoError(t, err)
+	require_NoError(t, authNC.Flush())
+
+	closedCh := make(chan struct{}, 1)
+	clientNC, err := nats.Connect(s.ClientURL(), nats.UserInfo("user", "pwd"), nats.NoReconnect(), nats.ClosedHandler(func(_ *nats.Conn) {
+		select {
+		case closedCh <- struct{}{}:
+		default:
+		}
+	}))
+	require_NoError(t, err)
+	defer clientNC.Close()
+
+	mu.Lock()
+	gotAltID, gotCID := altServerID, clientCID
+	mu.Unlock()
+	require_NotEqual(t, gotAltID, s.ID())
+	require_Equal(t, nkeys.Algorithm(gotAltID), nkeys.AlgMLDSA44)
+	require_True(t, gotCID > 0)
+
+	sysNC, err := nats.Connect(s.ClientURL(), nats.UserInfo("sys", "pwd"))
+	require_NoError(t, err)
+	defer sysNC.Close()
+
+	// $SYS.REQ.SERVER.<altID>.IDZ returns this server's canonical ID.
+	resp, err := sysNC.Request(fmt.Sprintf("$SYS.REQ.SERVER.%s.IDZ", gotAltID), nil, 2*time.Second)
+	require_NoError(t, err)
+	var idResp ServerID
+	require_NoError(t, json.Unmarshal(resp.Data, &idResp))
+	require_Equal(t, idResp.ID, s.ID())
+
+	// $SYS.REQ.SERVER.<altID>.VARZ succeeds.
+	resp, err = sysNC.Request(fmt.Sprintf("$SYS.REQ.SERVER.%s.VARZ", gotAltID), nil, 2*time.Second)
+	require_NoError(t, err)
+	require_Contains(t, string(resp.Data), s.ID())
+
+	// $SYS.REQ.SERVER.<altID>.KICK disconnects the callout-authenticated client by CID.
+	kickPayload, err := json.Marshal(&KickClientReq{CID: gotCID})
+	require_NoError(t, err)
+	_, err = sysNC.Request(fmt.Sprintf("$SYS.REQ.SERVER.%s.KICK", gotAltID), kickPayload, 2*time.Second)
+	require_NoError(t, err)
+	select {
+	case <-closedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Expected client to be disconnected via alternate server ID KICK")
+	}
+}
+
 func TestAuthCalloutAltServerIDDroppedWhenPQKeyReplaced(t *testing.T) {
 	tmpl := `
 		port: -1
