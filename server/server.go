@@ -178,8 +178,14 @@ type Server struct {
 	mu                  sync.RWMutex
 	reloadMu            sync.RWMutex // Write-locked when a config reload is taking place ONLY
 	kp                  nkeys.KeyPair
+	legacyKP            nkeys.KeyPair // Classical Ed25519 keypair for auth-callout compatibility
+	legacyPub           string        // Canonical ID (N...) of legacyKP
+	pqKP                nkeys.KeyPair // Post-quantum ML-DSA keypair for auth-callout requests
+	pqPub               string        // Canonical ID (NPQ...) of pqKP
 	xkp                 nkeys.KeyPair
 	xpub                string
+	pqxkp               nkeys.KeyPair
+	pqxpub              string
 	info                Info
 	configFile          string
 	optsMu              sync.RWMutex
@@ -200,6 +206,7 @@ type Server struct {
 	tmpAccounts         sync.Map // Temporarily stores accounts that are being built
 	activeAccounts      int32
 	accResolver         AccountResolver
+	lastOpExpErr        atomic.Int64 // Unix seconds of last expired/not-yet-valid operator error log
 	clients             map[uint64]*client
 	routes              map[string][]*client
 	remoteRoutePoolSize map[string]int                // Map for remote's configure route pool size
@@ -287,9 +294,14 @@ type Server struct {
 	ldmCh chan bool
 
 	// Trusted public operator keys.
-	trustedKeys []string
+	trustedKeys   []string
+	trustedKeyMap map[string][]trustedOperatorKey
+	// Lock-free indicator of operator mode (true iff trustedKeys != nil).
+	operatorMode atomic.Bool
 	// map of trusted keys to operator setting StrictSigningKeyUsage
 	strictSigningKeyUsage map[string]struct{}
+	// Allowed JOSE/NKey algorithms policy (lock-free atomic snapshot).
+	allowedPolicy atomic.Pointer[allowedAlgsPolicy]
 
 	// We use this to minimize mem copies for requests to monitoring
 	// endpoint /varz (when it comes from http).
@@ -396,8 +408,10 @@ func getSystemAccountIssuer(operators []*jwt.OperatorClaims, systemAccount strin
 	// operators must use a signing key; all others may use their identity key.
 	accountIssuer := func(op *jwt.OperatorClaims) string {
 		if op.StrictSigningKeyUsage {
-			if len(op.SigningKeys) > 0 {
-				return op.SigningKeys[0]
+			for _, key := range op.SigningKeys {
+				if kid := canonicalKeyID(key); kid != op.Subject {
+					return kid
+				}
 			}
 			return _EMPTY_
 		}
@@ -746,16 +760,45 @@ func NewServer(opts *Options) (*Server, error) {
 	tlsReq := opts.TLSConfig != nil
 	verify := (tlsReq && opts.TLSConfig.ClientAuth == tls.RequireAndVerifyClientCert)
 
-	// Create our server's nkey identity.
-	kp, _ := nkeys.CreateServer()
-	pub, _ := kp.PublicKey()
+	// Validate some options. This is here because we cannot assume that
+	// server will always be started with configuration parsing (that could
+	// report issues). Its options can be (incorrectly) set by hand when
+	// server is embedded. If there is an error, return nil.
+	if err := validateOptions(opts); err != nil {
+		return nil, err
+	}
 
-	// Create an xkey for encrypting messages from this server.
-	var xkp nkeys.KeyPair
-	var xpub string
+	// Create our server's nkey identity matching options and allowed_algorithms.
+	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteServer, serverKeyAlgForOptions(opts))
+	pub, _ := kp.ID()
+
+	// Maintain a classical Ed25519 server keypair strictly for backwards-compatible
+	// auth-callout request signing, and a PQ ML-DSA server keypair so servers that
+	// start classical and SIGHUP-rotate to a PQ operator can immediately sign PQ
+	// auth-callout requests without restarting.
+	legacyKP, legacyPub := kp, pub
+	if kp.Algorithm() != nkeys.AlgEd25519 {
+		legacyKP, _ = nkeys.CreatePairWithAlg(nkeys.PrefixByteServer, nkeys.AlgEd25519)
+		legacyPub, _ = legacyKP.ID()
+	}
+	var pqKP nkeys.KeyPair
+	var pqPub string
+	if kp.Algorithm().IsPostQuantum() {
+		pqKP, pqPub = kp, pub
+	} else if pqAlg := preferredPQServerKeyAlg(opts); pqAlg.IsPostQuantum() {
+		pqKP, _ = nkeys.CreatePairWithAlg(nkeys.PrefixByteServer, pqAlg)
+		pqPub, _ = pqKP.ID()
+	}
+
+	// Create xkeys (classical X25519 and post-quantum X-Wing) for encrypting
+	// messages from this server so both xkv1 and xkv2 callouts work simultaneously.
+	var xkp, pqxkp nkeys.KeyPair
+	var xpub, pqxpub string
 	if !fips140.Enabled() {
-		xkp, _ = nkeys.CreateCurveKeys()
+		xkp, _ = nkeys.CreatePairWithAlg(nkeys.PrefixByteCurve, nkeys.AlgX25519)
 		xpub, _ = xkp.PublicKey()
+		pqxkp, _ = nkeys.CreatePairWithAlg(nkeys.PrefixByteCurve, nkeys.AlgXWingMLDSA44)
+		pqxpub, _ = pqxkp.PublicKey()
 	}
 
 	serverName := pub
@@ -764,14 +807,6 @@ func NewServer(opts *Options) (*Server, error) {
 	}
 
 	httpBasePath := normalizeBasePath(opts.HTTPBasePath)
-
-	// Validate some options. This is here because we cannot assume that
-	// server will always be started with configuration parsing (that could
-	// report issues). Its options can be (incorrectly) set by hand when
-	// server is embedded. If there is an error, return nil.
-	if err := validateOptions(opts); err != nil {
-		return nil, err
-	}
 
 	info := Info{
 		ID:           pub,
@@ -802,8 +837,14 @@ func NewServer(opts *Options) (*Server, error) {
 
 	s := &Server{
 		kp:                 kp,
+		legacyKP:           legacyKP,
+		legacyPub:          legacyPub,
+		pqKP:               pqKP,
+		pqPub:              pqPub,
 		xkp:                xkp,
 		xpub:               xpub,
+		pqxkp:              pqxkp,
+		pqxpub:             pqxpub,
 		configFile:         opts.ConfigFile,
 		info:               info,
 		opts:               opts,
@@ -840,6 +881,9 @@ func NewServer(opts *Options) (*Server, error) {
 	if opts.TLSRateLimit > 0 {
 		s.connRateCounter = newRateCounter(opts.tlsConfigOpts.RateLimit)
 	}
+
+	// Initialize allowed algorithms policy.
+	s.setAllowedAlgorithmsLocked(opts.AllowedAlgorithms)
 
 	// Trusted root operator keys.
 	if !s.processTrustedKeys() {
@@ -987,8 +1031,12 @@ func NewServer(opts *Options) (*Server, error) {
 			if a == nil {
 				sac := NewAccount(opts.SystemAccount)
 				sac.Issuer = getSystemAccountIssuer(opts.TrustedOperators, opts.SystemAccount)
-				sac.signingKeys = map[string]jwt.Scope{}
-				sac.signingKeys[opts.SystemAccount] = nil
+				// Keep classical-only Ed25519 operator cold SYS bootstrap backwards-compatible;
+				// for PQ operators, strict signing, or Ed25519 disallowed, leave sac.signingKeys
+				// empty so cold placeholders never silently authorize legacy signing keys.
+				if s.allowColdSysBootstrapKey(opts) {
+					sac.signingKeys = map[string]jwt.Scope{opts.SystemAccount: nil}
+				}
 				s.registerAccountNoLock(sac)
 			}
 		}
@@ -1205,6 +1253,10 @@ func validatePinnedCerts(pinned PinnedCertSet) error {
 }
 
 func validateOptions(o *Options) error {
+	return validateOptionsWithOperatorTimeCheck(o, true)
+}
+
+func validateOptionsWithOperatorTimeCheck(o *Options, checkOperatorTime bool) error {
 	if o.LameDuckDuration > 0 && o.LameDuckGracePeriod >= o.LameDuckDuration {
 		return fmt.Errorf("lame duck grace period (%v) should be strictly lower than lame duck duration (%v)",
 			o.LameDuckGracePeriod, o.LameDuckDuration)
@@ -1216,8 +1268,11 @@ func validateOptions(o *Options) error {
 	if o.ServerName != _EMPTY_ && strings.Contains(o.ServerName, " ") {
 		return errors.New("server name cannot contain spaces")
 	}
+	if err := validateAllowedAlgorithms(o.AllowedAlgorithms); err != nil {
+		return err
+	}
 	// Check that the trust configuration is correct.
-	if err := validateTrustedOperators(o); err != nil {
+	if err := validateTrustedOperatorsWithTimeCheck(o, checkOperatorTime); err != nil {
 		return err
 	}
 	// Check on leaf nodes which will require a system
@@ -1576,12 +1631,37 @@ func (s *Server) configureAccounts(reloading bool) (map[string]struct{}, error) 
 // properly formed but do not enforce expiration etc.
 // Lock is held on entry, but may be released/reacquired during this call.
 func (s *Server) configureResolver() error {
+	return s.configureResolverWithReload(false)
+}
+
+func (s *Server) configureResolverWithReload(isReload bool) error {
 	opts := s.getOpts()
-	s.accResolver = opts.AccountResolver
-	if opts.AccountResolver != nil {
+	prevResolver := s.accResolver
+	// On config reload, preserve an already-started DirAccResolver/CacheDirAccResolver
+	// pointing to the same directory so its server pointer, verifier, and callbacks
+	// stay attached (closing the unstarted duplicate parsed from the config file).
+	keepExistingDirResolver := false
+	if s.accResolver != nil && opts.AccountResolver != nil && s.accResolver != opts.AccountResolver {
+		switch cur := s.accResolver.(type) {
+		case *DirAccResolver:
+			if next, ok := opts.AccountResolver.(*DirAccResolver); ok && cur.Server != nil && cur.directory == next.directory {
+				next.Close()
+				keepExistingDirResolver = true
+			}
+		case *CacheDirAccResolver:
+			if next, ok := opts.AccountResolver.(*CacheDirAccResolver); ok && cur.Server != nil && cur.directory == next.directory {
+				next.Close()
+				keepExistingDirResolver = true
+			}
+		}
+	}
+	if !keepExistingDirResolver {
+		s.accResolver = opts.AccountResolver
+	}
+	if s.accResolver != nil {
 		// For URL resolver, set the TLSConfig if specified.
 		if opts.AccountResolverTLSConfig != nil {
-			if ar, ok := opts.AccountResolver.(*URLAccResolver); ok {
+			if ar, ok := s.accResolver.(*URLAccResolver); ok {
 				if t, ok := ar.c.Transport.(*http.Transport); ok {
 					t.CloseIdleConnections()
 					t.TLSClientConfig = opts.AccountResolverTLSConfig.Clone()
@@ -1597,16 +1677,174 @@ func (s *Server) configureResolver() error {
 			if ar.IsReadOnly() {
 				return fmt.Errorf("resolver preloads only available for writeable resolver types MEM/DIR/CACHE_DIR")
 			}
-			for k, v := range opts.resolverPreloads {
-				_, err := jwt.DecodeAccountClaims(v)
-				if err != nil {
-					return fmt.Errorf("preload account error for %q: %v", k, err)
+			// Ensure directory resolvers verify signatures on preload writes even before Start(s).
+			switch dar := ar.(type) {
+			case *DirAccResolver:
+				dar.Lock()
+				if dar.DirJWTStore.verify == nil {
+					dar.DirJWTStore.verify = s.verifyAccountClaimsForStore
 				}
-				ar.Store(k, v)
+				if dar.DirJWTStore.verifyDelete == nil {
+					dar.DirJWTStore.verifyDelete = s.verifyDeleteClaimForStore
+				}
+				dar.Unlock()
+			case *CacheDirAccResolver:
+				dar.Lock()
+				if dar.DirJWTStore.verify == nil {
+					dar.DirJWTStore.verify = s.verifyAccountClaimsForStore
+				}
+				if dar.DirJWTStore.verifyDelete == nil {
+					dar.DirJWTStore.verifyDelete = s.verifyDeleteClaimForStore
+				}
+				dar.Unlock()
+			}
+			var (
+				entries []resolverPreloadEntry
+				err     error
+			)
+			if isReload && prevResolver != nil {
+				// On reload, unchanged preloads that were already stored in prevResolver
+				// are verified without failing on operator exp/nbf so unrelated reloads
+				// do not drop existing accounts while the operator is expired. New or
+				// modified preloads still enforce operator exp/nbf.
+				// For directory resolvers, check local disk only (LoadAcc) to avoid
+				// blocking reload on network Fetch timeouts for newly added preloads.
+				fetchLocalPrev := func(id string) (string, error) {
+					switch pr := prevResolver.(type) {
+					case *DirAccResolver:
+						return pr.LoadAcc(id)
+					case *CacheDirAccResolver:
+						return pr.LoadAcc(id)
+					default:
+						return prevResolver.Fetch(id)
+					}
+				}
+				unchanged := make(map[string]string)
+				changed := make(map[string]string)
+				for k, v := range opts.resolverPreloads {
+					if prevJWT, ferr := fetchLocalPrev(canonicalKeyID(k)); ferr == nil && prevJWT == v {
+						unchanged[k] = v
+					} else {
+						changed[k] = v
+					}
+				}
+				if len(unchanged) > 0 {
+					e, verr := validateResolverPreloads(unchanged, s.resolveOperatorKeyIgnoringExpiry, s.verifyOptions(), s.Warnf)
+					if verr != nil {
+						return verr
+					}
+					// Only re-store unchanged preloads when switching to a fresh resolver
+					// (e.g. MemAccResolver). When keeping an existing DirAccResolver /
+					// CacheDirAccResolver (ar == prevResolver), unchanged entries are
+					// already persisted on disk and ar.Store would re-run strict expiry checks.
+					if ar != prevResolver {
+						entries = append(entries, e...)
+					}
+				}
+				if len(changed) > 0 {
+					if e, verr := validateResolverPreloads(changed, s.resolveOperatorKey, s.verifyOptions(), s.Warnf); verr != nil {
+						return verr
+					} else {
+						entries = append(entries, e...)
+					}
+				}
+			} else {
+				entries, err = validateResolverPreloads(opts.resolverPreloads, s.resolveOperatorKey, s.verifyOptions(), s.Warnf)
+				if err != nil {
+					return err
+				}
+			}
+			for _, e := range entries {
+				if err := ar.Store(e.key, e.jwt); err != nil {
+					if errors.Is(err, errJWTReissued) {
+						s.Warnf("Skipping preloaded account [%s]: %v", e.origKey, err)
+						continue
+					}
+					return fmt.Errorf("preload account error for %q: %v", e.origKey, err)
+				}
 			}
 		}
 	}
 	return nil
+}
+
+type resolverPreloadEntry struct {
+	origKey string
+	key     string
+	jwt     string
+}
+
+func validateResolverPreloads(
+	preloads map[string]string,
+	resolveKey jwt.KeyResolver,
+	verifyOpts []jwt.VerifyOption,
+	warnf func(format string, v ...any),
+) ([]resolverPreloadEntry, error) {
+	if len(preloads) == 0 {
+		return nil, nil
+	}
+	entries := make([]resolverPreloadEntry, 0, len(preloads))
+	for k, v := range preloads {
+		ut, err := jwt.ParseUnverified(v)
+		if err != nil {
+			return nil, fmt.Errorf("preload account error for %q: %v", k, err)
+		}
+		if ut.Type() != jwt.AccountClaim {
+			return nil, fmt.Errorf("preload account error for %q: expected account claim, got %q", k, ut.Type())
+		}
+		keyID := canonicalKeyID(k)
+		if ut.Subject() != _EMPTY_ && ut.Subject() != keyID {
+			return nil, fmt.Errorf("preload account error for %q: jwt subject %q does not match preload key", k, ut.Subject())
+		}
+		if _, err := ut.Verify(resolveKey, verifyOpts...); err != nil {
+			if errors.Is(err, jwt.ErrAlgorithmNotAllowed) {
+				if warnf != nil {
+					warnf("Preloaded account [%s] rejected by allowed_algorithms: %v", k, err)
+				}
+				continue
+			}
+			if errors.Is(err, jwt.ErrUnknownIssuer) {
+				if warnf != nil {
+					warnf("Skipping preloaded account [%s]: issuer %q is not trusted", k, ut.Issuer())
+				}
+				continue
+			}
+			return nil, fmt.Errorf("preload account error for %q: %v", k, err)
+		}
+		entries = append(entries, resolverPreloadEntry{
+			origKey: k,
+			key:     keyID,
+			jwt:     v,
+		})
+	}
+	return entries, nil
+}
+
+func validateResolverPreloadsForOpts(opts *Options) error {
+	if opts == nil || len(opts.resolverPreloads) == 0 {
+		return nil
+	}
+	if opts.AccountResolver != nil && opts.AccountResolver.IsReadOnly() {
+		return fmt.Errorf("resolver preloads only available for writeable resolver types MEM/DIR/CACHE_DIR")
+	}
+	expandedAlgs, _ := expandAllowedAlgorithms(opts.AllowedAlgorithms)
+	allowedKeyAlgs := allowedKeyAlgsFromList(expandedAlgs)
+	var verifyOpts []jwt.VerifyOption
+	if len(expandedAlgs) > 0 {
+		verifyOpts = []jwt.VerifyOption{jwt.WithAllowedAlgorithms(expandedAlgs...)}
+	}
+	resolveKey := func(issuerID string) (string, bool) {
+		for _, tk := range opts.TrustedKeys {
+			if canonicalKeyID(tk) == issuerID {
+				if _, ok := allowedKeyAlgs[nkeys.Algorithm(tk)]; ok {
+					return tk, true
+				}
+			}
+		}
+		return _EMPTY_, false
+	}
+	_, err := validateResolverPreloads(opts.resolverPreloads, resolveKey, verifyOpts, nil)
+	return err
 }
 
 // This will check preloads for validation issues.
@@ -1614,9 +1852,36 @@ func (s *Server) checkResolvePreloads() {
 	opts := s.getOpts()
 	// We can just check the read-only opts versions here, that way we do not need
 	// to grab server lock or access s.accResolver.
+	resolveFromOpts := func(issuerID string) (string, bool) {
+		for _, tk := range opts.TrustedKeys {
+			if canonicalKeyID(tk) == issuerID {
+				return tk, true
+			}
+		}
+		for _, op := range opts.TrustedOperators {
+			if pub, ok := op.ResolveKey(issuerID); ok {
+				return pub, true
+			}
+		}
+		return _EMPTY_, false
+	}
+	verifyOpts := s.verifyOptions()
 	for k, v := range opts.resolverPreloads {
-		claims, err := jwt.DecodeAccountClaims(v)
-		if err != nil {
+		ut, err := jwt.ParseUnverified(v)
+		if err != nil || ut.Type() != jwt.AccountClaim {
+			s.Errorf("Preloaded account [%s] not valid", k)
+			continue
+		}
+		var claims *jwt.AccountClaims
+		if verified, err := ut.Verify(resolveFromOpts, verifyOpts...); err == nil {
+			claims, _ = verified.(*jwt.AccountClaims)
+		} else if errors.Is(err, jwt.ErrUnknownIssuer) {
+			claims, _ = ut.UnverifiedClaims().(*jwt.AccountClaims)
+		} else {
+			s.Errorf("Preloaded account [%s] not valid", k)
+			continue
+		}
+		if claims == nil {
 			s.Errorf("Preloaded account [%s] not valid", k)
 			continue
 		}
@@ -1677,6 +1942,240 @@ func (s *Server) ActivePeers() (peers []string) {
 	return peers
 }
 
+type trustedOperatorKey struct {
+	pubKey    string
+	opSubject string
+	opSubjAlg nkeys.Alg
+	opJWTAlg  string
+	notBefore int64
+	expires   int64
+}
+
+func (k trustedOperatorKey) isActive(now int64) bool {
+	if k.notBefore > 0 && k.notBefore > now {
+		return false
+	}
+	if k.expires > 0 && now >= k.expires {
+		return false
+	}
+	return true
+}
+
+type allowedAlgsPolicy struct {
+	algs            []string
+	algSet          map[string]struct{}
+	keyAlgs         map[nkeys.Alg]struct{}
+	expandedEd25519 bool
+}
+
+func (s *Server) setAllowedAlgorithmsLocked(algs []string) bool {
+	expanded, expandedEd := expandAllowedAlgorithms(algs)
+	var algSet map[string]struct{}
+	if len(expanded) > 0 {
+		algSet = make(map[string]struct{}, len(expanded))
+		for _, a := range expanded {
+			algSet[strings.ToLower(a)] = struct{}{}
+		}
+	}
+	s.allowedPolicy.Store(&allowedAlgsPolicy{
+		algs:            expanded,
+		algSet:          algSet,
+		keyAlgs:         allowedKeyAlgsFromList(expanded),
+		expandedEd25519: expandedEd,
+	})
+	return expandedEd
+}
+
+func (s *Server) verifyOptions() []jwt.VerifyOption {
+	p := s.allowedPolicy.Load()
+	if p == nil || len(p.algs) == 0 {
+		return nil
+	}
+	return []jwt.VerifyOption{jwt.WithAllowedAlgorithms(p.algs...)}
+}
+
+func (s *Server) isKeyAlgorithmAllowed(alg nkeys.Alg) bool {
+	p := s.allowedPolicy.Load()
+	if p == nil {
+		return true
+	}
+	_, ok := p.keyAlgs[alg]
+	return ok
+}
+
+func (s *Server) isJWTAlgorithmAllowed(alg string) bool {
+	p := s.allowedPolicy.Load()
+	if p == nil || len(p.algSet) == 0 {
+		return true
+	}
+	_, ok := p.algSet[strings.ToLower(alg)]
+	return ok
+}
+
+func (s *Server) serverXKeyFor(remotePubXKey string) (nkeys.KeyPair, string) {
+	if nkeys.Algorithm(remotePubXKey) == nkeys.AlgXWingMLDSA44 {
+		return s.pqxkp, s.pqxpub
+	}
+	return s.xkp, s.xpub
+}
+
+// allowColdSysBootstrapKey keeps classical-only Ed25519 cold-node SYS bootstrap
+// backwards-compatible while leaving sac.signingKeys empty for PQ operators,
+// Operator.StrictSigningKeyUsage, or Ed25519 disallowed.
+func (s *Server) allowColdSysBootstrapKey(opts *Options) bool {
+	if opts == nil || nkeys.Algorithm(opts.SystemAccount) != nkeys.AlgEd25519 {
+		return false
+	}
+	if !s.isKeyAlgorithmAllowed(nkeys.AlgEd25519) {
+		return false
+	}
+	for _, op := range opts.TrustedOperators {
+		if op.StrictSigningKeyUsage || nkeys.Algorithm(op.Subject).IsPostQuantum() {
+			return false
+		}
+	}
+	return true
+}
+
+// authCalloutSigner returns the signing keypair and server ID for an outgoing
+// auth-callout request, enforcing the server's active allowed_algorithms policy.
+func (s *Server) authCalloutSigner(classical bool) (nkeys.KeyPair, string, error) {
+	if classical {
+		if !s.isKeyAlgorithmAllowed(nkeys.AlgEd25519) {
+			return nil, _EMPTY_, fmt.Errorf("classical auth callout requires %s, which is disallowed by allowed_algorithms", jwt.AlgorithmNkey)
+		}
+		s.ensureAltServerIDSubscribed(s.legacyPub)
+		return s.legacyKP, s.legacyPub, nil
+	}
+	if s.kp.Algorithm().IsPostQuantum() && s.isKeyAlgorithmAllowed(s.kp.Algorithm()) {
+		return s.kp, s.info.ID, nil
+	}
+	s.mu.RLock()
+	pqKP, pqPub := s.pqKP, s.pqPub
+	s.mu.RUnlock()
+	if pqKP != nil && s.isKeyAlgorithmAllowed(pqKP.Algorithm()) {
+		s.ensureAltServerIDSubscribed(pqPub)
+		return pqKP, pqPub, nil
+	}
+	// If allowed_algorithms was reloaded to a different PQ algorithm (e.g. ML-DSA-65),
+	// create an allowed PQ callout signing keypair on demand.
+	if alg := preferredPQServerKeyAlg(s.getOpts()); alg.IsPostQuantum() && s.isKeyAlgorithmAllowed(alg) {
+		newKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteServer, alg)
+		if err != nil {
+			return nil, _EMPTY_, err
+		}
+		newPub, err := newKP.ID()
+		if err != nil {
+			return nil, _EMPTY_, err
+		}
+		s.mu.Lock()
+		if s.pqKP == nil || !s.isKeyAlgorithmAllowed(s.pqKP.Algorithm()) {
+			s.pqKP = newKP
+			s.pqPub = newPub
+		}
+		pqKP, pqPub = s.pqKP, s.pqPub
+		s.mu.Unlock()
+		s.ensureAltServerIDSubscribed(pqPub)
+		return pqKP, pqPub, nil
+	}
+	return nil, _EMPTY_, fmt.Errorf("no post-quantum server signing key algorithm is permitted by allowed_algorithms")
+}
+
+const operatorExpiryErrInterval = int64(time.Minute / time.Second)
+
+func (s *Server) resolveOperatorKeyLocked(issuerID string) (string, bool) {
+	return s.resolveOperatorKeyWithTimeCheckLocked(issuerID, true)
+}
+
+func (s *Server) resolveOperatorKeyWithTimeCheckLocked(issuerID string, checkTime bool) (string, bool) {
+	if issuerID == _EMPTY_ {
+		return _EMPTY_, false
+	}
+	now := time.Now().UTC().Unix()
+	var inactiveEntry *trustedOperatorKey
+	if entries, ok := s.trustedKeyMap[issuerID]; ok && len(entries) > 0 {
+		for i := range entries {
+			e := &entries[i]
+			if checkTime && !e.isActive(now) {
+				inactiveEntry = e
+				continue
+			}
+			if !s.isKeyAlgorithmAllowed(nkeys.Algorithm(e.pubKey)) {
+				continue
+			}
+			if e.opSubjAlg != nkeys.AlgUnknown && !s.isKeyAlgorithmAllowed(e.opSubjAlg) {
+				continue
+			}
+			if e.opJWTAlg != _EMPTY_ && !s.isJWTAlgorithmAllowed(e.opJWTAlg) {
+				continue
+			}
+			return e.pubKey, true
+		}
+	} else {
+		for _, tk := range s.trustedKeys {
+			if canonicalKeyID(tk) == issuerID && s.isKeyAlgorithmAllowed(nkeys.Algorithm(tk)) {
+				return tk, true
+			}
+		}
+	}
+	if checkTime && inactiveEntry != nil {
+		if last := s.lastOpExpErr.Load(); (last == 0 || now-last >= operatorExpiryErrInterval) && s.lastOpExpErr.CompareAndSwap(last, now) {
+			if inactiveEntry.expires > 0 && now >= inactiveEntry.expires {
+				s.Errorf("Trusted operator %q JWT expired at %s; reload a renewed operator JWT to recover",
+					inactiveEntry.opSubject, time.Unix(inactiveEntry.expires, 0).UTC().Format(time.RFC3339))
+			} else if inactiveEntry.notBefore > 0 && inactiveEntry.notBefore > now {
+				s.Errorf("Trusted operator %q JWT is not valid before %s",
+					inactiveEntry.opSubject, time.Unix(inactiveEntry.notBefore, 0).UTC().Format(time.RFC3339))
+			}
+		}
+	}
+	return _EMPTY_, false
+}
+
+func (s *Server) resolveOperatorKey(issuerID string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.resolveOperatorKeyLocked(issuerID)
+}
+
+func (s *Server) resolveOperatorKeyIgnoringExpiry(issuerID string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.resolveOperatorKeyWithTimeCheckLocked(issuerID, false)
+}
+
+func (s *Server) addTrustedKeyEntryLocked(pubKey, opSubject string, opSubjAlg nkeys.Alg, opJWTAlg string, notBefore, expires int64) {
+	if pubKey == _EMPTY_ {
+		return
+	}
+	id := canonicalKeyID(pubKey)
+	if s.trustedKeyMap == nil {
+		s.trustedKeyMap = make(map[string][]trustedOperatorKey)
+	}
+	s.trustedKeyMap[id] = append(s.trustedKeyMap[id], trustedOperatorKey{
+		pubKey:    pubKey,
+		opSubject: opSubject,
+		opSubjAlg: opSubjAlg,
+		opJWTAlg:  opJWTAlg,
+		notBefore: notBefore,
+		expires:   expires,
+	})
+}
+
+func (s *Server) isStrictSigningKeyOperator(issuer string) bool {
+	if issuer == _EMPTY_ {
+		return false
+	}
+	s.mu.RLock()
+	_, strict := s.strictSigningKeyUsage[issuer]
+	s.mu.RUnlock()
+	return strict
+}
+
+func (s *Server) isOperatorMode() bool {
+	return s.operatorMode.Load()
+}
+
 // isTrustedIssuer will check that the issuer is a trusted public key.
 // This is used to make sure an account was signed by a trusted operator.
 func (s *Server) isTrustedIssuer(issuer string) bool {
@@ -1686,37 +2185,75 @@ func (s *Server) isTrustedIssuer(issuer string) bool {
 	if s.trustedKeys == nil && issuer == _EMPTY_ {
 		return true
 	}
-	for _, tk := range s.trustedKeys {
-		if tk == issuer {
-			return true
-		}
+	_, ok := s.resolveOperatorKeyLocked(issuer)
+	return ok
+}
+
+// isTrustedIssuerIgnoringExpiry checks that the issuer is a configured trusted
+// operator key permitted by allowed_algorithms, without failing solely because
+// the operator JWT expired in flight. Used for preserving already-loaded
+// accounts and existing live connections across unrelated config reloads.
+func (s *Server) isTrustedIssuerIgnoringExpiry(issuer string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.trustedKeys == nil && issuer == _EMPTY_ {
+		return true
 	}
-	return false
+	_, ok := s.resolveOperatorKeyWithTimeCheckLocked(issuer, false)
+	return ok
 }
 
 // processTrustedKeys will process binary stamped and
 // options-based trusted nkeys. Returns success.
 func (s *Server) processTrustedKeys() bool {
 	s.strictSigningKeyUsage = map[string]struct{}{}
+	s.trustedKeyMap = nil
 	opts := s.getOpts()
 	if trustedKeys != _EMPTY_ && !s.initStampedTrustedKeys() {
 		return false
-	} else if opts.TrustedKeys != nil {
+	} else if len(opts.TrustedKeys) > 0 || len(opts.TrustedOperators) > 0 {
 		for _, key := range opts.TrustedKeys {
 			if !nkeys.IsValidPublicOperatorKey(key) {
 				return false
 			}
 		}
-		s.trustedKeys = append([]string(nil), opts.TrustedKeys...)
-		for _, claim := range opts.TrustedOperators {
-			if !claim.StrictSigningKeyUsage {
-				continue
+		// Keep s.trustedKeys non-nil in operator mode even if opts.TrustedKeys is empty.
+		s.trustedKeys = make([]string, len(opts.TrustedKeys))
+		copy(s.trustedKeys, opts.TrustedKeys)
+		if len(opts.TrustedOperators) > 0 {
+			for _, claim := range opts.TrustedOperators {
+				opSubjAlg := nkeys.Algorithm(claim.Subject)
+				var opJWTAlg string
+				if rawJWT := findOperatorRawJWT(opts, claim.Subject); rawJWT != _EMPTY_ {
+					if ut, err := jwt.ParseUnverified(rawJWT); err == nil {
+						opJWTAlg = ut.Algorithm()
+					}
+				}
+				if !claim.StrictSigningKeyUsage {
+					pub := claim.SubjectPublicKey()
+					if pub == _EMPTY_ {
+						pub = claim.Subject
+					}
+					s.addTrustedKeyEntryLocked(pub, claim.Subject, opSubjAlg, opJWTAlg, claim.NotBefore, claim.Expires)
+				}
+				for _, key := range claim.SigningKeys {
+					kid := canonicalKeyID(key)
+					if claim.StrictSigningKeyUsage && kid == claim.Subject {
+						continue
+					}
+					s.addTrustedKeyEntryLocked(key, claim.Subject, opSubjAlg, opJWTAlg, claim.NotBefore, claim.Expires)
+					if claim.StrictSigningKeyUsage {
+						s.strictSigningKeyUsage[kid] = struct{}{}
+					}
+				}
 			}
-			for _, key := range claim.SigningKeys {
-				s.strictSigningKeyUsage[key] = struct{}{}
+		} else {
+			for _, key := range s.trustedKeys {
+				s.addTrustedKeyEntryLocked(key, _EMPTY_, nkeys.AlgUnknown, _EMPTY_, 0, 0)
 			}
 		}
 	}
+	s.operatorMode.Store(s.trustedKeys != nil)
 	return true
 }
 
@@ -1749,6 +2286,9 @@ func (s *Server) initStampedTrustedKeys() bool {
 		return false
 	}
 	s.trustedKeys = tks
+	for _, key := range s.trustedKeys {
+		s.addTrustedKeyEntryLocked(key, _EMPTY_, nkeys.AlgUnknown, _EMPTY_, 0, 0)
+	}
 	return true
 }
 
@@ -1876,13 +2416,15 @@ func (s *Server) SetSystemAccount(accName string) error {
 	if err != nil {
 		return err
 	}
-	acc := s.buildInternalAccount(ac)
-	acc.claimJWT = jwt
+	acc := s.buildInternalAccount(ac, jwt)
 	// Due to race, we need to make sure that we are not
 	// registering twice.
 	if racc := s.registerAccount(acc); racc != nil {
 		return nil
 	}
+	acc.mu.Lock()
+	acc.claimJWT = jwt
+	acc.mu.Unlock()
 	return s.setSystemAccount(acc)
 }
 
@@ -2219,7 +2761,7 @@ func (s *Server) updateAccountWithClaimJWT(acc *Account, claimJWT string) error 
 		return ErrMissingAccount
 	}
 	acc.mu.RLock()
-	sameClaim := acc.claimJWT != _EMPTY_ && acc.claimJWT == claimJWT && !acc.incomplete
+	sameClaim := acc.claimJWT != _EMPTY_ && acc.claimJWT == claimJWT && !acc.incomplete && !acc.IsExpired()
 	acc.mu.RUnlock()
 	if sameClaim {
 		s.Debugf("Requested account update for [%s], same claims detected", acc.Name)
@@ -2227,22 +2769,7 @@ func (s *Server) updateAccountWithClaimJWT(acc *Account, claimJWT string) error 
 	}
 	accClaims, _, err := s.verifyAccountClaims(claimJWT)
 	if err == nil && accClaims != nil {
-		acc.mu.Lock()
-		// if an account is updated with a different operator signing key, we want to
-		// show a consistent issuer.
-		acc.Issuer = accClaims.Issuer
-		if acc.Name != accClaims.Subject {
-			acc.mu.Unlock()
-			return ErrAccountValidation
-		}
-		acc.mu.Unlock()
-		s.UpdateAccountClaims(acc, accClaims)
-		acc.mu.Lock()
-		// needs to be set after update completed.
-		// This causes concurrent calls to return with sameClaim=true if the change is effective.
-		acc.claimJWT = claimJWT
-		acc.mu.Unlock()
-		return nil
+		return s.updateAccountClaimsWithRefresh(acc, accClaims, claimJWT, true)
 	}
 	return err
 }
@@ -2285,9 +2812,35 @@ func (s *Server) fetchAccountClaims(name string) (*jwt.AccountClaims, string, er
 	return claim, claimJWT, err
 }
 
+// decodeAccountClaims decodes and cryptographically verifies an account JWT
+// using the server's trusted operator keys and allowed_algorithms policy.
+func (s *Server) decodeAccountClaims(claimJWT string) (*jwt.AccountClaims, error) {
+	opts := s.verifyOptions()
+	var (
+		claims jwt.Claims
+		err    error
+	)
+	s.mu.RLock()
+	hasTrusted := s.trustedKeys != nil
+	s.mu.RUnlock()
+	if hasTrusted {
+		claims, err = jwt.DecodeWithResolver(claimJWT, s.resolveOperatorKey, opts...)
+	} else {
+		claims, err = jwt.DecodeWithOptions(claimJWT, opts...)
+	}
+	if err != nil {
+		return nil, err
+	}
+	accClaims, ok := claims.(*jwt.AccountClaims)
+	if !ok {
+		return nil, errors.New("not account claim")
+	}
+	return accClaims, nil
+}
+
 // verifyAccountClaims will decode and validate any account claims.
 func (s *Server) verifyAccountClaims(claimJWT string) (*jwt.AccountClaims, string, error) {
-	accClaims, err := jwt.DecodeAccountClaims(claimJWT)
+	accClaims, err := s.decodeAccountClaims(claimJWT)
 	if err != nil {
 		return nil, _EMPTY_, err
 	}
@@ -2302,6 +2855,27 @@ func (s *Server) verifyAccountClaims(claimJWT string) (*jwt.AccountClaims, strin
 	return accClaims, claimJWT, nil
 }
 
+// verifyAccountClaimsForStore verifies an account JWT's cryptographic signature,
+// trusted issuer, and non-time structural validity for resolver storage/preloading.
+// Validity window checks (exp/nbf) are intentionally deferred to verifyAccountClaims
+// at account lookup/load time so an expired tenant preload or synced store entry
+// cannot prevent server startup.
+func (s *Server) verifyAccountClaimsForStore(claimJWT string) (*jwt.AccountClaims, error) {
+	accClaims, err := s.decodeAccountClaims(claimJWT)
+	if err != nil {
+		return nil, err
+	}
+	if !s.isTrustedIssuer(accClaims.Issuer) {
+		return nil, ErrAccountValidation
+	}
+	vr := jwt.CreateValidationResults()
+	accClaims.Validate(vr)
+	if vr.IsBlocking(false) {
+		return nil, ErrAccountValidation
+	}
+	return accClaims, nil
+}
+
 // This will fetch an account from a resolver if defined.
 // Lock is NOT held upon entry.
 func (s *Server) fetchAccount(name string) (*Account, error) {
@@ -2309,7 +2883,7 @@ func (s *Server) fetchAccount(name string) (*Account, error) {
 	if accClaims == nil {
 		return nil, err
 	}
-	acc := s.buildInternalAccount(accClaims)
+	acc := s.buildInternalAccount(accClaims, claimJWT)
 	// Due to possible race, if registerAccount() returns a non
 	// nil account, it means the same account was already
 	// registered and we should use this one.
@@ -2420,6 +2994,10 @@ func (s *Server) Start() {
 		s.Noticef("Using configuration file: %s %s", opts.ConfigFile, cd)
 	}
 
+	if p := s.allowedPolicy.Load(); p != nil && p.expandedEd25519 {
+		s.Noticef("Expanded allowed_algorithms %q to also include %q", jwt.AlgorithmNkeyOld, jwt.AlgorithmNkey)
+	}
+
 	hasOperators := len(opts.TrustedOperators) > 0
 	if hasOperators {
 		s.Noticef("Trusted Operators")
@@ -2433,6 +3011,8 @@ func (s *Server) Start() {
 			s.Noticef("  Expires : Never")
 		default:
 			s.Noticef("  Expires : %v", time.Unix(opc.Expires, 0))
+			s.Warnf("Trusted operator %q (%s) has an expiration at %s; renew and reload before expiry to avoid authentication outage",
+				opc.Name, opc.Subject, time.Unix(opc.Expires, 0).UTC().Format(time.RFC3339))
 		}
 	}
 	if hasOperators && opts.SystemAccount == _EMPTY_ {
@@ -3744,7 +4324,11 @@ func (s *Server) saveClosedClient(c *client, nc net.Conn, subs map[string]*subsc
 	if c.acc != nil && c.acc.Name != globalAccountName {
 		cc.acc = c.acc.Name
 	}
-	cc.JWT = redactBearerJWT(c.opts.JWT)
+	if c.user != nil && c.user.bearerToken {
+		cc.JWT = _EMPTY_
+	} else {
+		cc.JWT = redactBearerJWT(c.opts.JWT)
+	}
 	cc.IssuerKey = issuerForClient(c)
 	cc.Tags = c.tags
 	cc.NameTag = c.nameTag
