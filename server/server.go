@@ -2098,13 +2098,19 @@ func (s *Server) authCalloutSigner(classical bool) (nkeys.KeyPair, string, error
 		if err != nil {
 			return nil, _EMPTY_, err
 		}
+		var replacedPub string
 		s.mu.Lock()
 		if s.pqKP == nil || !s.isKeyAlgorithmAllowed(s.pqKP.Algorithm()) {
+			replacedPub = s.pqPub
 			s.pqKP = newKP
 			s.pqPub = newPub
 		}
 		pqKP, pqPub = s.pqKP, s.pqPub
 		s.mu.Unlock()
+		// The replaced key no longer signs requests, so its ID is no longer addressable either.
+		if replacedPub != _EMPTY_ {
+			s.dropAltServerID(replacedPub)
+		}
 		s.ensureAltServerIDSubscribed(pqPub)
 		return pqKP, pqPub, nil
 	}

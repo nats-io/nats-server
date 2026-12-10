@@ -145,7 +145,7 @@ type internal struct {
 	inboxPre       string
 	remoteStatsSub *subscription
 	lastStatsz     time.Time
-	altServerIDs   map[string]struct{}
+	altServerIDs   map[string][]*subscription
 }
 
 // ServerStatsMsg is sent periodically with stats updates.
@@ -1302,7 +1302,7 @@ func (s *Server) initEventTracking() {
 		s.Errorf("Error setting up internal tracking: %v", err)
 		return
 	}
-	if err := s.subscribeServerDirectHandlers(s.info.ID, true); err != nil {
+	if _, err := s.subscribeServerDirectHandlers(s.info.ID, true); err != nil {
 		s.Errorf("Error setting up %v", err)
 		return
 	}
@@ -1445,7 +1445,23 @@ func (s *Server) initEventTracking() {
 	}
 }
 
-func (s *Server) subscribeServerDirectHandlers(serverID string, includePing bool) error {
+// subscribeServerDirectHandlers returns the subscriptions it made, or none if one of them failed.
+func (s *Server) subscribeServerDirectHandlers(serverID string, includePing bool) (subs []*subscription, err error) {
+	defer func() {
+		if err != nil {
+			for _, sub := range subs {
+				s.sysUnsubscribe(sub)
+			}
+			subs = nil
+		}
+	}()
+	subscribe := func(subject string, cb msgHandler) error {
+		sub, err := s.sysSubscribe(subject, cb)
+		if err == nil {
+			subs = append(subs, sub)
+		}
+		return err
+	}
 	monSrvc := map[string]sysMsgHandler{
 		"IDZ":    s.idzReq,
 		"STATSZ": s.statszReq,
@@ -1523,29 +1539,29 @@ func (s *Server) subscribeServerDirectHandlers(serverID string, includePing bool
 			h = s.noInlineCallback(req)
 		}
 		subject := fmt.Sprintf(serverDirectReqSubj, serverID, name)
-		if _, err := s.sysSubscribe(subject, h); err != nil {
-			return fmt.Errorf("internal tracking: %w", err)
+		if err := subscribe(subject, h); err != nil {
+			return subs, fmt.Errorf("internal tracking: %w", err)
 		}
 		if includePing {
 			subject = fmt.Sprintf(serverPingReqSubj, name)
-			if _, err := s.sysSubscribe(subject, h); err != nil {
-				return fmt.Errorf("internal tracking: %w", err)
+			if err := subscribe(subject, h); err != nil {
+				return subs, fmt.Errorf("internal tracking: %w", err)
 			}
 		}
 	}
 	// Listen for requests to reload the server configuration.
-	if _, err := s.sysSubscribe(fmt.Sprintf(serverReloadReqSubj, serverID), s.noInlineCallback(s.reloadConfig)); err != nil {
-		return fmt.Errorf("server reload handler: %w", err)
+	if err := subscribe(fmt.Sprintf(serverReloadReqSubj, serverID), s.noInlineCallback(s.reloadConfig)); err != nil {
+		return subs, fmt.Errorf("server reload handler: %w", err)
 	}
 	// Client connection kick
-	if _, err := s.sysSubscribe(fmt.Sprintf(clientKickReqSubj, serverID), s.noInlineCallback(s.kickClient)); err != nil {
-		return fmt.Errorf("client kick service: %w", err)
+	if err := subscribe(fmt.Sprintf(clientKickReqSubj, serverID), s.noInlineCallback(s.kickClient)); err != nil {
+		return subs, fmt.Errorf("client kick service: %w", err)
 	}
 	// Client connection LDM
-	if _, err := s.sysSubscribe(fmt.Sprintf(clientLDMReqSubj, serverID), s.noInlineCallback(s.ldmClient)); err != nil {
-		return fmt.Errorf("client LDM service: %w", err)
+	if err := subscribe(fmt.Sprintf(clientLDMReqSubj, serverID), s.noInlineCallback(s.ldmClient)); err != nil {
+		return subs, fmt.Errorf("client LDM service: %w", err)
 	}
-	return nil
+	return subs, nil
 }
 
 // ensureAltServerIDSubscribed registers $SYS.REQ.SERVER.<altID>.* aliases for an
@@ -1556,26 +1572,56 @@ func (s *Server) ensureAltServerIDSubscribed(altID string) {
 		return
 	}
 	s.mu.Lock()
-	if altID == s.info.ID || s.sys == nil {
+	// A caller may still hold a key that was replaced since, its ID is no longer subscribed.
+	if altID == s.info.ID || s.sys == nil || (altID != s.legacyPub && altID != s.pqPub) {
 		s.mu.Unlock()
 		return
 	}
 	if s.sys.altServerIDs == nil {
-		s.sys.altServerIDs = make(map[string]struct{})
+		s.sys.altServerIDs = make(map[string][]*subscription)
 	}
 	if _, ok := s.sys.altServerIDs[altID]; ok {
 		s.mu.Unlock()
 		return
 	}
-	s.sys.altServerIDs[altID] = struct{}{}
+	// Reserved before subscribing, so concurrent callers don't subscribe it twice.
+	s.sys.altServerIDs[altID] = nil
 	s.mu.Unlock()
 
-	if err := s.subscribeServerDirectHandlers(altID, false); err != nil {
-		s.mu.Lock()
-		if s.sys != nil {
+	subs, err := s.subscribeServerDirectHandlers(altID, false)
+	var reserved bool
+	s.mu.Lock()
+	if s.sys != nil {
+		_, reserved = s.sys.altServerIDs[altID]
+		if err != nil {
 			delete(s.sys.altServerIDs, altID)
+		} else if reserved {
+			s.sys.altServerIDs[altID] = subs
 		}
-		s.mu.Unlock()
+	}
+	s.mu.Unlock()
+	if err != nil {
+		s.Errorf("Error subscribing to requests for auth callout server ID %s: %v", altID, err)
+	} else if !reserved {
+		// Dropped while subscribing.
+		for _, sub := range subs {
+			s.sysUnsubscribe(sub)
+		}
+	}
+}
+
+// dropAltServerID removes the $SYS.REQ.SERVER.<altID>.* aliases of an auth-callout signing server ID
+// that is no longer used.
+func (s *Server) dropAltServerID(altID string) {
+	var subs []*subscription
+	s.mu.Lock()
+	if s.sys != nil {
+		subs = s.sys.altServerIDs[altID]
+		delete(s.sys.altServerIDs, altID)
+	}
+	s.mu.Unlock()
+	for _, sub := range subs {
+		s.sysUnsubscribe(sub)
 	}
 }
 

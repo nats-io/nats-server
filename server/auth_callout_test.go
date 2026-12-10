@@ -6035,6 +6035,76 @@ func TestAuthCalloutAltServerIDSystemRequests(t *testing.T) {
 	}
 }
 
+func TestAuthCalloutAltServerIDDroppedWhenPQKeyReplaced(t *testing.T) {
+	tmpl := `
+		port: -1
+		allowed_algorithms: ["ed25519", %q]
+		system_account: SYS
+		accounts {
+			SYS: { users: [{user: sys, password: pwd}] }
+		}
+	`
+	conf := createConfFile(t, fmt.Appendf(nil, tmpl, "ML-DSA-44"))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+	require_False(t, nkeys.Algorithm(s.ID()).IsPostQuantum())
+
+	sysNC, err := nats.Connect(s.ClientURL(), nats.UserInfo("sys", "pwd"))
+	require_NoError(t, err)
+	defer sysNC.Close()
+	idz := func(id string) error {
+		_, err := sysNC.Request(fmt.Sprintf("$SYS.REQ.SERVER.%s.IDZ", id), nil, time.Second)
+		return err
+	}
+
+	_, oldID, err := s.authCalloutSigner(false)
+	require_NoError(t, err)
+	require_Equal(t, nkeys.Algorithm(oldID), nkeys.AlgMLDSA44)
+	require_NoError(t, idz(oldID))
+
+	require_NoError(t, os.WriteFile(conf, fmt.Appendf(nil, tmpl, "ML-DSA-65"), 0600))
+	require_NoError(t, s.Reload())
+	_, newID, err := s.authCalloutSigner(false)
+	require_NoError(t, err)
+	require_Equal(t, nkeys.Algorithm(newID), nkeys.AlgMLDSA65)
+	require_NoError(t, idz(newID))
+	require_Error(t, idz(oldID), nats.ErrNoResponders)
+
+	// A caller that read the replaced key before the reload doesn't subscribe its ID again.
+	s.ensureAltServerIDSubscribed(oldID)
+	require_Error(t, idz(oldID), nats.ErrNoResponders)
+}
+
+func TestAuthCalloutPQServerKeyReplacedKeepsServerID(t *testing.T) {
+	tmpl := `
+		port: -1
+		allowed_algorithms: [%q]
+		system_account: SYS
+		accounts {
+			SYS: { users: [{user: sys, password: pwd}] }
+		}
+	`
+	conf := createConfFile(t, fmt.Appendf(nil, tmpl, "ML-DSA-44"))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+	require_Equal(t, nkeys.Algorithm(s.ID()), nkeys.AlgMLDSA44)
+
+	sysNC, err := nats.Connect(s.ClientURL(), nats.UserInfo("sys", "pwd"))
+	require_NoError(t, err)
+	defer sysNC.Close()
+
+	// The server's own ML-DSA-44 key is replaced as the callout signer, but its ID keeps addressing the server.
+	require_NoError(t, os.WriteFile(conf, fmt.Appendf(nil, tmpl, "ML-DSA-65"), 0600))
+	require_NoError(t, s.Reload())
+	_, newID, err := s.authCalloutSigner(false)
+	require_NoError(t, err)
+	require_Equal(t, nkeys.Algorithm(newID), nkeys.AlgMLDSA65)
+	for _, id := range []string{s.ID(), newID} {
+		_, err = sysNC.Request(fmt.Sprintf("$SYS.REQ.SERVER.%s.IDZ", id), nil, time.Second)
+		require_NoError(t, err)
+	}
+}
+
 func TestAuthCalloutConfigModeIssuerDisallowedByAllowedAlgorithms(t *testing.T) {
 	issuerEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	require_NoError(t, err)
