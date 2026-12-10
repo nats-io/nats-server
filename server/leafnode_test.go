@@ -15490,13 +15490,10 @@ func TestLeafNodeReceiveAllowedDoesNotAliasReadBuffer(t *testing.T) {
 		})
 		sl.RLock()
 		defer sl.RUnlock()
-		if len(sl.cache) > slCacheMax {
-			t.Fatalf("%s cache grew beyond slCacheMax: got %d, max %d", name, len(sl.cache), slCacheMax)
-		}
+		require_True(t, len(sl.cache) <= slCacheMax)
 		for k := range sl.cache {
-			if _, ok := sl.cache[k]; !ok {
-				t.Fatalf("%s cache contains corrupted key %q that fails map lookup", name, k)
-			}
+			_, ok := sl.cache[k]
+			require_True(t, ok)
 		}
 	}
 
@@ -15525,13 +15522,11 @@ func TestLeafNodeReceiveAllowedDoesNotAliasReadBuffer(t *testing.T) {
 		for i := range subj {
 			subj[i] = 'X'
 		}
-		for name, sl := range map[string]*Sublist{"allow": allow, "deny": deny} {
+		for _, sl := range []*Sublist{allow, deny} {
 			sl.RLock()
 			_, ok := sl.cache["inbox.original"]
 			sl.RUnlock()
-			if !ok {
-				t.Fatalf("%s cache key was mutated after read buffer overwrite", name)
-			}
+			require_True(t, ok)
 		}
 
 		// Bounded-growth check: reusing the same buffer for many unique subjects must keep caches bounded.
@@ -15611,18 +15606,14 @@ func TestLeafNodeReceiveAllowedDoesNotAliasReadBuffer(t *testing.T) {
 			break
 		}
 		spoke.mu.Unlock()
-		if spokeLeaf == nil {
-			t.Fatal("Expected a leaf connection on spoke")
-		}
+		require_True(t, spokeLeaf != nil)
 		spokeLeaf.mu.RLock()
 		require_False(t, spokeLeaf.isSolicitedLeafNode())
 		require_True(t, spokeLeaf.isSpokeLeafNode())
 		allow := spokeLeaf.perms.sub.allow
 		deny := spokeLeaf.perms.sub.deny
 		spokeLeaf.mu.RUnlock()
-		if allow == nil || allow.cache == nil || deny == nil || deny.cache == nil {
-			t.Fatal("Expected cached allow and deny sublists on accepted spoke leaf connection")
-		}
+		require_True(t, allow != nil && allow.cache != nil && deny != nil && deny.cache != nil)
 
 		ncSpoke := natsConnect(t, spoke.ClientURL(), nats.UserInfo("a", "a"))
 		defer ncSpoke.Close()
@@ -15650,7 +15641,7 @@ func TestLeafNodeReceiveAllowedDoesNotAliasReadBuffer(t *testing.T) {
 		select {
 		case <-done:
 		case <-time.After(10 * time.Second):
-			t.Fatalf("Timed out waiting for messages: got %d of %d", received.Load(), total)
+			require_Equal(t, received.Load(), int64(total))
 		}
 
 		checkCacheHealthy(t, "allow", allow)
