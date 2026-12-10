@@ -9997,6 +9997,103 @@ func TestReloadDirResolverFetchTimeoutRejectedAndProcessConfigFileClosesOnError(
 	require_Error(t, err)
 }
 
+func TestConfigReloadCheckAndConstructorsCloseResolvers(t *testing.T) {
+	countExpiring := func() int {
+		buf := make([]byte, 1<<24)
+		n := runtime.Stack(buf, true)
+		return strings.Count(string(buf[:n]), "(*DirJWTStore).startExpiring.func")
+	}
+	checkNoLeak := func(t *testing.T, baseline int) {
+		t.Helper()
+		checkFor(t, 2*time.Second, 20*time.Millisecond, func() error {
+			if n := countExpiring(); n > baseline {
+				return fmt.Errorf("expected at most %d store goroutines, got %d", baseline, n)
+			}
+			return nil
+		})
+	}
+
+	baseline := countExpiring()
+	_, err := NewDirAccResolver(t.TempDir(), 0, 0, NoDelete, FetchTimeout(-1))
+	require_Error(t, err)
+	_, err = NewCacheDirAccResolver(t.TempDir(), 0, time.Hour, FetchTimeout(-1))
+	require_Error(t, err)
+	checkNoLeak(t, baseline)
+
+	opKP, err := nkeys.CreateOperator()
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+	sysKP, err := nkeys.CreateAccount()
+	require_NoError(t, err)
+	sysPub, _ := sysKP.PublicKey()
+	oc := jwt.NewOperatorClaims(opPub)
+	oc.SystemAccount = sysPub
+	opJWT, err := oc.Encode(opKP)
+	require_NoError(t, err)
+
+	conf := createConfFile(t, fmt.Appendf(nil, `
+		listen: 127.0.0.1:-1
+		operator: %q
+		resolver: {
+			type: full
+			dir: %q
+		}
+	`, opJWT, t.TempDir()))
+	defer removeFile(t, conf)
+
+	// ProcessConfigFile closes the resolver it created before returning a parse error.
+	badConf := createConfFile(t, fmt.Appendf(nil, `
+		operator: %q
+		resolver: {
+			type: full
+			dir: %q
+		}
+		unknown_directive_for_test: true
+	`, opJWT, t.TempDir()))
+	defer removeFile(t, badConf)
+	_, err = ProcessConfigFile(badConf)
+	require_Error(t, err)
+	checkNoLeak(t, baseline)
+
+	// Checking a reload with -t closes the resolver it parsed for the new config, but not the current one.
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	opts, err := ConfigureOptions(fs, []string{"-t", "-c", conf, "--test_reload", conf}, func() {}, func() {}, func() {})
+	require_NoError(t, err)
+	defer opts.AccountResolver.Close()
+	checkNoLeak(t, baseline+1)
+}
+
+func TestConfigReloadCheckOnCloneThenReloadWithDirResolver(t *testing.T) {
+	opKP, err := nkeys.CreateOperator()
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+	sysKP, err := nkeys.CreateAccount()
+	require_NoError(t, err)
+	sysPub, _ := sysKP.PublicKey()
+	oc := jwt.NewOperatorClaims(opPub)
+	oc.SystemAccount = sysPub
+	opJWT, err := oc.Encode(opKP)
+	require_NoError(t, err)
+
+	conf := createConfFile(t, fmt.Appendf(nil, `
+		listen: 127.0.0.1:-1
+		operator: %q
+		resolver: {
+			type: full
+			dir: %q
+		}
+	`, opJWT, t.TempDir()))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	// The clone shares the account resolver with the options that are reloaded after the check.
+	newOpts, err := ProcessConfigFile(conf)
+	require_NoError(t, err)
+	require_NoError(t, s.CheckReloadOptions(newOpts.Clone()))
+	require_NoError(t, s.ReloadOptions(newOpts))
+}
+
 func TestConfigReloadFeatureFlags(t *testing.T) {
 	tmpl := `
 		listen: 127.0.0.1:-1

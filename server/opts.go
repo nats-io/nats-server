@@ -6764,7 +6764,12 @@ func ConfigureOptions(fs *flag.FlagSet, args []string, printVersion, printHelp, 
 			}
 			// A running server doesn't have the options for checking the config.
 			copts.CheckConfig, copts.CheckReloadTo = false, _EMPTY_
-			if err = checkReload(copts, newOpts); err != nil {
+			err = checkReload(copts, newOpts)
+			// The resolver parsed for the check is never used by a server.
+			if newOpts.AccountResolver != nil {
+				newOpts.AccountResolver.Close()
+			}
+			if err != nil {
 				return nil, err
 			}
 		}

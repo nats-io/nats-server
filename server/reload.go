@@ -2031,6 +2031,7 @@ func (s *Server) ReloadOptions(newOpts *Options) error {
 // applying them. Errors that require a restart wrap ErrConfigReloadNotSupported.
 // The provided Options type should not be re-used afterwards.
 // Either use Options.Clone() to pass a copy, or make a new one.
+// Its account resolver is left open, a clone shares it with the original.
 func (s *Server) CheckReloadOptions(newOpts *Options) error {
 	// If the server is starting, wait for startup to finish;
 	// this avoids racing against the initial setup.
@@ -2101,6 +2102,7 @@ func prepareReloadOptions(curOpts, newOpts *Options) *Options {
 // CheckReload checks whether a server running with the current options can reload the new options.
 // Errors that require a restart wrap ErrConfigReloadNotSupported.
 // Both options are changed by the check and should not be re-used.
+// Their account resolvers are left open for the caller.
 func CheckReload(curOpts, newOpts *Options) error {
 	setBaselineOptions(curOpts)
 	if err := validateOptionsWithOperatorTimeCheck(curOpts, curOpts.TrustedOperators); err != nil {
