@@ -6,12 +6,12 @@ github.com/klauspost/compress v1.20.5 h1:rJj5VjH4xQxbnLphg6eqUcDxRFCw1jpMdDY9qXl
 github.com/klauspost/compress v1.20.5/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
 github.com/minio/highwayhash v1.0.4 h1:asJizugGgchQod2ja9NJlGOWq4s7KsAWr5XUc9Clgl4=
 github.com/minio/highwayhash v1.0.4/go.mod h1:GGYsuwP/fPD6Y9hMiXuapVvlIUEhFhMTh0rxU3ik1LQ=
-github.com/nats-io/jwt/v2 v2.9.0 h1:vNGoGgEjB1R5OMDSy16U0vTQJo3ewXe716SWCeDhQ2s=
-github.com/nats-io/jwt/v2 v2.9.0/go.mod h1:hG6X1uv3/weBDVuUtTdtkuwLedxp2/4cfU7Z4z8FAgo=
+github.com/nats-io/jwt/v2 v2.9.1 h1:LR8ZF+fcRyMva3mhD9hPbS2biOY00lltFwEWTKGB82E=
+github.com/nats-io/jwt/v2 v2.9.1/go.mod h1:4vSurP5EQJuBLhMRyyn6BIrviDzS7NTdygvkW6Eqq9g=
 github.com/nats-io/nats.go v1.55.0 h1:Ng8QKHdvdHIWoaiq0+d/aH1BWkxvcJxWJ0Y/9BPKx3M=
 github.com/nats-io/nats.go v1.55.0/go.mod h1:y+DZoD1oBOYfZTU681eTUiUjI0vbqYGixNVFHcjHJ0k=
-github.com/nats-io/nkeys v0.5.0 h1:7CWWigcAQQQcVK7eV3f+maqnPrHUkMZFq23g8U/qf40=
-github.com/nats-io/nkeys v0.5.0/go.mod h1:2P+H76JxEjICymhBfggSIg3+nThPbKb8WB+p0vyQ85o=
+github.com/nats-io/nkeys v0.5.1 h1:vO/05EdcfkZ7NgeGSSn3PQbeBqb/qAAjPIhDbxMAGg0=
+github.com/nats-io/nkeys v0.5.1/go.mod h1:uW11UJeGch9rq87bAJivzw0wB1ns6ZmaumlPpcJbFB8=
 github.com/nats-io/nuid v1.0.1 h1:5iA8DT8V7q8WK2EScv2padNa/rTESc1KdnPw4TC2paw=
 github.com/nats-io/nuid v1.0.1/go.mod h1:19wcPz3Ph3q0Jbyiqsd0kePYG7A95tJPxeL+1OSON2c=
 golang.org/x/crypto v0.60.0 h1:ZZMKc4TJTB73XU6H3cfAlI5bOWTnn47DUwAop52Vv/I=
