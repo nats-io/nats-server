@@ -11001,6 +11001,22 @@ func TestJWTAllowedAlgorithmsEd25519ExpandsAndLogs(t *testing.T) {
 	nc.Close()
 }
 
+func TestJWTAllowedAlgorithmsMLDSAIsCaseSensitive(t *testing.T) {
+	require_NoError(t, validateAllowedAlgorithms([]string{"ML-DSA-44", "ML-DSA-65", "ML-DSA-87", "ED25519", "Ed25519-NKey"}))
+	for _, alg := range []string{"ml-dsa-44", "Ml-Dsa-65", "ml-dsa-87"} {
+		require_Error(t, validateAllowedAlgorithms([]string{alg}))
+
+		opts := DefaultOptions()
+		opts.AllowedAlgorithms = []string{alg}
+		s, err := NewServer(opts)
+		if s != nil {
+			s.Shutdown()
+		}
+		require_Error(t, err)
+		require_Contains(t, err.Error(), fmt.Sprintf("unsupported algorithm %q", alg))
+	}
+}
+
 func TestJWTSystemAccountRejectsFullPQPublicKey(t *testing.T) {
 	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
