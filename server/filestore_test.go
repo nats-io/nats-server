@@ -3477,6 +3477,16 @@ func TestFileStoreConsumerUpdateAcksFlushesRedelivered(t *testing.T) {
 	})
 }
 
+// inFlusher returns true if the consumer flusher has not exited yet.
+func (o *consumerFileStore) inFlusher() bool {
+	select {
+	case <-o.fdch:
+		return false
+	default:
+		return true
+	}
+}
+
 func TestFileStoreConsumerFlusher(t *testing.T) {
 	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
 		fs, err := newFileStoreWithCreated(fcfg, StreamConfig{Name: "zzz", Storage: FileStorage}, time.Now(), prf(&fcfg), nil)

@@ -13927,7 +13927,7 @@ type consumerFileStore struct {
 	state   ConsumerState
 	fch     chan struct{}
 	qch     chan struct{}
-	flusher bool
+	fdch    chan struct{}
 	writing bool
 	dirty   bool
 	closed  bool
@@ -14067,6 +14067,7 @@ func (fs *fileStore) ConsumerStore(name string, created time.Time, cfg *Consumer
 	// Create channels to control our flush go routine.
 	o.fch = make(chan struct{}, 1)
 	o.qch = make(chan struct{})
+	o.fdch = make(chan struct{})
 
 	// Make sure to load in our state from disk if needed.
 	if err = o.loadState(); err != nil {
@@ -14154,32 +14155,10 @@ func (o *consumerFileStore) kickFlusher() {
 	o.dirty = true
 }
 
-// Set in flusher status
-func (o *consumerFileStore) setInFlusher() {
-	o.mu.Lock()
-	o.flusher = true
-	o.mu.Unlock()
-}
-
-// Clear in flusher status
-func (o *consumerFileStore) clearInFlusher() {
-	o.mu.Lock()
-	o.flusher = false
-	o.mu.Unlock()
-}
-
-// Report in flusher status
-func (o *consumerFileStore) inFlusher() bool {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	return o.flusher
-}
-
 // flushLoop watches for consumer updates and the quit channel.
 func (o *consumerFileStore) flushLoop(fch, qch chan struct{}) {
 
-	o.setInFlusher()
-	defer o.clearInFlusher()
+	defer close(o.fdch)
 
 	// Maintain approximately 10 updates per second per consumer under load.
 	const minTime = 100 * time.Millisecond
@@ -15055,16 +15034,9 @@ func (o *consumerFileStore) Stop() error {
 }
 
 func (o *consumerFileStore) waitOnFlusher() {
-	if !o.inFlusher() {
-		return
-	}
-
-	timeout := time.Now().Add(100 * time.Millisecond)
-	for time.Now().Before(timeout) {
-		if !o.inFlusher() {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case <-o.fdch:
+	case <-time.After(100 * time.Millisecond):
 	}
 }
 
