@@ -61,6 +61,11 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 		}
 	} else {
 		acc = c.acc
+		if isOperatorMode && !acc.hasExternalAuth() {
+			errStr = fmt.Sprintf("%s not mapped to an external authorization account", c.kindString())
+			s.Warnf(errStr)
+			return false, errStr
+		}
 	}
 	if acc == nil {
 		// FIX for https://github.com/nats-io/nats-server/issues/7841

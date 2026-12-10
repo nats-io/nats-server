@@ -2565,6 +2565,113 @@ func TestJWTAccountImportSignerRemoved(t *testing.T) {
 	checkShadow(0)
 }
 
+// An importing account that gets a new activation token after the exporter
+// dropped the key that signed its old one must get its stream import back.
+// The exporter's update marks the import invalid and drops the shadow
+// subscriptions. The importer's update brings an import for the same account
+// and subjects, so it must not be taken as unchanged.
+func TestJWTAccountImportSignerReplacedThenReissued(t *testing.T) {
+	s := opTrustBasicSetup()
+	defer s.Shutdown()
+	buildMemAccResolver(s)
+
+	okp, _ := nkeys.FromSeed(oSeed)
+
+	srvKP, _ := nkeys.CreateAccount()
+	srvPK, _ := srvKP.PublicKey()
+	oldSignerKP, _ := nkeys.CreateAccount()
+	oldSignerPK, _ := oldSignerKP.PublicKey()
+	newSignerKP, _ := nkeys.CreateAccount()
+	newSignerPK, _ := newSignerKP.PublicKey()
+
+	clientKP, _ := nkeys.CreateAccount()
+	clientPK, _ := clientKP.PublicKey()
+
+	createSrvJwt := func(signingKey string) (string, *jwt.AccountClaims) {
+		ac := jwt.NewAccountClaims(srvPK)
+		ac.SigningKeys.Add(signingKey)
+		ac.Exports.Add(&jwt.Export{Subject: "bar", Type: jwt.Stream, TokenReq: true})
+		token, err := ac.Encode(okp)
+		require_NoError(t, err)
+		return token, ac
+	}
+	createClientJwt := func(signer nkeys.KeyPair) (string, *jwt.AccountClaims) {
+		actC := jwt.NewActivationClaims(clientPK)
+		actC.IssuerAccount = srvPK
+		actC.ImportType = jwt.Stream
+		actC.ImportSubject = "bar"
+		act, err := actC.Encode(signer)
+		require_NoError(t, err)
+		ac := jwt.NewAccountClaims(clientPK)
+		ac.Imports.Add(&jwt.Import{Account: srvPK, Subject: "bar", Type: jwt.Stream, Token: act})
+		token, err := ac.Encode(okp)
+		require_NoError(t, err)
+		return token, ac
+	}
+
+	srvJWT, _ := createSrvJwt(oldSignerPK)
+	addAccountToMemResolver(s, srvPK, srvJWT)
+	clientJWT, _ := createClientJwt(oldSignerKP)
+	addAccountToMemResolver(s, clientPK, clientJWT)
+
+	client, clientReader, clientCS := createClient(t, s, clientKP)
+	defer client.close()
+	client.parseAsync(clientCS)
+	expectPong(t, clientReader)
+	srv, srvReader, srvCS := createClient(t, s, srvKP)
+	defer srv.close()
+	srv.parseAsync(srvCS)
+	expectPong(t, srvReader)
+
+	checkShadow := func(expected int) {
+		t.Helper()
+		client.mu.Lock()
+		defer client.mu.Unlock()
+		count := 0
+		if sub := client.subs["1"]; sub != nil {
+			count = len(sub.shadow)
+		}
+		if count != expected {
+			t.Fatalf("Expected shadows to be %d, got %d", expected, count)
+		}
+	}
+	// Publishes on the stream and checks whether the importer receives it.
+	checkStream := func(want bool) {
+		t.Helper()
+		srv.parseAsync("PUB bar 2\r\nhi\r\nPING\r\n")
+		expectPong(t, srvReader)
+		client.parseAsync("PING\r\n")
+		if want {
+			expectMsg(t, clientReader, "bar", "hi")
+		} else {
+			expectPong(t, clientReader)
+		}
+	}
+
+	client.parseAsync("SUB bar 1\r\nPING\r\n")
+	expectPong(t, clientReader)
+	checkShadow(1)
+	checkStream(true)
+
+	// The exporter replaces the key that signed the activation token.
+	srvJWT, srvAC := createSrvJwt(newSignerPK)
+	addAccountToMemResolver(s, srvPK, srvJWT)
+	srvAcc, err := s.LookupAccount(srvPK)
+	require_NoError(t, err)
+	s.UpdateAccountClaims(srvAcc, srvAC)
+	checkShadow(0)
+	checkStream(false)
+
+	// The importer gets a token signed by the new key.
+	clientJWT, clientAC := createClientJwt(newSignerKP)
+	addAccountToMemResolver(s, clientPK, clientJWT)
+	clientAcc, err := s.LookupAccount(clientPK)
+	require_NoError(t, err)
+	s.UpdateAccountClaims(clientAcc, clientAC)
+	checkShadow(1)
+	checkStream(true)
+}
+
 func TestJWTAccountImportSignerDeadlock(t *testing.T) {
 	s := opTrustBasicSetup()
 	defer s.Shutdown()
@@ -6314,6 +6421,94 @@ func TestJWTStrictSigningKeys(t *testing.T) {
 		defer s.Shutdown()
 		connectTest(s.ClientURL())
 	})
+}
+
+func TestJWTMultipleOperatorResolverTrust(t *testing.T) {
+	sysKP, err := nkeys.CreateAccount()
+	require_NoError(t, err)
+	sysPub, err := sysKP.PublicKey()
+	require_NoError(t, err)
+	sysCreds := newUserEx(t, sysKP, false, sysPub)
+
+	op1, err := nkeys.CreateOperator()
+	require_NoError(t, err)
+	op1Pub, err := op1.PublicKey()
+	require_NoError(t, err)
+	op1Claim := jwt.NewOperatorClaims(op1Pub)
+	op1JWT, err := op1Claim.Encode(op1)
+	require_NoError(t, err)
+
+	op2, err := nkeys.CreateOperator()
+	require_NoError(t, err)
+	op2Pub, err := op2.PublicKey()
+	require_NoError(t, err)
+	op2SigningKey, err := nkeys.CreateOperator()
+	require_NoError(t, err)
+	op2SigningKeyPub, err := op2SigningKey.PublicKey()
+	require_NoError(t, err)
+	op2Claim := jwt.NewOperatorClaims(op2Pub)
+	op2Claim.SystemAccount = sysPub
+	op2Claim.StrictSigningKeyUsage = true
+	op2Claim.SigningKeys.Add(op2SigningKeyPub)
+	op2JWT, err := op2Claim.Encode(op2)
+	require_NoError(t, err)
+	require_Equal(t, getSystemAccountIssuer([]*jwt.OperatorClaims{op1Claim, op2Claim}, sysPub), op2SigningKeyPub)
+
+	// A strict operator without signing keys cannot issue an account JWT. Verify
+	// that issuer selection falls through to a usable operator instead.
+	strictWithoutSigningKeys := jwt.NewOperatorClaims(op2Pub)
+	strictWithoutSigningKeys.StrictSigningKeyUsage = true
+	require_Equal(t, getSystemAccountIssuer([]*jwt.OperatorClaims{strictWithoutSigningKeys, op1Claim}, sysPub), op1Pub)
+
+	// The second operator names the system account. Verify that it is inferred and
+	// can bootstrap an empty full resolver without an explicit system_account.
+	dir := t.TempDir()
+	conf := createConfFile(t, fmt.Appendf(nil, `
+		listen: 127.0.0.1:-1
+		operator: [%s, %s]
+		resolver: {
+			type: full
+			dir: '%s'
+			allow_delete: true
+		}
+	`, op1JWT, op2JWT, dir))
+	s, opts := RunServerWithConfig(conf)
+	defer s.Shutdown()
+	require_Equal(t, opts.SystemAccount, sysPub)
+	require_Equal(t, s.SystemAccount().Issuer, op2SigningKeyPub)
+
+	// A signing key belonging to the strict second operator is trusted for pushes.
+	accountKP, err := nkeys.CreateAccount()
+	require_NoError(t, err)
+	accountPub, err := accountKP.PublicKey()
+	require_NoError(t, err)
+	accountClaim := jwt.NewAccountClaims(accountPub)
+	accountJWT, err := accountClaim.Encode(op2SigningKey)
+	require_NoError(t, err)
+	require_Equal(t, updateJwt(t, s.ClientURL(), sysCreds, accountJWT, 1), 1)
+
+	// An unrelated operator must not be able to replace the stored account JWT.
+	untrustedOperator, err := nkeys.CreateOperator()
+	require_NoError(t, err)
+	untrustedClaim := jwt.NewAccountClaims(accountPub)
+	untrustedClaim.IssuedAt = time.Now().Add(time.Second).Unix()
+	untrustedJWT, err := untrustedClaim.Encode(untrustedOperator)
+	require_NoError(t, err)
+	require_Equal(t, updateJwt(t, s.ClientURL(), sysCreds, untrustedJWT, 1), 0)
+	storedJWT, err := s.AccountResolver().(*DirAccResolver).LoadAcc(accountPub)
+	require_NoError(t, err)
+	require_Equal(t, storedJWT, accountJWT)
+
+	// The second operator's signing key is also trusted for account deletion.
+	nc := natsConnect(t, s.ClientURL(), nats.UserCredentials(sysCreds))
+	defer nc.Close()
+	deleteClaim := jwt.NewGenericClaims(op2SigningKeyPub)
+	deleteClaim.Data["accounts"] = []string{accountPub}
+	deleteJWT, err := deleteClaim.Encode(op2SigningKey)
+	require_NoError(t, err)
+	resp, err := nc.Request(accDeleteReqSubj, []byte(deleteJWT), time.Second)
+	require_NoError(t, err)
+	require_Contains(t, string(resp.Data), "deleted 1 accounts")
 }
 
 func TestJWTAccountProtectedImport(t *testing.T) {

@@ -34,6 +34,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -545,6 +546,31 @@ func TestConfigReloadDisableTLS(t *testing.T) {
 		t.Fatalf("Error creating client: %v", err)
 	}
 	nc.Close()
+
+	server.Shutdown()
+	server, _, config = runReloadServerWithConfig(t, "./configs/reload/tls_verify_test.conf")
+	defer server.Shutdown()
+
+	check := func(on bool) {
+		t.Helper()
+		server.mu.RLock()
+		info := server.info
+		server.mu.RUnlock()
+		require_Equal(t, on, info.TLSRequired)
+		require_Equal(t, on, info.TLSVerify)
+		varz, err := server.Varz(nil)
+		require_NoError(t, err)
+		require_Equal(t, on, varz.TLSRequired)
+		require_Equal(t, on, varz.TLSVerify)
+	}
+	check(true)
+
+	// Disable TLS.
+	changeCurrentConfigContent(t, config, "./configs/reload/basic.conf")
+	err = server.Reload()
+	require_NoError(t, err)
+
+	check(false)
 }
 
 func TestConfigReloadRotateTLSMultiCert(t *testing.T) {
@@ -1471,6 +1497,54 @@ func TestConfigReloadChangePermissions(t *testing.T) {
 		t.Fatalf("Received unexpected error for susan: %v", err)
 	default:
 	}
+}
+
+func TestConfigReloadRevokesSubscriptionNotCoveredByNewAllow(t *testing.T) {
+	config := func(allow string) []byte {
+		return fmt.Appendf(nil, `
+			listen: 127.0.0.1:-1
+			authorization {
+				users: [
+					{
+						user: subscriber
+						password: pass
+						permissions: {
+							subscribe: { allow: ["%s"] }
+						}
+					}
+					{ user: publisher, password: pass }
+				]
+			}
+		`, allow)
+	}
+
+	s, opts, configFile := runReloadServerWithContent(t, config("foo.>"))
+	defer s.Shutdown()
+
+	asyncErr := make(chan error, 1)
+	subscriber := natsConnect(t, fmt.Sprintf("nats://127.0.0.1:%d", opts.Port),
+		nats.UserInfo("subscriber", "pass"),
+		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+			asyncErr <- err
+		}))
+	defer subscriber.Close()
+
+	sub := natsSubSync(t, subscriber, "foo.>")
+	natsFlush(t, subscriber)
+
+	changeCurrentConfigContentWithNewContent(t, configFile, config("foo.*"))
+	require_NoError(t, s.Reload())
+
+	err := require_ChanRead(t, asyncErr, 5*time.Second)
+	require_Contains(t, strings.ToLower(err.Error()), `permissions violation for subscription to "foo.>"`)
+
+	publisher := natsConnect(t, fmt.Sprintf("nats://127.0.0.1:%d", opts.Port), nats.UserInfo("publisher", "pass"))
+	defer publisher.Close()
+	natsPub(t, publisher, "foo.bar.baz", []byte("secret"))
+	natsFlush(t, publisher)
+
+	_, err = sub.NextMsg(100 * time.Millisecond)
+	require_Error(t, err, nats.ErrTimeout)
 }
 
 func TestConfigReloadRevokesQueueSubscriptionWithQueueScopedDeny(t *testing.T) {
@@ -8017,4 +8091,212 @@ func TestConfigReloadDuringStartupWithJetStream(t *testing.T) {
 			}
 		}()
 	}
+}
+
+// An account created by a config reload must have the subscriptions for its
+// service imports created by that same reload, not by the next one.
+func TestConfigReloadAddsAccountServiceImportSubscription(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		sys  string
+	}{
+		{"default system account", ""},
+		{"no system account", "no_system_account: true"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			testConfigReloadAddsAccountServiceImport(t, test.sys)
+		})
+	}
+}
+
+func testConfigReloadAddsAccountServiceImport(t *testing.T, sysLine string) {
+	t.Helper()
+
+	const confTemplate = `
+		listen: 127.0.0.1:%d
+		%s
+		accounts {
+			A {
+				users [{user: a, password: pwd}]
+				exports [{service: "svc.echo"}]
+			}
+			%s
+		}`
+	const importer = `
+			M {
+				users [{user: m, password: pwd}]
+				imports [{service: {account: A, subject: "svc.echo"}}]
+			}`
+
+	s, opts, conf := runReloadServerWithContent(t, []byte(fmt.Sprintf(confTemplate, -1, sysLine, "")))
+	defer s.Shutdown()
+
+	natsURL := func(user string) string {
+		return fmt.Sprintf("nats://%s:pwd@%s:%d", user, opts.Host, opts.Port)
+	}
+
+	ncA, err := nats.Connect(natsURL("a"))
+	if err != nil {
+		t.Fatalf("Error on connect: %v", err)
+	}
+	defer ncA.Close()
+
+	var requests atomic.Int32
+	if _, err := ncA.Subscribe("svc.echo", func(m *nats.Msg) {
+		requests.Add(1)
+		m.Respond(m.Data)
+	}); err != nil {
+		t.Fatalf("Error on subscribe: %v", err)
+	}
+	ncA.Flush()
+
+	// Add account M, which imports A's service, with a single reload.
+	reloadUpdateConfig(t, s, conf, fmt.Sprintf(confTemplate, opts.Port, sysLine, importer))
+
+	ncM, err := nats.Connect(natsURL("m"))
+	if err != nil {
+		t.Fatalf("Error on connect: %v", err)
+	}
+	defer ncM.Close()
+
+	if _, err := ncM.Request("svc.echo", []byte("hello"), time.Second); err != nil {
+		t.Fatalf("Service import of an account added by reload is not working: %v", err)
+	}
+
+	// Reloading again takes the existing-account path, which must neither
+	// drop nor duplicate the subscription.
+	reloadUpdateConfig(t, s, conf, fmt.Sprintf(confTemplate, opts.Port, sysLine, importer))
+
+	if _, err := ncM.Request("svc.echo", []byte("hello"), time.Second); err != nil {
+		t.Fatalf("Service import stopped working after a second reload: %v", err)
+	}
+	if got := requests.Load(); got != 2 {
+		t.Fatalf("Expected the responder to receive 2 requests, got %d", got)
+	}
+
+	// Same, but with both the exporting and the importing account created by
+	// the reload, so the import has to resolve to the account registered by
+	// this reload too.
+	const bothNew = `
+			N {
+				users [{user: n, password: pwd}]
+				exports [{service: "svc.other"}]
+			}
+			P {
+				users [{user: p, password: pwd}]
+				imports [{service: {account: N, subject: "svc.other"}}]
+			}`
+	reloadUpdateConfig(t, s, conf, fmt.Sprintf(confTemplate, opts.Port, sysLine, bothNew))
+
+	ncN, err := nats.Connect(natsURL("n"))
+	if err != nil {
+		t.Fatalf("Error on connect: %v", err)
+	}
+	defer ncN.Close()
+	if _, err := ncN.Subscribe("svc.other", func(m *nats.Msg) {
+		m.Respond(m.Data)
+	}); err != nil {
+		t.Fatalf("Error on subscribe: %v", err)
+	}
+	ncN.Flush()
+
+	ncP, err := nats.Connect(natsURL("p"))
+	if err != nil {
+		t.Fatalf("Error on connect: %v", err)
+	}
+	defer ncP.Close()
+	if _, err := ncP.Request("svc.other", []byte("hello"), time.Second); err != nil {
+		t.Fatalf("Service import between two accounts added by the same reload is not working: %v", err)
+	}
+}
+
+func TestConfigReloadFeatureFlags(t *testing.T) {
+	tmpl := `
+		listen: 127.0.0.1:-1
+		jetstream { store_dir: %q }
+		feature_flags { js_ack_fc_v2: %v }
+		accounts {
+			A { jetstream: enabled, users [{user: a, password: pwd}] }
+			$SYS { users [{user: sys, password: pwd}] }
+		}
+	`
+	storeDir := t.TempDir()
+	conf := createConfFile(t, fmt.Appendf(nil, tmpl, storeDir, true))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s, nats.UserInfo("a", "pwd"))
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}})
+	require_NoError(t, err)
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "C", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+	for range 2 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+
+	sub, err := js.PullSubscribe("foo", "C", nats.Bind("TEST", "C"))
+	require_NoError(t, err)
+	fetchAck := func(prefix string) {
+		t.Helper()
+		msgs, err := sub.Fetch(1)
+		require_NoError(t, err)
+		require_True(t, strings.HasPrefix(msgs[0].Reply, prefix))
+		require_NoError(t, msgs[0].AckSync())
+	}
+
+	fetchAck("$JS.ACK._.")
+
+	snc := natsConnect(t, s.ClientURL(), nats.UserInfo("sys", "pwd"))
+	defer snc.Close()
+	statsz := natsSubSync(t, snc, fmt.Sprintf(serverStatsSubj, s.ID()))
+	natsFlush(t, snc)
+
+	changeCurrentConfigContentWithNewContent(t, conf, fmt.Appendf(nil, tmpl, storeDir, false))
+	require_NoError(t, s.Reload())
+
+	// The existing consumer switches to the v1 ack format.
+	fetchAck("$JS.ACK.TEST.C.")
+
+	ci, err := js.ConsumerInfo("TEST", "C")
+	require_NoError(t, err)
+	require_Equal(t, ci.NumAckPending, 0)
+
+	// Statsz reflects the reloaded flags, skipping any sent before the reload.
+	expected := map[string]bool{
+		FeatureFlagJsAckFormatV2:     false,
+		FeatureFlagJsRaftDeleteRange: false,
+	}
+	checkFor(t, 2*time.Second, 0, func() error {
+		msg := natsNexMsg(t, statsz, time.Second)
+		var m ServerStatsMsg
+		require_NoError(t, json.Unmarshal(msg.Data, &m))
+		if !maps.Equal(m.Server.FeatureFlags, expected) {
+			return fmt.Errorf("expected %v, got %v", expected, m.Server.FeatureFlags)
+		}
+		return nil
+	})
+}
+
+func TestConfigReloadFeatureFlagsLogging(t *testing.T) {
+	conf := createConfFile(t, []byte(`
+		listen: 127.0.0.1:-1
+		feature_flags { js_ack_fc_v2: true }
+	`))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	l := &captureNoticeLogger{}
+	s.SetLogger(l, false, false)
+
+	changeCurrentConfigContentWithNewContent(t, conf, []byte(`
+		listen: 127.0.0.1:-1
+		feature_flags { js_ack_fc_v2: false, js_ack_fc_v3: true }
+	`))
+	require_NoError(t, s.Reload())
+
+	checkNoticeContains(t, l, "Reloaded: feature_flags js_ack_fc_v2 = false")
+	checkNoticeContains(t, l, "Reloaded: feature_flags, unsupported: js_ack_fc_v3")
 }

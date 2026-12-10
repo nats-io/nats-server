@@ -1828,12 +1828,15 @@ func (s *Server) removeRemoteGatewayConnection(c *client) {
 		// Undo the leafnode updates that processGatewayRSub did for each RS+.
 		// Skip this on shutdown, the leafnodes are going away too.
 		if !s.isShuttingDown() {
+			// Collect the updated leafnodes and flush each once at the end.
+			pc := &client{pcd: make(map[*client]struct{})}
 			for key, sub := range subs {
 				// The key is "<account> <subject>[ <queue>]".
 				if accName, _, ok := strings.Cut(key, " "); ok {
-					s.updateInterestForAccountOnGateway(accName, sub, -1)
+					s.updateInterestForAccountOnGateway(accName, sub, -1, pc)
 				}
 			}
+			pc.flushClients(0)
 		}
 	} else {
 		var subsa [1024]*subscription
@@ -1957,7 +1960,7 @@ func (c *client) processGatewayRUnsub(arg []byte) error {
 	// If callUpdate is true, srv and sub will be not nil.
 	defer func() {
 		if callUpdate {
-			srv.updateInterestForAccountOnGateway(accName, sub, -1)
+			srv.updateInterestForAccountOnGateway(accName, sub, -1, c)
 		}
 	}()
 
@@ -2067,7 +2070,7 @@ func (c *client) processGatewayRSub(arg []byte) error {
 	// If callUpdate is true, srv and sub will be not nil.
 	defer func() {
 		if callUpdate {
-			srv.updateInterestForAccountOnGateway(string(accName), sub, 1)
+			srv.updateInterestForAccountOnGateway(string(accName), sub, 1, c)
 		}
 	}()
 
