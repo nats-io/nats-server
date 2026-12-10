@@ -7305,6 +7305,124 @@ func TestMonitorHealthzLeafRemotes(t *testing.T) {
 	checkStatus("?leaf-remotes-connected=true", http.StatusOK)
 }
 
+func TestMonitorHealthzExpiredTrustedOperator(t *testing.T) {
+	for _, withJS := range []bool{false, true} {
+		t.Run(fmt.Sprintf("jetstream=%v", withJS), func(t *testing.T) {
+			opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+			require_NoError(t, err)
+			opPub, _ := opKP.PublicKey()
+			sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+			require_NoError(t, err)
+			sysPub, _ := sysKP.PublicKey()
+			sysJWT, err := jwt.NewAccountClaims(sysPub).Encode(opKP)
+			require_NoError(t, err)
+
+			js := _EMPTY_
+			if withJS {
+				js = fmt.Sprintf("jetstream: {store_dir: %q}", t.TempDir())
+			}
+			render := func(expires int64) []byte {
+				t.Helper()
+				oc := jwt.NewOperatorClaims(opPub)
+				oc.SystemAccount = sysPub
+				oc.Expires = expires
+				opJWT, err := oc.Encode(opKP)
+				require_NoError(t, err)
+				return fmt.Appendf(nil, `
+					listen: 127.0.0.1:-1
+					http: 127.0.0.1:-1
+					%s
+					operator: %q
+					system_account: %q
+					resolver: MEMORY
+					resolver_preload: {
+						%s: %q
+					}
+				`, js, opJWT, sysPub, sysPub, sysJWT)
+			}
+
+			exp := time.Now().Add(2 * time.Second).Unix()
+			conf := createConfFile(t, render(exp))
+			s, _ := RunServerWithConfig(conf)
+			defer s.Shutdown()
+
+			get := func(query string) (int, HealthStatus) {
+				t.Helper()
+				resp, err := http.Get(fmt.Sprintf("http://%s/healthz%s", s.MonitorAddr(), query))
+				require_NoError(t, err)
+				defer resp.Body.Close()
+				var hs HealthStatus
+				require_NoError(t, json.NewDecoder(resp.Body).Decode(&hs))
+				return resp.StatusCode, hs
+			}
+			checkStatus := func(query string, expected int) {
+				t.Helper()
+				checkFor(t, 10*time.Second, 50*time.Millisecond, func() error {
+					if code, hs := get(query); code != expected {
+						return fmt.Errorf("status %d, expected %d: %s", code, expected, hs.Error)
+					}
+					return nil
+				})
+			}
+			checkStatus(_EMPTY_, http.StatusOK)
+			checkStatus("?operators-valid=true", http.StatusOK)
+
+			// Once expired, only the opt-in check reports it.
+			for time.Now().Unix() <= exp {
+				time.Sleep(100 * time.Millisecond)
+			}
+			for _, query := range []string{"?operators-valid=true", "?operators-valid=true&js-server-only=true"} {
+				code, hs := get(query)
+				require_Equal(t, code, http.StatusServiceUnavailable)
+				require_Contains(t, hs.Error, "JWT expired at")
+			}
+			code, hs := get("?operators-valid=true&details=true")
+			require_Equal(t, code, http.StatusServiceUnavailable)
+			require_Equal(t, len(hs.Errors), 1)
+			require_Equal(t, hs.Errors[0].Type, HealthzErrorConn)
+			for _, query := range []string{_EMPTY_, "?js-server-only=true", "?js-enabled-only=true", "?js-meta-only=true"} {
+				code, _ = get(query)
+				require_Equal(t, code, http.StatusOK)
+			}
+
+			// Reloading a renewed operator recovers.
+			changeCurrentConfigContentWithNewContent(t, conf, render(0))
+			require_NoError(t, s.Reload())
+			code, _ = get("?operators-valid=true")
+			require_Equal(t, code, http.StatusOK)
+		})
+	}
+}
+
+func TestMonitorHealthzExpiredTrustedOperatorsReportsLastExpired(t *testing.T) {
+	now := time.Now()
+	op := func(name string, nbf, exp time.Duration) *jwt.OperatorClaims {
+		oc := jwt.NewOperatorClaims(name)
+		if nbf != 0 {
+			oc.NotBefore = now.Add(nbf).Unix()
+		}
+		if exp != 0 {
+			oc.Expires = now.Add(exp).Unix()
+		}
+		return oc
+	}
+	check := func(expected string, ops ...*jwt.OperatorClaims) {
+		t.Helper()
+		s := &Server{opts: &Options{TrustedOperators: ops}}
+		err := s.expiredTrustedOperatorsError()
+		if expected == _EMPTY_ {
+			require_NoError(t, err)
+			return
+		}
+		require_Error(t, err)
+		require_Contains(t, err.Error(), expected)
+	}
+	check(`"B" JWT expired at`, op("A", 0, -2*time.Hour), op("B", 0, -time.Hour), op("C", 0, -3*time.Hour))
+	check(`"B" JWT is not valid before`, op("A", 2*time.Hour, 0), op("B", time.Hour, 0))
+	check(`"A" JWT expired at`, op("A", 0, -time.Hour), op("B", time.Hour, 0))
+	check(_EMPTY_, op("A", 0, -time.Hour), op("B", 0, time.Hour))
+}
+
 func TestMonitorHealthzLeafRemotesMultipleAndDisabled(t *testing.T) {
 	// None of these remotes can complete a connection.
 	a, b, c := monitorHealthzStalledRemoteURL(t), monitorHealthzStalledRemoteURL(t), monitorHealthzStalledRemoteURL(t)
