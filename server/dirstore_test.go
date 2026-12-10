@@ -1302,6 +1302,8 @@ func TestDirStoreClassicalAndPQRoundTrip(t *testing.T) {
 	}{
 		{"ed25519", nkeys.AlgEd25519},
 		{"mldsa44", nkeys.AlgMLDSA44},
+		{"mldsa65", nkeys.AlgMLDSA65},
+		{"mldsa87", nkeys.AlgMLDSA87},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, tc.alg)
@@ -1325,10 +1327,14 @@ func TestDirStoreClassicalAndPQRoundTrip(t *testing.T) {
 			require_NoError(t, err)
 			defer s2.Close()
 
-			require_NoError(t, s1.SaveAcc(accID, acJWT))
-			got, err := s1.LoadAcc(accID)
-			require_NoError(t, err)
-			require_Equal(t, got, acJWT)
+			// The full public key and the ID name the same stored JWT.
+			require_NoError(t, s1.SaveAcc(accPub, acJWT))
+			for _, key := range []string{accID, accPub} {
+				got, err := s1.LoadAcc(key)
+				require_NoError(t, err)
+				require_Equal(t, got, acJWT)
+			}
+			require_NotEqual(t, s1.Hash(), [sha256.Size]byte{})
 
 			pack, err := s1.Pack(-1)
 			require_NoError(t, err)
@@ -1336,6 +1342,7 @@ func TestDirStoreClassicalAndPQRoundTrip(t *testing.T) {
 			got2, err := s2.LoadAcc(accID)
 			require_NoError(t, err)
 			require_Equal(t, got2, acJWT)
+			require_Equal(t, s2.Hash(), s1.Hash())
 
 			require_NoError(t, s1.delete(accID, time.Now().UTC().Unix()+5, nil))
 			var delPacks []string
