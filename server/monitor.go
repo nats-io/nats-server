@@ -194,9 +194,11 @@ func redactBearerJWT(userJWT string) string {
 	if userJWT == _EMPTY_ {
 		return _EMPTY_
 	}
-	uc, err := jwt.DecodeUserClaims(userJWT)
-	if err == nil && uc != nil && uc.BearerToken {
-		return _EMPTY_
+	ut, err := jwt.ParseUnverified(userJWT)
+	if err == nil && ut.Type() == jwt.UserClaim {
+		if uc, ok := ut.UnverifiedClaims().(*jwt.UserClaims); ok && uc.BearerToken {
+			return _EMPTY_
+		}
 	}
 	return userJWT
 }
@@ -472,7 +474,11 @@ func (s *Server) Connz(opts *ConnzOptions) (*Connz, error) {
 			if name := client.acc.GetName(); name != globalAccountName {
 				ci.Account = name
 			}
-			ci.JWT = client.opts.JWT
+			if client.user != nil && client.user.bearerToken {
+				ci.JWT = _EMPTY_
+			} else {
+				ci.JWT = client.opts.JWT
+			}
 			ci.IssuerKey = issuerForClient(client)
 			ci.Tags = client.tags
 			ci.NameTag = client.acc.getNameTag()
@@ -1263,6 +1269,7 @@ type Varz struct {
 	HTTPSPort             int                    `json:"https_port"`                        // HTTPSPort is the HTTPS host monitoring connections are accepted on`
 	AuthTimeout           float64                `json:"auth_timeout"`                      // AuthTimeout is the amount of seconds connections have to complete authentication
 	MaxControlLine        int32                  `json:"max_control_line"`                  // MaxControlLine is the amount of bytes a signal control message may be
+	MaxConnectLine        int32                  `json:"max_connect_line,omitempty"`        // MaxConnectLine is the maximum bytes allowed for a CONNECT control line
 	MaxPayload            int                    `json:"max_payload"`                       // MaxPayload is the maximum amount of bytes a message may have as payload
 	MaxPending            int64                  `json:"max_pending"`                       // MaxPending is the maximum amount of unprocessed bytes a connection may have
 	Cluster               ClusterOptsVarz        `json:"cluster,omitempty"`                 // Cluster is the Cluster state
@@ -1840,6 +1847,9 @@ func (s *Server) updateVarzConfigReloadableFields(v *Varz) {
 	v.MaxPingsOut = opts.MaxPingsOut
 	v.AuthTimeout = opts.AuthTimeout
 	v.MaxControlLine = opts.MaxControlLine
+	v.MaxConnectLine = opts.MaxConnectLine
+	v.TrustedOperatorsJwt = opts.operatorJWT
+	v.TrustedOperatorsClaim = opts.TrustedOperators
 	v.MaxPayload = int(opts.MaxPayload)
 	v.MaxPending = opts.MaxPending
 	v.TLSTimeout = opts.TLSTimeout
@@ -2875,7 +2885,12 @@ func (s *Server) accountInfo(accName string) (*AccountInfo, error) {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	var vrIssues []ExtVrIssues
-	claim, _ := jwt.DecodeAccountClaims(a.claimJWT) // ignore error
+	var claim *jwt.AccountClaims
+	if a.claimJWT != _EMPTY_ {
+		if ut, err := jwt.ParseUnverified(a.claimJWT); err == nil {
+			claim, _ = ut.UnverifiedClaims().(*jwt.AccountClaims)
+		}
+	}
 	if claim != nil {
 		vr := jwt.ValidationResults{}
 		claim.Validate(&vr)

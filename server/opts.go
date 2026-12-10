@@ -469,6 +469,8 @@ type Options struct {
 	HTTPSPort                  int           `json:"https_port"`
 	AuthTimeout                float64       `json:"auth_timeout"`
 	MaxControlLine             int32         `json:"max_control_line"`
+	MaxConnectLine             int32         `json:"max_connect_line,omitempty"`
+	AllowedAlgorithms          []string      `json:"allowed_algorithms,omitempty"`
 	MaxPayload                 int32         `json:"max_payload"`
 	MaxPending                 int64         `json:"max_pending"`
 	NoFastProducerStall        bool          `json:"-"`
@@ -868,6 +870,12 @@ func (o *Options) Clone() *Options {
 			clone.Gateway.Gateways[i] = g.clone()
 		}
 	}
+	if len(o.AllowedAlgorithms) > 0 {
+		clone.AllowedAlgorithms = append([]string(nil), o.AllowedAlgorithms...)
+	}
+	if len(o.operatorJWT) > 0 {
+		clone.operatorJWT = append([]string(nil), o.operatorJWT...)
+	}
 	// FIXME(dlc) - clone leaf node stuff.
 	return clone
 }
@@ -946,6 +954,10 @@ type OCSPConfig struct {
 
 	// OverrideURLs is the http URL endpoint used to get OCSP staples.
 	OverrideURLs []string
+
+	// AllowedClockSkew is the clock difference allowed between this server
+	// and the OCSP responder or peers. Nil means the default of 30 seconds.
+	AllowedClockSkew *time.Duration
 }
 
 // ProxiesConfig represents the options of Proxies.
@@ -997,7 +1009,9 @@ func ProcessConfigFile(configFile string) (*Options, error) {
 		if cerr, ok := err.(*processConfigErr); ok && len(cerr.Errors()) == 0 {
 			return opts, nil
 		}
-
+		if opts.AccountResolver != nil {
+			opts.AccountResolver.Close()
+		}
 		return nil, err
 	}
 	return opts, nil
@@ -1380,6 +1394,33 @@ func (o *Options) processConfigFileLine(k string, v any, errors *[]error, warnin
 			return
 		}
 		o.MaxControlLine = int32(v.(int64))
+	case "max_connect_line":
+		if v.(int64) < 0 {
+			err := &configErr{tk, fmt.Sprintf("%s value cannot be negative", k)}
+			*errors = append(*errors, err)
+			return
+		}
+		if v.(int64) > 1<<31-1 {
+			err := &configErr{tk, fmt.Sprintf("%s value is too big", k)}
+			*errors = append(*errors, err)
+			return
+		}
+		o.MaxConnectLine = int32(v.(int64))
+	case "allowed_algorithms":
+		algs, err := parseStringArray("allowed_algorithms", tk, &lt, v, errors)
+		if err != nil {
+			return
+		}
+		if len(algs) == 0 {
+			*errors = append(*errors, &configErr{tk, "allowed_algorithms cannot be empty"})
+			return
+		}
+		for _, alg := range algs {
+			if !jwt.IsAllowedAlgorithm(alg) {
+				*errors = append(*errors, &configErr{tk, fmt.Sprintf("unsupported algorithm %q in allowed_algorithms", alg)})
+			}
+		}
+		o.AllowedAlgorithms = algs
 	case "max_payload":
 		if v.(int64) > 1<<31-1 {
 			err := &configErr{tk, fmt.Sprintf("%s value is too big", k)}
@@ -1473,6 +1514,26 @@ func (o *Options) processConfigFileLine(k string, v any, errors *[]error, warnin
 				case "url":
 					url := v.(string)
 					ocsp.OverrideURLs = []string{url}
+				case "allowed_clockskew":
+					var skew time.Duration
+					switch vv := v.(type) {
+					case int64:
+						skew = time.Duration(vv) * time.Second
+					case string:
+						var err error
+						if skew, err = time.ParseDuration(vv); err != nil {
+							*errors = append(*errors, &configErr{tk, fmt.Sprintf("error parsing ocsp allowed_clockskew: %v", err)})
+							return
+						}
+					default:
+						*errors = append(*errors, &configErr{tk, fmt.Sprintf("error parsing ocsp allowed_clockskew: unsupported type %T", v)})
+						return
+					}
+					if skew < 0 || skew > maxOCSPAllowedClockSkew {
+						*errors = append(*errors, &configErr{tk, fmt.Sprintf("error parsing ocsp allowed_clockskew: %v is not between 0 and %v", skew, maxOCSPAllowedClockSkew)})
+						return
+					}
+					ocsp.AllowedClockSkew = &skew
 				default:
 					*errors = append(*errors, &configErr{tk, fmt.Sprintf("error parsing ocsp config: unsupported field %T", kk)})
 					return
@@ -1544,6 +1605,7 @@ func (o *Options) processConfigFileLine(k string, v any, errors *[]error, warnin
 		}
 		// Assume for now these are file names, but they can also be the JWT itself inline.
 		o.TrustedOperators = make([]*jwt.OperatorClaims, 0, len(opFiles))
+		o.operatorJWT = make([]string, 0, len(opFiles))
 		for _, fname := range opFiles {
 			theJWT, opc, err := readOperatorJWT(fname)
 			if err != nil {
@@ -1562,9 +1624,19 @@ func (o *Options) processConfigFileLine(k string, v any, errors *[]error, warnin
 					o.AccountResolver, _ = NewURLAccResolver(accUrl.String() + "/accounts")
 				}
 			}
-			// In case "system_account" is defined as well, it takes precedence
-			if o.SystemAccount == _EMPTY_ {
-				o.SystemAccount = o.TrustedOperators[0].SystemAccount
+		}
+		// In case "system_account" is defined as well, it takes precedence.
+		// Multiple operators may share a system account, but they must agree on it.
+		if o.SystemAccount == _EMPTY_ {
+			for _, op := range o.TrustedOperators {
+				if op.SystemAccount == _EMPTY_ {
+					continue
+				}
+				if o.SystemAccount != _EMPTY_ && op.SystemAccount != o.SystemAccount {
+					o.SystemAccount = _EMPTY_
+					break
+				}
+				o.SystemAccount = op.SystemAccount
 			}
 		}
 	case "resolver", "account_resolver", "accounts_resolver":
@@ -1735,11 +1807,17 @@ func (o *Options) processConfigFileLine(k string, v any, errors *[]error, warnin
 				continue
 			} else {
 				// Make sure this is a valid account JWT, that is a config error.
-				// We will warn of expirations, etc later.
-				if _, err := jwt.DecodeAccountClaims(jwtstr); err != nil {
+				// Full operator signature verification runs once options are complete.
+				if ut, err := jwt.ParseUnverified(jwtstr); err != nil || ut.Type() != jwt.AccountClaim {
 					err := &configErr{tk, "invalid account JWT"}
 					*errors = append(*errors, err)
 					continue
+				} else if !nkeys.Algorithm(ut.Issuer()).IsPostQuantum() {
+					if _, err := ut.Verify(nil); err != nil {
+						err := &configErr{tk, "invalid account JWT"}
+						*errors = append(*errors, err)
+						continue
+					}
 				}
 				o.resolverPreloads[key] = jwtstr
 			}
@@ -3200,7 +3278,7 @@ func parseRemoteLeafNodes(v any, errors *[]error, warnings *[]error) ([]*RemoteL
 				remote.Credentials = p
 			case "nkey", "seed":
 				nk := v.(string)
-				if pb, _, err := nkeys.DecodeSeed([]byte(nk)); err != nil || pb != nkeys.PrefixByteUser {
+				if pb, _, _, err := nkeys.DecodeSeedWithAlg([]byte(nk)); err != nil || pb != nkeys.PrefixByteUser {
 					err := &configErr{tk, fmt.Sprintf("Remote leafnode nkey is not a valid seed: %q", v)}
 					*errors = append(*errors, err)
 					continue
@@ -6266,6 +6344,13 @@ func setBaselineOptions(opts *Options) {
 	if opts.MaxControlLine == 0 {
 		opts.MaxControlLine = MAX_CONTROL_LINE_SIZE
 	}
+	if opts.MaxConnectLine <= 0 {
+		if opts.MaxControlLine >= MAX_CONTROL_LINE_SIZE && optsNeedsLargeConnectLine(opts) {
+			opts.MaxConnectLine = max(MAX_CONNECT_LINE_SIZE, opts.MaxControlLine)
+		} else {
+			opts.MaxConnectLine = opts.MaxControlLine
+		}
+	}
 	if opts.MaxPayload == 0 {
 		opts.MaxPayload = MAX_PAYLOAD_SIZE
 	}
@@ -6340,6 +6425,42 @@ func setBaselineOptions(opts *Options) {
 	if opts.JetStreamLimits.DefaultMaxConsumers == 0 {
 		opts.JetStreamLimits.DefaultMaxConsumers = JSDefaultMaxConsumersPerStream
 	}
+}
+
+// optsNeedsLargeConnectLine reports whether the server configuration uses
+// operator mode, auth callout, or any post-quantum NKey/XKey/algorithm that
+// requires larger CONNECT frames than the classical 4 KiB control-line default.
+func optsNeedsLargeConnectLine(opts *Options) bool {
+	if opts == nil {
+		return false
+	}
+	if len(opts.TrustedOperators) > 0 || len(opts.TrustedKeys) > 0 {
+		return true
+	}
+	if opts.AuthCallout != nil {
+		return true
+	}
+	for _, alg := range opts.AllowedAlgorithms {
+		if sa, ok := lookupSupportedAlgorithm(alg); ok && sa.nkeyAlg.IsPostQuantum() {
+			return true
+		}
+	}
+	for _, nk := range opts.Nkeys {
+		if nk != nil && nkeys.Algorithm(nk.Nkey).IsPostQuantum() {
+			return true
+		}
+	}
+	if opts.LeafNode.Nkey != _EMPTY_ && nkeys.Algorithm(opts.LeafNode.Nkey).IsPostQuantum() {
+		return true
+	}
+	if opts.Proxies != nil {
+		for _, p := range opts.Proxies.Trusted {
+			if p != nil && nkeys.Algorithm(p.Key).IsPostQuantum() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func getDefaultAuthTimeout(tls *tls.Config, tlsTimeout float64) float64 {
@@ -6627,7 +6748,7 @@ func ConfigureOptions(fs *flag.FlagSet, args []string, printVersion, printHelp, 
 	if opts.CheckConfig {
 		copts := opts.Clone()
 		setBaselineOptions(copts)
-		if err = validateOptions(copts); err != nil {
+		if err = validateOptionsWithOperatorTimeCheck(copts, opts.CheckReloadTo == _EMPTY_); err != nil {
 			return nil, err
 		}
 		// Check whether a server running with these options can reload the config file.

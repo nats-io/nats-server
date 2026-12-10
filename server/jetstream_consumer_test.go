@@ -3970,6 +3970,52 @@ func TestJetStreamConsumerAckV1NameWithPercent(t *testing.T) {
 	})
 }
 
+func TestJetStreamConsumerAckFormatFollowsFeatureFlag(t *testing.T) {
+	opts := DefaultTestOptions
+	opts.Port = -1
+	opts.JetStream = true
+	opts.StoreDir = t.TempDir()
+	opts.FeatureFlags = map[string]bool{FeatureFlagJsAckFormatV2: true}
+	s := RunServer(&opts)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}})
+	require_NoError(t, err)
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "C", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+	for range 2 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+
+	sub, err := js.PullSubscribe("foo", "C", nats.Bind("TEST", "C"))
+	require_NoError(t, err)
+	fetchAck := func(prefix string) {
+		t.Helper()
+		msgs, err := sub.Fetch(1)
+		require_NoError(t, err)
+		require_True(t, strings.HasPrefix(msgs[0].Reply, prefix))
+		require_NoError(t, msgs[0].AckSync())
+	}
+
+	// Explicitly enabled in the server options.
+	fetchAck("$JS.ACK._.")
+
+	// Disabling switches the existing consumer to v1.
+	reloadedOpts := s.getOpts().Clone()
+	reloadedOpts.FeatureFlags = map[string]bool{FeatureFlagJsAckFormatV2: false}
+	s.setOpts(reloadedOpts)
+	fetchAck("$JS.ACK.TEST.C.")
+
+	ci, err := js.ConsumerInfo("TEST", "C")
+	require_NoError(t, err)
+	require_Equal(t, ci.NumAckPending, 0)
+	require_Equal(t, ci.AckFloor.Stream, 2)
+}
+
 func TestJetStreamConsumerAckV2NameWithPercent(t *testing.T) {
 	opts := DefaultTestOptions
 	opts.Port = -1
@@ -15414,4 +15460,69 @@ func TestJetStreamConsumerLastPerSubjectSkipListEndsInRemovedEntries(t *testing.
 			require_Equal(t, msgs[0].Subject, "kv.new")
 		})
 	}
+}
+
+func TestJetStreamConsumerNakPreservedAcrossUnrelatedSubjectPurge(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:     "TEST",
+		Subjects: []string{"foo.*"},
+	})
+	require_NoError(t, err)
+
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{
+		Durable:   "C",
+		AckPolicy: nats.AckExplicitPolicy,
+		AckWait:   10 * time.Second,
+	})
+	require_NoError(t, err)
+
+	sendStreamMsg(t, nc, "foo.a", "keep-1")
+	sendStreamMsg(t, nc, "foo.b", "purge-2")
+	sendStreamMsg(t, nc, "foo.a", "keep-3")
+
+	sub, err := js.PullSubscribe("foo.*", "C", nats.Bind("TEST", "C"))
+	require_NoError(t, err)
+	defer sub.Unsubscribe()
+
+	msgs, err := sub.Fetch(3, nats.MaxWait(2*time.Second))
+	require_NoError(t, err)
+	require_Len(t, len(msgs), 3)
+	for _, m := range msgs {
+		require_NoError(t, m.Nak())
+	}
+
+	mset, err := s.GlobalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	o := mset.lookupConsumer("C")
+	require_NotNil(t, o)
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		o.mu.RLock()
+		defer o.mu.RUnlock()
+		if len(o.rdq) != 3 {
+			return fmt.Errorf("expected 3 entries in rdq, got %d", len(o.rdq))
+		}
+		return nil
+	})
+
+	// Purge only foo.b; the NAKed foo.a messages must remain queued for immediate redelivery.
+	require_NoError(t, js.PurgeStream("TEST", &nats.StreamPurgeRequest{Subject: "foo.b"}))
+
+	redelivered, err := sub.Fetch(2, nats.MaxWait(2*time.Second))
+	require_NoError(t, err)
+	require_Len(t, len(redelivered), 2)
+	require_Equal(t, string(redelivered[0].Data), "keep-1")
+	require_Equal(t, string(redelivered[1].Data), "keep-3")
+	for _, m := range redelivered {
+		require_NoError(t, m.AckSync())
+	}
+
+	// The purged foo.b message must not be redelivered or remain pending.
+	_, err = sub.Fetch(1, nats.MaxWait(200*time.Millisecond))
+	require_Error(t, err, nats.ErrTimeout)
 }

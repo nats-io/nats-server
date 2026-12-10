@@ -7988,7 +7988,7 @@ func TestGatewayProcessRSubNoBlockingAccountFetch(t *testing.T) {
 	createAccountPubKey := func() string {
 		kp, err := nkeys.CreateAccount()
 		require_NoError(t, err)
-		pubkey, err := kp.PublicKey()
+		pubkey, err := kp.ID()
 		require_NoError(t, err)
 		return pubkey
 	}

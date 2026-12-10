@@ -272,6 +272,7 @@ type client struct {
 	mpay       int32
 	msubs      int32
 	mcl        int32
+	mccl       int32
 	mu         sync.RWMutex
 	cid        uint64
 	start      time.Time
@@ -763,6 +764,14 @@ func (c *client) initClient() {
 	c.mcl = int32(opts.MaxControlLine)
 	if c.mcl == 0 {
 		c.mcl = MAX_CONTROL_LINE_SIZE
+	}
+	c.mccl = int32(opts.MaxConnectLine)
+	if c.mccl <= 0 {
+		if c.mcl >= MAX_CONTROL_LINE_SIZE && optsNeedsLargeConnectLine(opts) {
+			c.mccl = max(MAX_CONNECT_LINE_SIZE, c.mcl)
+		} else {
+			c.mccl = c.mcl
+		}
 	}
 
 	c.subs = make(map[string]*subscription)
@@ -2048,8 +2057,12 @@ func (c *client) handleWriteTimeout(written, attempted int64, numChunks int) boo
 		scState = "State"
 	}
 
-	// Aggregate slow consumers.
-	atomic.AddInt64(&c.srv.slowConsumers, 1)
+	// Aggregate slow consumers, a route only counts each Slow Consumer event once.
+	var count int64
+	if c.kind != ROUTER || !alreadySC {
+		count = 1
+	}
+	atomic.AddInt64(&c.srv.slowConsumers, count)
 	switch c.kind {
 	case CLIENT:
 		c.srv.scStats.clients.Add(1)
@@ -2065,7 +2078,7 @@ func (c *client) handleWriteTimeout(written, attempted int64, numChunks int) boo
 	}
 	if c.acc != nil {
 		c.acc.stats.Lock()
-		c.acc.stats.slowConsumers++
+		c.acc.stats.slowConsumers += count
 		c.acc.stats.Unlock()
 	}
 	c.Noticef("Slow Consumer %s: WriteDeadline of %v exceeded with %d chunks of %d total bytes.",
@@ -2423,7 +2436,7 @@ func (c *client) processConnect(arg []byte) error {
 	}
 
 	// when not in operator mode, discard the jwt
-	if srv != nil && srv.trustedKeys == nil {
+	if srv != nil && !srv.isOperatorMode() {
 		c.opts.JWT = _EMPTY_
 	}
 
@@ -3427,15 +3440,16 @@ func (c *client) addShadowSub(sub *subscription, ime *ime) (*subscription, error
 		// this function already takes care of not sending to a spoke leafnode since
 		// the `nsub` here is already from a spoke leafnode, but to be explicit, we
 		// use this version that updates only leafnodes that connect to this server.
-		im.acc.updateLeafNodesEx(&nsub, 1, true)
+		im.acc.updateLeafNodesEx(&nsub, 1, true, nil)
 	}
 
 	return &nsub, nil
 }
 
-// canSubscribeInternal determines if the client is authorized to subscribe to
-// the given subject. Assumes caller is holding at least a read lock.
-func (c *client) canSubscribeInternal(subject string, optQueue ...string) bool {
+// canSubscribeInternal determines if the client is authorized for the given
+// subject. Filter indicates that subject is a subscription filter rather than
+// a literal message subject. Assumes caller is holding at least a read lock.
+func (c *client) canSubscribeInternal(subject string, filter bool, optQueue ...string) bool {
 	if c.perms == nil {
 		return true
 	}
@@ -3458,7 +3472,12 @@ func (c *client) canSubscribeInternal(subject string, optQueue ...string) bool {
 	}
 	// Check allow list. If no allow list that means all are allowed. Deny can overrule.
 	if checkAllow && c.perms.sub.allow != nil {
-		r := c.perms.sub.allow.Match(subject)
+		var r *SublistResult
+		if filter {
+			r = c.perms.sub.allow.MatchFilter(subject)
+		} else {
+			r = c.perms.sub.allow.Match(subject)
+		}
 		allowed = len(r.psubs) > 0
 		if queue != _EMPTY_ && len(r.qsubs) > 0 {
 			// If the queue appears in the allow list, then DO allow.
@@ -3473,7 +3492,12 @@ func (c *client) canSubscribeInternal(subject string, optQueue ...string) bool {
 	}
 	// If we have a deny list and we think we are allowed, check that as well.
 	if allowed && c.perms.sub.deny != nil {
-		r := c.perms.sub.deny.Match(subject)
+		var r *SublistResult
+		if filter {
+			r = c.perms.sub.deny.MatchFilter(subject)
+		} else {
+			r = c.perms.sub.deny.Match(subject)
+		}
 		allowed = len(r.psubs) == 0
 
 		if allowed && queue != _EMPTY_ && len(r.qsubs) > 0 {
@@ -3488,7 +3512,7 @@ func (c *client) canSubscribeInternal(subject string, optQueue ...string) bool {
 // given subject and initializes the delivery-time deny filter when needed.
 // Assumes caller is holding the write lock.
 func (c *client) canSubscribe(subject string, optQueue ...string) bool {
-	if !c.canSubscribeInternal(subject, optQueue...) {
+	if !c.canSubscribeInternal(subject, true, optQueue...) {
 		return false
 	}
 	c.loadMsgDenyFilterIfNeeded(subject, len(optQueue) > 0 && optQueue[0] != _EMPTY_)
@@ -3584,7 +3608,7 @@ func (c *client) unsubscribe(acc *Account, sub *subscription, force, remove bool
 		if updateRoute {
 			c.srv.updateRemoteSubscription(nsub.im.acc, nsub, -1)
 		} else if isSpokeLeaf {
-			nsub.im.acc.updateLeafNodesEx(nsub, -1, true)
+			nsub.im.acc.updateLeafNodesEx(nsub, -1, true, nil)
 		}
 	}
 
@@ -3705,19 +3729,27 @@ func (c *client) msgHeaderForRouteOrLeaf(subj, reply []byte, rt *routeTarget, ac
 	mh := c.msgb[:msgHeadProtoLen]
 	kind := subclient.kind
 	var lnoc bool
+	var origin string
 
 	if kind == ROUTER {
 		// If we are coming from a leaf with an origin cluster we need to handle differently
 		// if we can. We will send a route based LMSG which has origin cluster and headers
 		// by default.
-		if c.kind == LEAF && !noOrigin && c.remoteCluster() != _EMPTY_ {
+		if c.kind == LEAF && !noOrigin {
+			origin = c.remoteCluster()
 			subclient.mu.Lock()
-			lnoc = subclient.route.lnoc
+			if origin != _EMPTY_ {
+				lnoc = subclient.route.lnoc
+			} else if subclient.route.ln {
+				// LN peers understand the reserved sentinel as leaf provenance
+				// when the originating leaf has no cluster name.
+				origin, lnoc = leafNoOriginCluster, true
+			}
 			subclient.mu.Unlock()
 		}
 		if lnoc {
 			mh[0] = 'L'
-			mh = append(mh, c.remoteCluster()...)
+			mh = append(mh, origin...)
 			mh = append(mh, ' ')
 		} else {
 			// Router (and Gateway) nodes are RMSG. Set here since leafnodes may rewrite.
@@ -5400,6 +5432,12 @@ func (c *client) isLeafEcho(sub *subscription, leafOrigin string, importedFromSe
 	return (leafOrigin != _EMPTY_ || importedFromService || sub.im != nil) && c.checkLeafEcho(sub, leafOrigin, importedFromService)
 }
 
+// isIsolatedLeafDelivery reports whether a leaf-originated message should be
+// suppressed for an isolated leafnode connection.
+func (c *client) isIsolatedLeafDelivery(sub *subscription, leafOrigin string, importedFromService bool) bool {
+	return !importedFromService && sub.client.isIsolatedLeafNode() && (c.kind == LEAF || leafOrigin != _EMPTY_)
+}
+
 // Imported messages may go back to their origin leafnode cluster, which never saw them in this account.
 func (c *client) checkLeafEcho(sub *subscription, leafOrigin string, importedFromService bool) bool {
 	dc := sub.client
@@ -5712,10 +5750,8 @@ func (c *client) processMsgResults(acc *Account, r *SublistResult, msg, deliver,
 	case ROUTER:
 		if len(c.pa.origin) > 0 {
 			// Picture a message sent from a leafnode to a server that then routes
-			// this message: CluserA -leaf-> HUB1 -route-> HUB2
-			// Here we are in HUB2, so c.kind is a ROUTER, but the message will
-			// contain a c.pa.origin set to "ClusterA" to indicate that this message
-			// originated from that leafnode cluster.
+			// this message: ClusterA -leaf-> HUB1 -route-> HUB2. Here we are in
+			// HUB2, so c.kind is ROUTER, but c.pa.origin identifies ClusterA.
 			leafOrigin = bytesToString(c.pa.origin)
 		}
 	case LEAF:
@@ -5773,6 +5809,9 @@ func (c *client) processMsgResults(acc *Account, r *SublistResult, msg, deliver,
 			for i := 0; i < len(qsubs); i++ {
 				sub = qsubs[i]
 				if dst := sub.client.kind; dst == LEAF || dst == ROUTER {
+					if dst == LEAF && c.isIsolatedLeafDelivery(sub, leafOrigin, importedFromService) {
+						continue
+					}
 					// If the destination is a LEAF, we first need to make sure
 					// that we would not pick one that was the origin of this
 					// message.
@@ -5830,6 +5869,9 @@ func (c *client) processMsgResults(acc *Account, r *SublistResult, msg, deliver,
 			// Here we just care about a client or leaf and skipping a leaf and preferring locals.
 			if dst := sub.client.kind; dst == ROUTER || dst == LEAF {
 				if (src == LEAF || src == CLIENT) && dst == LEAF {
+					if c.isIsolatedLeafDelivery(sub, leafOrigin, importedFromService) {
+						continue
+					}
 					// If we come from a LEAF and are about to pick a LEAF connection,
 					// make sure this is not the same leaf cluster.
 					if src == LEAF && c.isLeafEcho(sub, leafOrigin, importedFromService) {
@@ -5991,6 +6033,9 @@ sendToRoutesOrLeafs:
 		// If so make sure we do not send it back to the same cluster for a different
 		// leafnode. Cluster wide no echo.
 		if dc.kind == LEAF {
+			if c.isIsolatedLeafDelivery(rt.sub, leafOrigin, importedFromService) {
+				continue
+			}
 			// leafOrigin covers both inbound from a route (c.pa.origin) and leaf to leaf.
 			if c.isLeafEcho(rt.sub, leafOrigin, importedFromService) {
 				continue

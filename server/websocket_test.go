@@ -2088,7 +2088,7 @@ func testWSWithClaims(t *testing.T, s *Server, o testWSClientOptions, tclm testC
 
 	okp, _ := nkeys.FromSeed(oSeed)
 
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
 	apub, _ := akp.PublicKey()
 	if tclm.nac == nil {
 		tclm.nac = jwt.NewAccountClaims(apub)
@@ -2100,7 +2100,7 @@ func testWSWithClaims(t *testing.T, s *Server, o testWSClientOptions, tclm testC
 		t.Fatalf("Error generating account JWT: %v", err)
 	}
 
-	nkp, _ := nkeys.CreateUser()
+	nkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 	pub, _ := nkp.PublicKey()
 	if tclm.nuc == nil {
 		tclm.nuc = jwt.NewUserClaims(pub)
@@ -4206,7 +4206,7 @@ func TestWSNkeyAuth(t *testing.T) {
 			// Sign Nonce
 			var info nonceInfo
 			json.Unmarshal([]byte(infoMsg[5:]), &info)
-			sigraw, _ := test.kp.Sign([]byte(info.Nonce))
+			sigraw, _ := signAuthNonce(test.kp, []byte(info.Nonce), nkeys.ContextClientAuthNonceV1)
 			sig := base64.RawURLEncoding.EncodeToString(sigraw)
 
 			connectProto := fmt.Sprintf("CONNECT {\"verbose\":false,\"protocol\":1,\"nkey\":\"%s\",\"sig\":\"%s\"}\r\nPING\r\n", test.nkey, sig)
@@ -4292,7 +4292,7 @@ func TestWSJWTCookieUser(t *testing.T) {
 	genJwt := func(t *testing.T, nuc *jwt.UserClaims) string {
 		okp, _ := nkeys.FromSeed(oSeed)
 
-		akp, _ := nkeys.CreateAccount()
+		akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
 		apub, _ := akp.PublicKey()
 
 		nac := jwt.NewAccountClaims(apub)
@@ -4301,7 +4301,7 @@ func TestWSJWTCookieUser(t *testing.T) {
 			t.Fatalf("Error generating account JWT: %v", err)
 		}
 
-		nkp, _ := nkeys.CreateUser()
+		nkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 		pub, _ := nkp.PublicKey()
 		nuc.Subject = pub
 		jwt, err := nuc.Encode(akp)

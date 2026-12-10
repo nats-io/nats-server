@@ -13113,11 +13113,11 @@ func TestJetStreamDisabledLimitsEnforcementJWT(t *testing.T) {
 		}
 	}
 	// create system account
-	sysKp, _ := nkeys.CreateAccount()
+	sysKp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	sysPub, _ := sysKp.PublicKey()
 	// limits to apply and check
 	limits1 := jwt.JetStreamLimits{MemoryStorage: 1024, DiskStorage: 0, Streams: 1, Consumer: 2}
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	aPub, _ := akp.PublicKey()
 	claim := jwt.NewAccountClaims(aPub)
 	claim.Limits.JetStreamLimits = limits1
@@ -20868,6 +20868,48 @@ func TestJetStreamRateLimitHighStreamIngest(t *testing.T) {
 		}
 	}
 	require_True(t, rateLimited)
+}
+
+func TestJetStreamRateLimitHighStreamIngestNoAck(t *testing.T) {
+	cfgFmt := []byte(fmt.Sprintf(`
+        jetstream: {
+            enabled: true
+            store_dir: %s
+            max_buffered_size: 1kb
+            max_buffered_msgs: 1
+        }
+       `, t.TempDir()))
+
+	conf := createConfFile(t, cfgFmt)
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:     "TEST",
+		Subjects: []string{"test"},
+		NoAck:    true,
+	})
+	require_NoError(t, err)
+
+	inbox := nc.NewRespInbox()
+	sub, err := nc.SubscribeSync(inbox)
+	require_NoError(t, err)
+
+	msg := &nats.Msg{
+		Subject: "test",
+		Reply:   inbox,
+	}
+	for range 1000 {
+		require_NoError(t, nc.PublishMsg(msg))
+	}
+	require_NoError(t, nc.Flush())
+
+	// A no-ack stream must not reply, not even with a 429 when dropping messages.
+	_, err = sub.NextMsg(250 * time.Millisecond)
+	require_Error(t, err, nats.ErrTimeout)
 }
 
 func TestJetStreamRateLimitHighStreamIngestDefaults(t *testing.T) {

@@ -60,6 +60,7 @@ func TestDefaultOptions(t *testing.T) {
 		TLSTimeout:          float64(TLS_TIMEOUT) / float64(time.Second),
 		AuthTimeout:         float64(AUTH_TIMEOUT) / float64(time.Second),
 		MaxControlLine:      MAX_CONTROL_LINE_SIZE,
+		MaxConnectLine:      MAX_CONTROL_LINE_SIZE,
 		MaxPayload:          MAX_PAYLOAD_SIZE,
 		MaxPending:          MAX_PENDING_SIZE,
 		WriteDeadline:       DEFAULT_FLUSH_DEADLINE,
@@ -3376,7 +3377,7 @@ func TestResolverPinnedAccountsFail(t *testing.T) {
 	srv, err := NewServer(LoadConfig(conf))
 	defer srv.Shutdown()
 	require_Error(t, err)
-	require_Contains(t, err.Error(), " is not a valid public account nkey")
+	require_Contains(t, err.Error(), " is not a valid account ID")
 
 	conf = createConfFile(t, []byte(fmt.Sprintf(cfgFmt, ojwt, "1, x")))
 	_, err = ProcessConfigFile(conf)
@@ -4807,4 +4808,40 @@ func TestOptionsRemoteLeafNodeName(t *testing.T) {
 	r1 := &RemoteLeafOpts{URLs: []*url.URL{u1}, LocalAccount: "A", Credentials: "creds"}
 	r2 := &RemoteLeafOpts{URLs: []*url.URL{u1}, LocalAccount: `A", credentials="creds`}
 	require_False(t, r1.name() == r2.name())
+}
+
+func TestOCSPConfigAllowedClockSkew(t *testing.T) {
+	for _, test := range []struct {
+		value string
+		skew  time.Duration
+		err   string
+	}{
+		{`"10s"`, 10 * time.Second, _EMPTY_},
+		{`10`, 10 * time.Second, _EMPTY_},
+		{`0`, 0, _EMPTY_},
+		{`"0s"`, 0, _EMPTY_},
+		{`"5m"`, 5 * time.Minute, _EMPTY_},
+		{`"6m"`, 0, "not between"},
+		{`-1`, 0, "not between"},
+		{`1m`, 0, "not between"}, // Unquoted, parsed as a size.
+		{`1.5`, 0, "unsupported type"},
+		{`"abc"`, 0, "invalid duration"},
+	} {
+		t.Run(test.value, func(t *testing.T) {
+			opts := &Options{}
+			err := opts.ProcessConfigString(fmt.Sprintf("ocsp { mode: always, allowed_clockskew: %s }", test.value))
+			if test.err != _EMPTY_ {
+				require_Error(t, err)
+				require_Contains(t, err.Error(), test.err)
+				return
+			}
+			require_NoError(t, err)
+			require_NotNil(t, opts.OCSPConfig.AllowedClockSkew)
+			require_Equal(t, *opts.OCSPConfig.AllowedClockSkew, test.skew)
+		})
+	}
+
+	opts := &Options{}
+	require_NoError(t, opts.ProcessConfigString("ocsp { mode: always }"))
+	require_True(t, opts.OCSPConfig.AllowedClockSkew == nil)
 }

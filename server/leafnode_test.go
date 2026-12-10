@@ -1521,6 +1521,23 @@ func TestLeafNodePermissions(t *testing.T) {
 	}
 }
 
+func TestLeafNodePermissionsAllowBroaderSubscription(t *testing.T) {
+	s := New(&Options{})
+	c := &client{srv: s, kind: LEAF}
+	c.setPermissions(&Permissions{
+		Subscribe: &SubjectPermission{Allow: []string{"foo.*"}},
+	})
+	require_True(t, c.canSubscribe("foo.>"))
+}
+
+func TestLeafNodePermissionsInboundMessageUsesLiteralMatch(t *testing.T) {
+	c := &client{kind: LEAF}
+	c.setPermissions(&Permissions{
+		Subscribe: &SubjectPermission{Deny: []string{"foo.*"}},
+	})
+	require_False(t, c.leafReceiveAllowed([]byte("foo.>")))
+}
+
 func TestLeafNodePermissionsConcurrentAccess(t *testing.T) {
 	lo1 := DefaultOptions()
 	lo1.LeafNode.Host = "127.0.0.1"
@@ -2800,7 +2817,7 @@ func TestLeafNodeRouteParseLSUnsub(t *testing.T) {
 func TestLeafNodeOperatorBadCfg(t *testing.T) {
 	sysAcc, err := nkeys.CreateAccount()
 	require_NoError(t, err)
-	sysAccPk, err := sysAcc.PublicKey()
+	sysAccPk, err := sysAcc.ID()
 	require_NoError(t, err)
 	tmpDir := t.TempDir()
 
@@ -2844,7 +2861,7 @@ func TestLeafNodeOperatorBadCfg(t *testing.T) {
 			name: "Operator remote account NKeys",
 			errorText: "operator mode requires account nkeys in remotes. " +
 				"Please add an `account` key to each remote in your `leafnodes` section, to assign it to an account. " +
-				"Each account value should be a 56 character public key, starting with the letter 'A'",
+				"Each account value should be a valid account NKey ID starting with the letter 'A'",
 			cfg: `remotes: [{url: u}]`,
 		},
 	}
@@ -6767,7 +6784,7 @@ func TestLeafNodeSignatureCB(t *testing.T) {
 	defer s.Shutdown()
 
 	_, akp := createAccount(s)
-	kp, _ := nkeys.CreateUser()
+	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 	pub, _ := kp.PublicKey()
 	nuc := jwt.NewUserClaims(pub)
 	ujwt, err := nuc.Encode(akp)
@@ -10494,6 +10511,8 @@ func TestLeafNodeCredFormatting(t *testing.T) {
 	require_NoError(t, err)
 	sysPK, err := sysKP.PublicKey()
 	require_NoError(t, err)
+	sysID, err := sysKP.ID()
+	require_NoError(t, err)
 
 	sys := jwt.NewAccountClaims(sysPK)
 	sys.Name = "SYS"
@@ -10503,6 +10522,8 @@ func TestLeafNodeCredFormatting(t *testing.T) {
 	aKP, err := nkeys.CreateAccount()
 	require_NoError(t, err)
 	aPK, err := aKP.PublicKey()
+	require_NoError(t, err)
+	aID, err := aKP.ID()
 	require_NoError(t, err)
 
 	ac := jwt.NewAccountClaims(aPK)
@@ -10528,7 +10549,7 @@ func TestLeafNodeCredFormatting(t *testing.T) {
 			%s: %s
 		}
 		leaf { listen: 127.0.0.1:-1 }
-	`, oJWT, sysPK, sysPK, sysJWT, aPK, aJWT)
+	`, oJWT, sysID, sysID, sysJWT, aID, aJWT)
 	conf := createConfFile(t, []byte(stmpl))
 	s, o := RunServerWithConfig(conf)
 	defer s.Shutdown()
@@ -10853,11 +10874,10 @@ func TestLeafNodeAccountUpdateKeepsRemoteInterest(t *testing.T) {
 	aCreds := newUser(t, aKp)
 
 	// The leaf user may receive anything, but may not publish "events".
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, aKp.Algorithm())
 	seed, _ := ukp.Seed()
 	upub, _ := ukp.PublicKey()
-	uclaim := newJWTTestUserClaims()
-	uclaim.Subject = upub
+	uclaim := jwt.NewUserClaims(upub)
 	uclaim.Pub.Deny.Add("events")
 	ujwt, err := uclaim.Encode(aKp)
 	require_NoError(t, err)
@@ -10948,11 +10968,10 @@ func TestLeafNodeAccountDefaultPermsUpdateKeepsLeafPerms(t *testing.T) {
 	aJwt := encodeClaim(t, aClaim, aPub)
 
 	userCreds := func(allowAll bool) string {
-		ukp, _ := nkeys.CreateUser()
+		ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, aKp.Algorithm())
 		seed, _ := ukp.Seed()
 		upub, _ := ukp.PublicKey()
-		uclaim := newJWTTestUserClaims()
-		uclaim.Subject = upub
+		uclaim := jwt.NewUserClaims(upub)
 		if allowAll {
 			uclaim.Pub.Allow.Add(">")
 			uclaim.Sub.Allow.Add(">")
@@ -12689,6 +12708,100 @@ func BenchmarkLeafNodeIsolatedSpokeInitialSubs(b *testing.B) {
 	}
 }
 
+func BenchmarkLeafNodeGatewayInterestUpdates(b *testing.B) {
+	for _, test := range []struct {
+		leafs int
+		close bool // Measures the gateway close that undoes the RS+, instead of the RS+.
+		late  bool // Leafnodes connect after the RS+, building their interest from the gateway.
+	}{{10, false, false}, {10, true, false}, {50, false, false}, {50, true, false}, {50, true, true}} {
+		b.Run(fmt.Sprintf("Leafs=%d/Close=%v/Late=%v", test.leafs, test.close, test.late), func(b *testing.B) {
+			o := DefaultOptions()
+			o.LeafNode.Host = "127.0.0.1"
+			o.LeafNode.Port = -1
+			s := RunServer(o)
+			defer s.Shutdown()
+
+			// Leafnode connections that drain everything sent to them.
+			connectLeafs := func() {
+				for i := range test.leafs {
+					lc, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", o.LeafNode.Port))
+					require_NoError(b, err)
+					b.Cleanup(func() { lc.Close() })
+					br := bufio.NewReader(lc)
+					_, err = br.ReadString('\n')
+					require_NoError(b, err)
+					_, err = fmt.Fprintf(lc, "CONNECT {\"verbose\":false,\"pedantic\":false,\"name\":\"leaf%d\",\"headers\":true}\r\n", i)
+					require_NoError(b, err)
+					go func() {
+						for {
+							l, err := br.ReadSlice('\n')
+							if err != nil && err != bufio.ErrBufferFull {
+								return
+							}
+							if string(l) == "PING\r\n" {
+								lc.Write([]byte("PONG\r\n"))
+							}
+						}
+					}()
+				}
+				checkLeafNodeConnectedCount(b, s, test.leafs)
+				checkFor(b, 5*time.Second, 10*time.Millisecond, func() error {
+					s.mu.RLock()
+					defer s.mu.RUnlock()
+					for _, ln := range s.leafs {
+						ln.mu.RLock()
+						ready := ln.leaf.smap != nil
+						ln.mu.RUnlock()
+						if !ready {
+							return fmt.Errorf("leafnode not ready")
+						}
+					}
+					return nil
+				})
+			}
+			if !test.late {
+				connectLeafs()
+			}
+
+			// An outbound gateway in interest-only mode, receiving RS+ with long subjects.
+			nc, rc := net.Pipe()
+			defer nc.Close()
+			defer rc.Close()
+			gwc := &client{srv: s, kind: GATEWAY, nc: nc, gw: &gateway{outbound: true, outsim: &sync.Map{}}}
+			gwc.initClient()
+			gwc.gw.outsim.Store(globalAccountName, &outsie{mode: InterestOnly, ni: make(map[string]struct{}), sl: NewSublistForServer(s)})
+			// Registered so late leafnodes pick up its interest, like a connected gateway.
+			s.gateway.Lock()
+			s.gateway.outo = append(s.gateway.outo, gwc)
+			s.gateway.Unlock()
+			var buf []byte
+			for i := range b.N {
+				buf = fmt.Appendf(buf, "RS+ %s svc.BudgetThresholdBreachStatus.%036d.*\r\n", globalAccountName, i)
+			}
+			// Parse and flush the leafnodes per read, like the gateway readLoop.
+			b.ReportAllocs()
+			b.ResetTimer()
+			if test.close {
+				b.StopTimer()
+			}
+			for len(buf) > 0 {
+				n := min(len(buf), maxBufSize)
+				require_NoError(b, gwc.parse(buf[:n]))
+				gwc.flushClients(0)
+				buf = buf[n:]
+			}
+			if test.late {
+				connectLeafs()
+			}
+			if test.close {
+				// Undo every RS+ for the leafnodes, like the gateway closing does.
+				b.StartTimer()
+				s.removeRemoteGatewayConnection(gwc)
+			}
+		})
+	}
+}
+
 func TestLeafNodeClusterIsolatedLeafSubjectPropagation(t *testing.T) {
 	spokeTmpl := `
 		port: -1
@@ -12787,8 +12900,164 @@ func TestLeafNodeClusterIsolatedLeafSubjectPropagation(t *testing.T) {
 	checkSubNoInterest(t, h2, "HA", "eastwest", time.Second)
 	checkSubNoInterest(t, h3, "HA", "eastwest", time.Second)
 
+	// A hub subscription is propagated to both spokes. It must not allow a
+	// message from SP1 to cross the hub cluster and reach isolated SP2.
+	const subj = "isolated.delivery"
+	hsub, err := nch3.SubscribeSync(subj)
+	require_NoError(t, err)
+	checkSubInterest(t, sp1, "A", subj, time.Second)
+	checkSubInterest(t, sp2, "A", subj, time.Second)
+
+	nc2 := natsConnect(t, sp2.ClientURL(), nats.UserInfo("A", "pwd"))
+	defer nc2.Close()
+	ssub1, err := nc1.SubscribeSync(subj)
+	require_NoError(t, err)
+	ssub2, err := nc2.SubscribeSync(subj)
+	require_NoError(t, err)
+	checkFor(t, time.Second, 15*time.Millisecond, func() error {
+		acc, err := h3.LookupAccount("HA")
+		if err != nil {
+			return err
+		}
+		if np, _ := acc.sl.NumInterest(subj); np != 3 {
+			return fmt.Errorf("expected 3 subscriptions, got %d", np)
+		}
+		return nil
+	})
+	requireMsg := func(sub *nats.Subscription, data []byte) {
+		msg := natsNexMsg(t, sub, time.Second)
+		require_True(t, bytes.Equal(msg.Data, data))
+	}
+
+	// A hub-originated message may cross the route and proves that all subscriptions are ready.
+	require_NoError(t, nch1.Publish(subj, []byte("hub")))
+	require_NoError(t, nch1.Flush())
+	requireMsg(hsub, []byte("hub"))
+	requireMsg(ssub1, []byte("hub"))
+	requireMsg(ssub2, []byte("hub"))
+
+	require_NoError(t, nc1.Publish(subj, []byte("leaf")))
+	require_NoError(t, nc1.Flush())
+	requireMsg(hsub, []byte("leaf"))
+	requireMsg(ssub1, []byte("leaf"))
+	_, err = ssub2.NextMsg(100 * time.Millisecond)
+	require_Error(t, err, nats.ErrTimeout)
+
 	require_NoError(t, ns1.Unsubscribe())
 	require_NoError(t, ns3.Unsubscribe())
+}
+
+func TestLeafNodeIsolatedLeafSubjectPropagationHubSubscription(t *testing.T) {
+	hubTmpl := `
+		port: -1
+		server_name: "%s"
+		accounts {
+			HA { users: [{user: HA, password: pwd}] }
+		}
+		leafnodes {
+			port: -1
+			isolate_leafnode_interest: true
+		}
+	`
+	confH := createConfFile(t, []byte(fmt.Sprintf(hubTmpl, "H1")))
+	sh, oh := RunServerWithConfig(confH)
+	defer sh.Shutdown()
+
+	spokeTmpl := `
+		port: -1
+		server_name: "%s"
+		accounts {
+			A { users: [{user: A, password: pwd}] }
+		}
+		leafnodes {
+			remotes [
+				{
+					url: "nats://HA:pwd@127.0.0.1:%d"
+					local: "A"
+				}
+			]
+		}
+	`
+
+	confSP1 := createConfFile(t, []byte(fmt.Sprintf(spokeTmpl, "SP1", oh.LeafNode.Port)))
+	sp1, _ := RunServerWithConfig(confSP1)
+	defer sp1.Shutdown()
+
+	confSP2 := createConfFile(t, []byte(fmt.Sprintf(spokeTmpl, "SP2", oh.LeafNode.Port)))
+	sp2, _ := RunServerWithConfig(confSP2)
+	defer sp2.Shutdown()
+
+	checkLeafNodeConnectedCount(t, sh, 2)
+	checkLeafNodeConnectedCount(t, sp1, 1)
+	checkLeafNodeConnectedCount(t, sp2, 1)
+
+	// The hub should still propagate its own interest to both spokes.
+	for _, c := range sh.leafs {
+		require_True(t, c.leaf.isolated)
+	}
+	for _, c := range sp1.leafs {
+		require_False(t, c.leaf.isolated)
+	}
+	for _, c := range sp2.leafs {
+		require_False(t, c.leaf.isolated)
+	}
+
+	nch := natsConnect(t, sh.ClientURL(), nats.UserInfo("HA", "pwd"))
+	nc1 := natsConnect(t, sp1.ClientURL(), nats.UserInfo("A", "pwd"))
+	nc2 := natsConnect(t, sp2.ClientURL(), nats.UserInfo("A", "pwd"))
+
+	subj := "isolated.subject"
+	hsub, err := nch.SubscribeSync(subj)
+	require_NoError(t, err)
+	checkSubInterest(t, sh, "HA", subj, time.Second)
+	checkSubInterest(t, sp1, "A", subj, time.Second)
+	checkSubInterest(t, sp2, "A", subj, time.Second)
+
+	// Create subscribers on both spokes after the hub has propagated interest.
+	ssub1, err := nc1.SubscribeSync(subj)
+	require_NoError(t, err)
+	ssub2, err := nc2.SubscribeSync(subj)
+	require_NoError(t, err)
+	checkFor(t, time.Second, 15*time.Millisecond, func() error {
+		acc, err := sh.LookupAccount("HA")
+		if err != nil {
+			return err
+		}
+		if np, _ := acc.sl.NumInterest(subj); np != 3 {
+			return fmt.Errorf("expected 3 subscriptions, got %d", np)
+		}
+		return nil
+	})
+
+	// A hub publish proves that both leaf subscriptions are ready.
+	m := nats.NewMsg(subj)
+	m.Data = []byte("hub-publish-delivery")
+	require_NoError(t, nch.PublishMsg(m))
+	require_NoError(t, nch.Flush())
+
+	msg := natsNexMsg(t, hsub, time.Second)
+	require_True(t, bytes.Equal(msg.Data, m.Data))
+
+	msg = natsNexMsg(t, ssub1, time.Second)
+	require_True(t, bytes.Equal(msg.Data, m.Data))
+
+	msg = natsNexMsg(t, ssub2, time.Second)
+	require_True(t, bytes.Equal(msg.Data, m.Data))
+
+	// Publish from one leaf. The hub should receive it, the other leaf shouldn't.
+	m = nats.NewMsg(subj)
+	m.Data = []byte("leaf-interest-delivery")
+	require_NoError(t, nc1.PublishMsg(m))
+	require_NoError(t, nc1.Flush())
+
+	msg = natsNexMsg(t, hsub, time.Second)
+	require_True(t, bytes.Equal(msg.Data, m.Data))
+
+	msg = natsNexMsg(t, ssub1, time.Second)
+	require_True(t, bytes.Equal(msg.Data, m.Data))
+
+	_, err = ssub2.NextMsg(100 * time.Millisecond)
+	require_Error(t, err, nats.ErrTimeout)
 }
 
 func TestLeafNodeDaisyChainWithAccountImportExport(t *testing.T) {
@@ -13508,11 +13777,11 @@ func TestLeafNodeNoAccPanicOnLeafSubBeforeConnectOperatorMode(t *testing.T) {
 	// Setup operator JWT-based server with leafnode port.
 	// This confirms that even with full operator/JWT auth configured,
 	// a raw TCP connection can bypass auth and trigger the panic.
-	sysAcc, _ := nkeys.CreateAccount()
-	sysAccPub, _ := sysAcc.PublicKey()
-
 	okp, _ := nkeys.FromSeed(oSeed)
 	opub, _ := okp.PublicKey()
+
+	sysAcc, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
+	sysAccPub, _ := sysAcc.PublicKey()
 
 	// Create operator claim with system account.
 	oc := jwt.NewOperatorClaims(opub)
@@ -14998,8 +15267,9 @@ func TestLeafNodeInterestLeakOnGatewayClose(t *testing.T) {
 	// down, where its re-created subscriptions would be real interest.
 	ncb := natsConnect(t, b.ClientURL(), nats.NoReconnect())
 	defer ncb.Close()
+	var last *nats.Subscription
 	for i := range numSubjects {
-		natsSubSync(t, ncb, fmt.Sprintf("foo.%d", i))
+		last = natsSubSync(t, ncb, fmt.Sprintf("foo.%d", i))
 		natsQueueSubSync(t, ncb, fmt.Sprintf("bar.%d", i), "workers")
 	}
 	natsFlush(t, ncb)
@@ -15012,6 +15282,11 @@ func TestLeafNodeInterestLeakOnGatewayClose(t *testing.T) {
 	}
 	natsFlush(t, nca)
 	checkFor(t, 5*time.Second, 25*time.Millisecond, func() error { return checkInterest(true) })
+
+	// A single RS- from the gateway must reach the leafnode on its own.
+	natsUnsub(t, last)
+	natsFlush(t, ncb)
+	checkSubNoInterest(t, ln, globalAccountName, last.Subject, time.Second)
 
 	b.Shutdown()
 	waitForOutboundGateways(t, a, 0, 2*time.Second)
@@ -15119,6 +15394,66 @@ func TestLeafNodeJetStreamPullForgedRequestInfo(t *testing.T) {
 	oc.mu.RUnlock()
 	require_Equal(t, acc, "JS")
 	require_Equal(t, interest, "_R_.forged")
+}
+
+// The remote account is only sent by the accepting side to the soliciting side,
+// so it should only be recorded for solicited leafnode connections.
+func TestLeafNodeRemoteAccountOnlyFromSolicited(t *testing.T) {
+	hubConf := createConfFile(t, []byte(`
+		listen: 127.0.0.1:-1
+		accounts {
+			A { users = [ { user: a, password: a } ] }
+			B { users = [ { user: b, password: b } ] }
+		}
+		leafnodes { listen: 127.0.0.1:-1 }
+	`))
+	hub, ho := RunServerWithConfig(hubConf)
+	defer hub.Shutdown()
+
+	// An accepted leafnode connection sending a remote account in an INFO.
+	lc, err := net.DialTimeout("tcp", net.JoinHostPort(ho.LeafNode.Host, fmt.Sprintf("%d", ho.LeafNode.Port)), 2*time.Second)
+	require_NoError(t, err)
+	defer lc.Close()
+	br := bufio.NewReader(lc)
+	_, err = br.ReadString('\n')
+	require_NoError(t, err)
+	_, err = lc.Write([]byte("CONNECT {\"name\":\"leaf\",\"user\":\"a\",\"pass\":\"a\",\"headers\":true}\r\nPING\r\n"))
+	require_NoError(t, err)
+	checkLeafNodeConnected(t, hub)
+
+	// Send it twice, since the first INFO after CONNECT may be handled as part
+	// of the compression negotiation, then wait for the PONG to know it was processed.
+	info := "INFO {\"remote_account\":\"B\"}\r\n"
+	_, err = lc.Write([]byte(info + info + "PING\r\n"))
+	require_NoError(t, err)
+	require_NoError(t, lc.SetReadDeadline(time.Now().Add(2*time.Second)))
+	for pongs := 0; pongs < 2; {
+		l, err := br.ReadString('\n')
+		require_NoError(t, err)
+		if strings.HasPrefix(l, "PONG") {
+			pongs++
+		}
+	}
+	v, _ := hub.leafRemoteAccounts.Load("A")
+	require_True(t, v == nil)
+
+	// A soliciting leafnode still records the account it is bound to.
+	leafConf := createConfFile(t, fmt.Appendf(nil, `
+		listen: 127.0.0.1:-1
+		accounts { LOCAL { users = [ { user: l, password: l } ] } }
+		leafnodes { remotes [ { url: "nats://a:a@127.0.0.1:%d", account: LOCAL } ] }
+	`, ho.LeafNode.Port))
+	leaf, _ := RunServerWithConfig(leafConf)
+	defer leaf.Shutdown()
+	checkLeafNodeConnected(t, leaf)
+	checkFor(t, 2*time.Second, 20*time.Millisecond, func() error {
+		if v, _ := leaf.leafRemoteAccounts.Load("LOCAL"); v != "A" {
+			return fmt.Errorf("expected remote account A, got %v", v)
+		}
+		return nil
+	})
+	v, _ = hub.leafRemoteAccounts.Load("A")
+	require_True(t, v == nil)
 }
 
 func TestLeafNodeConnectInfoNotDelayedBySendingSubs(t *testing.T) {
