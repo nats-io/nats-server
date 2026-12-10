@@ -403,6 +403,40 @@ func TestMergeOnlyOnNewer(t *testing.T) {
 	require_Equal(t, newerJWT, fromStore)
 }
 
+func TestDirStoreSaveIfNewerThroughSymlink(t *testing.T) {
+	t.Parallel()
+	dir, outside := t.TempDir(), t.TempDir()
+
+	dirStore, err := NewDirJWTStore(dir, false, false)
+	require_NoError(t, err)
+	defer dirStore.Close()
+
+	accountKey, err := nkeys.CreateAccount()
+	require_NoError(t, err)
+	pubKey, err := accountKey.PublicKey()
+	require_NoError(t, err)
+
+	account := jwt.NewAccountClaims(pubKey)
+	olderJWT, err := account.Encode(accountKey)
+	require_NoError(t, err)
+	time.Sleep(time.Second)
+	newerJWT, err := account.Encode(accountKey)
+	require_NoError(t, err)
+
+	// The JWT file links to a file outside the store directory.
+	target := filepath.Join(outside, pubKey+fileExtension)
+	require_NoError(t, os.WriteFile(target, []byte(olderJWT), defaultFilePerms))
+	require_NoError(t, os.Symlink(target, dirStore.pathForKey(pubKey)))
+	fromStore, err := dirStore.LoadAcc(pubKey)
+	require_NoError(t, err)
+	require_Equal(t, fromStore, olderJWT)
+
+	require_NoError(t, dirStore.saveIfNewer(pubKey, newerJWT))
+	fromStore, err = dirStore.LoadAcc(pubKey)
+	require_NoError(t, err)
+	require_Equal(t, fromStore, newerJWT)
+}
+
 func TestDirStoreMergeTieBreak(t *testing.T) {
 	accKey, err := nkeys.CreateAccount()
 	require_NoError(t, err)
