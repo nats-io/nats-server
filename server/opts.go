@@ -604,6 +604,10 @@ type Options struct {
 	inConfig  map[string]bool
 	inCmdLine map[string]bool
 
+	// private field, whether setBaselineOptions derived max_connect_line.
+	// Clone resets a derived value, so it's derived again.
+	maxConnectLineDerived bool
+
 	// private fields for operator mode
 	operatorJWT            []string
 	resolverPreloads       map[string]string
@@ -875,6 +879,10 @@ func (o *Options) Clone() *Options {
 	}
 	if len(o.operatorJWT) > 0 {
 		clone.operatorJWT = append([]string(nil), o.operatorJWT...)
+	}
+	// A derived max_connect_line is derived again, unless the caller sets it.
+	if clone.maxConnectLineDerived {
+		clone.MaxConnectLine, clone.maxConnectLineDerived = 0, false
 	}
 	// FIXME(dlc) - clone leaf node stuff.
 	return clone
@@ -6350,6 +6358,7 @@ func setBaselineOptions(opts *Options) {
 		} else {
 			opts.MaxConnectLine = opts.MaxControlLine
 		}
+		opts.maxConnectLineDerived = true
 	}
 	if opts.MaxPayload == 0 {
 		opts.MaxPayload = MAX_PAYLOAD_SIZE
