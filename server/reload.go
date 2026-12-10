@@ -911,9 +911,7 @@ func (s *Server) revalidateAllCrossAccountImports() {
 						im.invalid = !valid
 						awcsti[acc.Name] = struct{}{}
 						for c := range acc.clients {
-							if !isInternalClient(c.kind) {
-								clients[c] = struct{}{}
-							}
+							clients[c] = struct{}{}
 						}
 					}
 				}
