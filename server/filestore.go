@@ -995,26 +995,77 @@ func (fs *fileStore) recoverAEK() error {
 		if err != nil {
 			return err
 		}
-		rb, err := fs.prf([]byte(fs.cfg.Name))
-		if err != nil {
-			return err
+		sc := fs.fcfg.Cipher
+		osc := AES
+		if sc == AES {
+			osc = ChaCha
 		}
-		kek, err := genEncryptionKey(fs.fcfg.Cipher, rb)
-		if err != nil {
-			return err
+		type prfWithCipher struct {
+			keyGen
+			StoreCipher
 		}
-		ns := kek.NonceSize()
-		seed, err := kek.Open(nil, ekey[:ns], ekey[ns:], nil)
-		if err != nil {
-			return err
+		prfs := []prfWithCipher{{fs.prf, sc}}
+		if fs.oldprf != nil {
+			prfs = append(prfs, prfWithCipher{fs.oldprf, sc}, prfWithCipher{fs.oldprf, osc})
 		}
-		aek, err := genEncryptionKey(fs.fcfg.Cipher, seed)
-		if err != nil {
-			return err
+		for i, prf := range prfs {
+			rb, err := prf.keyGen([]byte(fs.cfg.Name))
+			if err != nil {
+				continue
+			}
+			kek, err := genEncryptionKey(prf.StoreCipher, rb)
+			if err != nil {
+				continue
+			}
+			ns := kek.NonceSize()
+			if len(ekey) < ns {
+				return errBadKeySize
+			}
+			seed, err := kek.Open(nil, ekey[:ns], ekey[ns:], nil)
+			if err != nil {
+				continue
+			}
+			aek, err := genEncryptionKey(prf.StoreCipher, seed)
+			if err != nil {
+				return err
+			}
+			fs.aek = aek
+			// If we recovered using the previous key with the same cipher,
+			// re-key the meta keyfile under the current key so a later boot
+			// without prev_encryption_key can still open it.
+			if i > 0 && prf.StoreCipher == sc {
+				keyFile := filepath.Join(fs.fcfg.StoreDir, JetStreamMetaFileKey)
+				if err := fs.rewrapMetaKey(keyFile, []byte(fs.cfg.Name), sc, seed); err != nil {
+					return err
+				}
+			}
+			return nil
 		}
-		fs.aek = aek
+		return errKeyInvalid
 	}
 	return nil
+}
+
+func (fs *fileStore) rewrapMetaKey(keyFile string, ctx []byte, sc StoreCipher, seed []byte) error {
+	if fs.prf == nil {
+		return errKeyInvalid
+	}
+	rb, err := fs.prf(ctx)
+	if err != nil {
+		return err
+	}
+	kek, err := genEncryptionKey(sc, rb)
+	if err != nil {
+		return err
+	}
+	nonce := make([]byte, kek.NonceSize(), kek.NonceSize()+len(seed)+kek.Overhead())
+	if n, err := rand.Read(nonce); err != nil {
+		return err
+	} else if n != len(nonce) {
+		return fmt.Errorf("not enough nonce bytes read (%d != %d)", n, len(nonce))
+	}
+	encrypted := kek.Seal(nonce, nonce, seed, nil)
+	return fs.writeFileWithOptionalSync(keyFile, encrypted, defaultFilePerms)
 }
 
 // Write out meta and the checksum.
@@ -2828,7 +2879,7 @@ func (fs *fileStore) recoverMsgs() error {
 				mb.last.ts = fs.state.LastTime.UnixNano()
 			}
 			mb.mu.Unlock()
-		} else if (err == errBadKeySize || err == errKeyInvalid) && mb != nil {
+		} else if (err == errBadKeySize || err == errKeyInvalid) && mb != nil && fs.oldprf == nil {
 			// If we can't load the encryption key, we can't decrypt the block's data.
 			// We'll revert to deleting this block until there is peer-based recovery. This still
 			// catches up from the leader if it happened in the stream's tail.
@@ -14094,53 +14145,93 @@ func (o *consumerFileStore) convertCipher() error {
 	if len(ekey) < minBlkKeySize {
 		return errBadKeySize
 	}
-	// Recover key encryption key.
-	fs.mu.RLock()
-	sname := fs.cfg.Name
-	fs.mu.RUnlock()
-	rb, err := fs.prf([]byte(sname + tsep + o.name))
-	if err != nil {
-		return err
-	}
 
-	// Do these in reverse since converting.
+	// Try the alternate cipher under the current key, and both ciphers under the previous key.
 	sc := fs.fcfg.Cipher
 	osc := AES
 	if sc == AES {
 		osc = ChaCha
 	}
-	kek, err := genEncryptionKey(osc, rb)
-	if err != nil {
-		return err
+	type prfWithCipher struct {
+		keyGen
+		StoreCipher
 	}
-	ns := kek.NonceSize()
-	nonce := ekey[:ns]
-	seed, err := kek.Open(nil, nonce, ekey[ns:], nil)
-	if err != nil {
-		return err
+	var prfs []prfWithCipher
+	if fs.prf != nil {
+		prfs = append(prfs, prfWithCipher{fs.prf, osc})
 	}
-	aek, err := genEncryptionKey(osc, seed)
-	if err != nil {
-		return err
-	}
-	// Now read in and decode our state using the old cipher.
-	buf, err := os.ReadFile(o.ifn)
-	if err != nil {
-		return err
-	}
-	buf, err = aek.Open(nil, buf[:ns], buf[ns:], nil)
-	if err != nil {
-		return err
+	if fs.oldprf != nil {
+		prfs = append(prfs, prfWithCipher{fs.oldprf, sc})
+		prfs = append(prfs, prfWithCipher{fs.oldprf, osc})
 	}
 
-	// Since we are here we recovered our old state.
-	// Now write our meta, which will generate the new keys with the new cipher.
-	if err := o.writeConsumerMeta(); err != nil {
-		return err
-	}
+	fs.mu.RLock()
+	sname := fs.cfg.Name
+	fs.mu.RUnlock()
+	ctxName := []byte(sname + tsep + o.name)
 
-	// Now write out or state with the new cipher.
-	return o.writeState(buf)
+	for _, prf := range prfs {
+		rb, err := prf.keyGen(ctxName)
+		if err != nil {
+			continue
+		}
+		kek, err := genEncryptionKey(prf.StoreCipher, rb)
+		if err != nil {
+			continue
+		}
+		ns := kek.NonceSize()
+		if len(ekey) < ns {
+			continue
+		}
+		seed, err := kek.Open(nil, ekey[:ns], ekey[ns:], nil)
+		if err != nil {
+			continue
+		}
+		aek, err := genEncryptionKey(prf.StoreCipher, seed)
+		if err != nil {
+			return err
+		}
+
+		// Read and decrypt our state if it exists.
+		var stateBuf []byte
+		if buf, err := os.ReadFile(o.ifn); err == nil {
+			if len(buf) > 0 {
+				if len(buf) < ns {
+					return errCorruptState
+				}
+				stateBuf, err = aek.Open(nil, buf[:ns], buf[ns:], nil)
+				if err != nil {
+					return err
+				}
+			}
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+
+		// If only the main key changed (same cipher), preserve the recovered AEK
+		// and rewrap the existing seed under the current key so meta.key and o.dat
+		// remain consistent even if a crash occurs before any state rewrite.
+		if prf.StoreCipher == sc {
+			keyFile := filepath.Join(odir, JetStreamMetaFileKey)
+			if err := fs.rewrapMetaKey(keyFile, ctxName, sc, seed); err != nil {
+				return err
+			}
+			o.aek = aek
+			return nil
+		}
+
+		// Cipher changed: generate new keys with the new cipher/key and re-encrypt state.
+		if err := o.writeConsumerMeta(); err != nil {
+			return err
+		}
+
+		// Now write out our state with the new cipher/key if we had any.
+		if len(stateBuf) > 0 {
+			return o.writeState(stateBuf)
+		}
+		return nil
+	}
+	return errKeyInvalid
 }
 
 // Kick flusher for this consumer.
