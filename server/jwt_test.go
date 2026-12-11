@@ -8121,6 +8121,76 @@ func TestJWTStreamImportsKeptAfterOverlappingClaimsUpdates(t *testing.T) {
 	natsNexMsg(t, sub, time.Second)
 }
 
+func TestJWTStreamImportShadowSubsRemovedAfterOverlappingClaimsUpdates(t *testing.T) {
+	_, missingAcc1, _ := NewJwtAccountClaim("missing1")
+	_, missingAcc2, _ := NewJwtAccountClaim("missing2")
+	resolver := newBlockingFetchAccResolver(missingAcc1, missingAcc2)
+	opPub, err := oKp.PublicKey()
+	require_NoError(t, err)
+	opts := DefaultOptions()
+	opts.TrustedKeys = []string{opPub}
+	opts.AccountResolver = resolver
+	s := RunServer(opts)
+	defer s.Shutdown()
+
+	expKP, expAcc, expClaim := NewJwtAccountClaim("exp")
+	expClaim.Exports.Add(&jwt.Export{Type: jwt.Stream, Subject: "foo.>"})
+	expClaim.Exports.Add(&jwt.Export{Type: jwt.Stream, Subject: "bar.>"})
+	expJWT, err := expClaim.Encode(oKp)
+	require_NoError(t, err)
+	require_NoError(t, resolver.Store(expAcc, expJWT))
+
+	impKP, impAcc, impClaim := NewJwtAccountClaim("imp")
+	impClaim.Imports.Add(&jwt.Import{Type: jwt.Stream, Subject: "foo.>", Account: expAcc})
+	impJWT, err := impClaim.Encode(oKp)
+	require_NoError(t, err)
+	require_NoError(t, resolver.Store(impAcc, impJWT))
+	acc, err := s.LookupAccount(impAcc)
+	require_NoError(t, err)
+
+	nc := natsConnect(t, s.ClientURL(), createUserCreds(t, s, impKP))
+	defer nc.Close()
+	sub := natsSubSync(t, nc, "bar.x")
+	natsFlush(t, nc)
+
+	update := func(missingAcc string, importBar bool) chan struct{} {
+		impClaim.Imports = jwt.Imports{{Type: jwt.Stream, Subject: "baz.>", Account: missingAcc}}
+		impClaim.Imports.Add(&jwt.Import{Type: jwt.Stream, Subject: "foo.>", Account: expAcc})
+		if importBar {
+			impClaim.Imports.Add(&jwt.Import{Type: jwt.Stream, Subject: "bar.>", Account: expAcc})
+		}
+		updatedJWT, err := impClaim.Encode(oKp)
+		require_NoError(t, err)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.updateAccountWithClaimJWT(acc, updatedJWT)
+		}()
+		<-resolver.blocked[missingAcc].fetching
+		return done
+	}
+
+	// The first update adds the bar.> import, the second one removes it again.
+	done1 := update(missingAcc1, true)
+	done2 := update(missingAcc2, false)
+	close(resolver.blocked[missingAcc1].release)
+	<-done1
+	close(resolver.blocked[missingAcc2].release)
+	<-done2
+
+	acc.mu.RLock()
+	streams := len(acc.imports.streams)
+	acc.mu.RUnlock()
+	require_Equal(t, streams, 1)
+
+	ncExp := natsConnect(t, s.ClientURL(), createUserCreds(t, s, expKP))
+	defer ncExp.Close()
+	natsPub(t, ncExp, "bar.x", []byte("hello"))
+	natsFlush(t, ncExp)
+	_, err = sub.NextMsg(250 * time.Millisecond)
+	require_Error(t, err, nats.ErrTimeout)
+}
+
 func TestJWTConcurrentAccountUpdateKeepsImportsValid(t *testing.T) {
 	preload := make(map[string]string)
 	_, sysAcc, sysAccClaim := NewJwtAccountClaim("sys")
