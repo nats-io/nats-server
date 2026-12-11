@@ -8121,6 +8121,127 @@ func TestJWTStreamImportsKeptAfterOverlappingClaimsUpdates(t *testing.T) {
 	natsNexMsg(t, sub, time.Second)
 }
 
+func TestJWTStreamImportInvalidWhenExportRemovedDuringClaimsUpdate(t *testing.T) {
+	_, missingAcc, _ := NewJwtAccountClaim("missing")
+	resolver := newBlockingFetchAccResolver(missingAcc)
+	opPub, err := oKp.PublicKey()
+	require_NoError(t, err)
+	opts := DefaultOptions()
+	opts.TrustedKeys = []string{opPub}
+	opts.AccountResolver = resolver
+	s := RunServer(opts)
+	defer s.Shutdown()
+
+	expKP, expAcc, expClaim := NewJwtAccountClaim("exp")
+	expClaim.Exports.Add(&jwt.Export{Type: jwt.Stream, Subject: "foo.>"})
+	expJWT, err := expClaim.Encode(oKp)
+	require_NoError(t, err)
+	require_NoError(t, resolver.Store(expAcc, expJWT))
+	exp, err := s.LookupAccount(expAcc)
+	require_NoError(t, err)
+
+	impKP, impAcc, impClaim := NewJwtAccountClaim("imp")
+	impClaim.Imports.Add(&jwt.Import{Type: jwt.Stream, Subject: "foo.>", Account: expAcc})
+	impJWT, err := impClaim.Encode(oKp)
+	require_NoError(t, err)
+	require_NoError(t, resolver.Store(impAcc, impJWT))
+	imp, err := s.LookupAccount(impAcc)
+	require_NoError(t, err)
+
+	nc := natsConnect(t, s.ClientURL(), createUserCreds(t, s, impKP))
+	defer nc.Close()
+	sub := natsSubSync(t, nc, "foo.bar")
+	natsFlush(t, nc)
+
+	// Imports are sorted by subject, so the update builds foo.> and then blocks on the missing account.
+	impClaim.Imports.Add(&jwt.Import{Type: jwt.Stream, Subject: "zzz.>", Account: missingAcc})
+	updatedJWT, err := impClaim.Encode(oKp)
+	require_NoError(t, err)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.updateAccountWithClaimJWT(imp, updatedJWT)
+	}()
+	<-resolver.blocked[missingAcc].fetching
+
+	// The exporter removes the export while the importer still resolves its imports.
+	expClaim.Exports = nil
+	expJWT, err = expClaim.Encode(oKp)
+	require_NoError(t, err)
+	require_NoError(t, s.updateAccountWithClaimJWT(exp, expJWT))
+
+	close(resolver.blocked[missingAcc].release)
+	<-done
+
+	ncExp := natsConnect(t, s.ClientURL(), createUserCreds(t, s, expKP))
+	defer ncExp.Close()
+	natsPub(t, ncExp, "foo.bar", []byte("hello"))
+	natsFlush(t, ncExp)
+	_, err = sub.NextMsg(250 * time.Millisecond)
+	require_Error(t, err, nats.ErrTimeout)
+}
+
+func TestJWTStreamImportInvalidWhenExporterDisallowedDuringClaimsUpdate(t *testing.T) {
+	_, missingAcc, _ := NewJwtAccountClaim("missing")
+	resolver := newBlockingFetchAccResolver(missingAcc)
+	opPub, err := oKp.PublicKey()
+	require_NoError(t, err)
+	opts := DefaultOptions()
+	opts.TrustedKeys = []string{opPub}
+	opts.AccountResolver = resolver
+	s := RunServer(opts)
+	defer s.Shutdown()
+
+	expKP, expAcc, expClaim := NewJwtAccountClaim("exp")
+	expClaim.Exports.Add(&jwt.Export{Type: jwt.Stream, Subject: "foo.>"})
+	expJWT, err := expClaim.Encode(oKp)
+	require_NoError(t, err)
+	require_NoError(t, resolver.Store(expAcc, expJWT))
+	exp, err := s.LookupAccount(expAcc)
+	require_NoError(t, err)
+
+	impKP, impAcc, impClaim := NewJwtAccountClaim("imp")
+	impClaim.Imports.Add(&jwt.Import{Type: jwt.Stream, Subject: "foo.>", Account: expAcc})
+	impJWT, err := impClaim.Encode(oKp)
+	require_NoError(t, err)
+	require_NoError(t, resolver.Store(impAcc, impJWT))
+	imp, err := s.LookupAccount(impAcc)
+	require_NoError(t, err)
+
+	nc := natsConnect(t, s.ClientURL(), createUserCreds(t, s, impKP))
+	defer nc.Close()
+	sub := natsSubSync(t, nc, "foo.bar")
+	natsFlush(t, nc)
+	ncExp := natsConnect(t, s.ClientURL(), createUserCreds(t, s, expKP))
+	defer ncExp.Close()
+
+	// Imports are sorted by subject, so the update builds foo.> and then blocks on the missing account.
+	impClaim.Imports.Add(&jwt.Import{Type: jwt.Stream, Subject: "zzz.>", Account: missingAcc})
+	updatedJWT, err := impClaim.Encode(oKp)
+	require_NoError(t, err)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.updateAccountWithClaimJWT(imp, updatedJWT)
+	}()
+	<-resolver.blocked[missingAcc].fetching
+
+	// A config reload disallows the exporter's algorithm, then revalidates the imports.
+	s.mu.Lock()
+	s.setAllowedAlgorithmsLocked([]string{jwt.AlgorithmMLDSA44})
+	s.mu.Unlock()
+	require_False(t, s.isAccountAllowedByPolicy(exp))
+	s.revalidateAllCrossAccountImports()
+
+	close(resolver.blocked[missingAcc].release)
+	<-done
+
+	natsPub(t, ncExp, "foo.bar", []byte("hello"))
+	natsFlush(t, ncExp)
+	_, err = sub.NextMsg(250 * time.Millisecond)
+	require_Error(t, err, nats.ErrTimeout)
+}
+
 func TestJWTStreamImportShadowSubsRemovedAfterOverlappingClaimsUpdates(t *testing.T) {
 	_, missingAcc1, _ := NewJwtAccountClaim("missing1")
 	_, missingAcc2, _ := NewJwtAccountClaim("missing2")
