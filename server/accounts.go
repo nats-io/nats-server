@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"iter"
 	"math"
 	"math/rand/v2"
 	"net/http"
@@ -429,9 +430,30 @@ type exportMap struct {
 // importMap tracks the imported streams and services.
 // For services we will also track the response mappings as well.
 type importMap struct {
-	streams  []*streamImport
+	streams []*streamImport
+	// Stream imports that claims updates are still building, so export changes reach them too.
+	building []*[]*streamImport
 	services map[string][]*serviceImport
 	rrMap    map[string]respEntries
+}
+
+// allStreamImports iterates over the current stream imports and those still being built.
+// Lock should be held.
+func (a *Account) allStreamImports() iter.Seq[*streamImport] {
+	return func(yield func(*streamImport) bool) {
+		for _, si := range a.imports.streams {
+			if !yield(si) {
+				return
+			}
+		}
+		for _, b := range a.imports.building {
+			for _, si := range *b {
+				if !yield(si) {
+					return
+				}
+			}
+		}
+	}
 }
 
 // addRespEntry records an outstanding response entry under reply.
@@ -2850,10 +2872,10 @@ func (a *Account) addRespServiceImport(dest *Account, to string, osi *serviceImp
 
 // AddStreamImportWithClaim will add in the stream import from a specific account with optional token.
 func (a *Account) AddStreamImportWithClaim(account *Account, from, prefix string, imClaim *jwt.Import) error {
-	return a.addStreamImportWithClaim(account, from, prefix, false, imClaim)
+	return a.addStreamImportWithClaim(account, from, prefix, false, imClaim, nil)
 }
 
-func (a *Account) addStreamImportWithClaim(account *Account, from, prefix string, allowTrace bool, imClaim *jwt.Import) error {
+func (a *Account) addStreamImportWithClaim(account *Account, from, prefix string, allowTrace bool, imClaim *jwt.Import, streams *[]*streamImport) error {
 	if account == nil {
 		return ErrMissingAccount
 	}
@@ -2876,7 +2898,7 @@ func (a *Account) addStreamImportWithClaim(account *Account, from, prefix string
 		}
 	}
 
-	return a.addMappedStreamImportWithClaim(account, from, prefix+from, allowTrace, imClaim)
+	return a.addMappedStreamImportWithClaim(account, from, prefix+from, allowTrace, imClaim, streams)
 }
 
 // AddMappedStreamImport helper for AddMappedStreamImportWithClaim
@@ -2886,10 +2908,10 @@ func (a *Account) AddMappedStreamImport(account *Account, from, to string) error
 
 // AddMappedStreamImportWithClaim will add in the stream import from a specific account with optional token.
 func (a *Account) AddMappedStreamImportWithClaim(account *Account, from, to string, imClaim *jwt.Import) error {
-	return a.addMappedStreamImportWithClaim(account, from, to, false, imClaim)
+	return a.addMappedStreamImportWithClaim(account, from, to, false, imClaim, nil)
 }
 
-func (a *Account) addMappedStreamImportWithClaim(account *Account, from, to string, allowTrace bool, imClaim *jwt.Import) error {
+func (a *Account) addMappedStreamImportWithClaim(account *Account, from, to string, allowTrace bool, imClaim *jwt.Import, streams *[]*streamImport) error {
 	if account == nil {
 		return ErrMissingAccount
 	}
@@ -2932,7 +2954,11 @@ func (a *Account) addMappedStreamImportWithClaim(account *Account, from, to stri
 	}
 
 	a.mu.Lock()
-	if a.isStreamImportDuplicate(account, from) {
+	// Add to the current stream imports, unless a claims update builds its own.
+	if streams == nil {
+		streams = &a.imports.streams
+	}
+	if a.isStreamImportDuplicate(*streams, account, from) {
 		a.mu.Unlock()
 		return ErrStreamImportDuplicate
 	}
@@ -2940,14 +2966,14 @@ func (a *Account) addMappedStreamImportWithClaim(account *Account, from, to stri
 		allowTrace = imClaim.AllowTrace
 	}
 	si := &streamImport{account, from, to, tr, nil, imClaim, usePub, false, allowTrace}
-	a.imports.streams = append(a.imports.streams, si)
+	*streams = append(*streams, si)
 	a.mu.Unlock()
 	if imClaim != nil && imClaim.Token != _EMPTY_ && account.getSignerGen() != signerGen {
 		if !account.checkStreamImportAuthorized(a, from, imClaim) {
 			a.mu.Lock()
-			for i, im := range a.imports.streams {
+			for i, im := range *streams {
 				if im == si {
-					a.imports.streams = append(a.imports.streams[:i], a.imports.streams[i+1:]...)
+					*streams = append((*streams)[:i], (*streams)[i+1:]...)
 					break
 				}
 			}
@@ -2960,8 +2986,8 @@ func (a *Account) addMappedStreamImportWithClaim(account *Account, from, to stri
 
 // isStreamImportDuplicate checks for duplicate.
 // Lock should be held.
-func (a *Account) isStreamImportDuplicate(acc *Account, from string) bool {
-	for _, si := range a.imports.streams {
+func (a *Account) isStreamImportDuplicate(streams []*streamImport, acc *Account, from string) bool {
+	for _, si := range streams {
 		if si.acc == acc && si.from == from {
 			return true
 		}
@@ -2971,7 +2997,7 @@ func (a *Account) isStreamImportDuplicate(acc *Account, from string) bool {
 
 // AddStreamImport will add in the stream import from a specific account.
 func (a *Account) AddStreamImport(account *Account, from, prefix string) error {
-	return a.addStreamImportWithClaim(account, from, prefix, false, nil)
+	return a.addStreamImportWithClaim(account, from, prefix, false, nil, nil)
 }
 
 // IsPublicExport is a placeholder to denote a public export.
@@ -3128,12 +3154,12 @@ func (a *Account) getWildcardServiceExport(from string) *serviceExport {
 // These are import stream specific versions for when an activation expires.
 func (a *Account) streamActivationExpired(exportAcc *Account, subject string) {
 	a.mu.RLock()
-	if a.expired.Load() || a.imports.streams == nil {
+	if a.expired.Load() {
 		a.mu.RUnlock()
 		return
 	}
 	var candidates []*streamImport
-	for _, im := range a.imports.streams {
+	for im := range a.allStreamImports() {
 		if im.acc == exportAcc && !im.invalid && (im.from == subject || subjectIsSubsetMatch(im.from, subject)) {
 			candidates = append(candidates, im)
 		}
@@ -3629,7 +3655,7 @@ func (a *Account) isClaimAccount() bool {
 // This will replace any exports or imports previously defined.
 // Lock MUST NOT be held upon entry.
 func (s *Server) UpdateAccountClaims(a *Account, ac *jwt.AccountClaims) {
-	_ = s.updateAccountClaimsWithRefresh(a, ac, _EMPTY_, true)
+	_ = s.updateAccountClaimsWithRefresh(a, ac, _EMPTY_, true, false)
 }
 
 func (a *Account) traceLabel() string {
@@ -3705,15 +3731,25 @@ func (a *Account) isAllowedAcount(acc string) bool {
 // If refreshImportingAccounts is true it will also update incomplete dependent accounts.
 // When rawClaimJWT is non-empty, Issuer, claimJWT, and claimAlg are committed atomically
 // under the serialized claim-update lock only if the update passes all checks.
+// If ifUnchanged is set, the claims are only reapplied while the account still holds rawClaimJWT.
 // This will replace any exports or imports previously defined.
 // Lock MUST NOT be held upon entry.
-func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaims, rawClaimJWT string, refreshImportingAccounts bool) error {
+func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaims, rawClaimJWT string, refreshImportingAccounts, ifUnchanged bool) error {
 	if a == nil || ac == nil {
 		return nil
 	}
 	// Rebuilding the exports below empties them, so must not overlap with the
 	// checks at the end that mark imports of other accounts invalid.
 	a.cmu.Lock()
+	if ifUnchanged {
+		a.mu.RLock()
+		replaced := a.claimJWT != rawClaimJWT
+		a.mu.RUnlock()
+		if replaced {
+			a.cmu.Unlock()
+			return nil
+		}
+	}
 
 	// Enforce immutable account identity (Subject == a.Name) under the
 	// serialized claim lock.
@@ -3745,6 +3781,8 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 	}
 	if rawClaimJWT != _EMPTY_ {
 		a.claimAlg = claimAlg
+		// Stored before cmu is released below, so claims reapplied meanwhile aren't older ones.
+		a.claimJWT = rawClaimJWT
 	}
 	// Clone to update, only select certain fields.
 	old := &Account{
@@ -3791,10 +3829,6 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 	a.exports = exportMap{}
 
 	// Imports are checked unlocked in processInbound, so we can't change out the struct here. Need to process inline.
-	if a.imports.streams != nil {
-		old.imports.streams = a.imports.streams
-		a.imports.streams = nil
-	}
 	if a.imports.services != nil {
 		old.imports.services = make(map[string][]*serviceImport, len(a.imports.services))
 		for k, v := range a.imports.services {
@@ -3979,6 +4013,11 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 	a.cmu.Unlock()
 
 	var incompleteImports []*jwt.Import
+	// Built apart from the current stream imports, which stay in use until this update replaces them.
+	var streams []*streamImport
+	a.mu.Lock()
+	a.imports.building = append(a.imports.building, &streams)
+	a.mu.Unlock()
 	for _, i := range ac.Imports {
 		acc, err := s.lookupAccount(i.Account)
 		if acc == nil || err != nil {
@@ -4006,10 +4045,10 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 				// set local subject implies to is empty
 				to = string(i.LocalSubject)
 				s.Debugf("Adding stream import %s:%q for %s:%q", atl, from, tl, to)
-				err = a.AddMappedStreamImportWithClaim(acc, from, to, i)
+				err = a.addMappedStreamImportWithClaim(acc, from, to, false, i, &streams)
 			} else {
 				s.Debugf("Adding stream import %s:%q for %s:%q", atl, from, tl, to)
-				err = a.AddStreamImportWithClaim(acc, from, to, i)
+				err = a.addStreamImportWithClaim(acc, from, to, false, i, &streams)
 			}
 			if err != nil {
 				s.Errorf("Error adding stream import %q from account %s to account %s: %v", i.Subject, atl, tl, err)
@@ -4028,6 +4067,13 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 		}
 	}
 	a.cmu.Lock()
+
+	// Compare against the list this update replaces, an overlapping update may have swapped in its own.
+	a.mu.Lock()
+	a.imports.building = slices.DeleteFunc(a.imports.building, func(b *[]*streamImport) bool { return b == &streams })
+	old.imports.streams = a.imports.streams
+	a.imports.streams = streams
+	a.mu.Unlock()
 
 	// Now let's apply any needed changes from import/export changes.
 	if !a.checkStreamImportsEqual(old) {
@@ -4052,7 +4098,7 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 				return true
 			}
 			acc.mu.Lock()
-			for _, im := range acc.imports.streams {
+			for im := range acc.allStreamImports() {
 				if im != nil && im.acc.Name == a.Name {
 					// Check for if we are still authorized for an import.
 					im.invalid = !a.checkStreamImportAuthorized(acc, im.from, im.claim)
@@ -4339,14 +4385,6 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 		}
 	}
 
-	// Commit rawClaimJWT under a.cmu.Lock() right before releasing so concurrent
-	// updates stay consistent with the applied claims.
-	if rawClaimJWT != _EMPTY_ {
-		a.mu.Lock()
-		a.claimJWT = rawClaimJWT
-		a.mu.Unlock()
-	}
-
 	// Updating other accounts below takes their lock, so release ours first.
 	a.cmu.Unlock()
 
@@ -4366,7 +4404,7 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 				if accClaims, _, err := s.verifyAccountClaims(claimJWT); err == nil {
 					// Since claimJWT has not changed, acc can become complete
 					// but it won't alter incomplete for it's dependents accounts.
-					_ = s.updateAccountClaimsWithRefresh(acc, accClaims, _EMPTY_, false)
+					_ = s.updateAccountClaimsWithRefresh(acc, accClaims, _EMPTY_, false, false)
 					// old.Name was deleted before ranging over accounts
 					// If it exists again, UpdateAccountClaims set it for failed imports of acc.
 					// So there was one import of acc that imported this account and failed again.

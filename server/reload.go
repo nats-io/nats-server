@@ -792,13 +792,16 @@ func (s *Server) enforceAllowedAlgorithmsAfterReload() {
 				// Re-enabling a previously expired account still requires full verification
 				// (including an active non-expired operator), failing safe when expired.
 				if ac, _, err := s.verifyAccountClaims(claimJWT); err == nil && ac != nil {
-					// Skip if a newer claim update landed after our snapshot.
+					// Skip if a newer claim update landed after our snapshot, checked under
+					// the claim-update lock so one can't land in between.
+					acc.cmu.Lock()
 					acc.mu.RLock()
 					unchanged := acc.claimJWT == claimJWT
 					acc.mu.RUnlock()
 					if unchanged {
 						acc.checkExpiration(&ac.ClaimsData)
 					}
+					acc.cmu.Unlock()
 				}
 			}
 		}
@@ -864,7 +867,7 @@ func (s *Server) revalidateAllCrossAccountImports() {
 	s.accounts.Range(func(_, v any) bool {
 		acc := v.(*Account)
 		acc.mu.RLock()
-		for _, im := range acc.imports.streams {
+		for im := range acc.allStreamImports() {
 			if im != nil && im.acc != nil && im.acc != acc {
 				exporters[im.acc] = struct{}{}
 			}
@@ -893,7 +896,7 @@ func (s *Server) revalidateAllCrossAccountImports() {
 				return true
 			}
 			acc.mu.Lock()
-			for _, im := range acc.imports.streams {
+			for im := range acc.allStreamImports() {
 				if im != nil && im.acc == expAcc {
 					var valid bool
 					if !expAllowed {
@@ -993,13 +996,8 @@ func (s *Server) enforceTrustedOperatorsAfterReload() {
 				acc.expired.Store(true)
 			} else if aIssuer != _EMPTY_ && s.isTrustedIssuer(aIssuer) {
 				if ac, _, err := s.verifyAccountClaims(claimJWT); err == nil && ac != nil {
-					// Skip if a newer claim update landed after our snapshot.
-					acc.mu.RLock()
-					unchanged := acc.claimJWT == claimJWT
-					acc.mu.RUnlock()
-					if unchanged {
-						_ = s.updateAccountClaimsWithRefresh(acc, ac, claimJWT, false)
-					}
+					// Skipped if a newer claim update landed after our snapshot.
+					_ = s.updateAccountClaimsWithRefresh(acc, ac, claimJWT, false, true)
 				}
 			}
 		} else if acc == sysAcc {
