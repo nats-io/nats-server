@@ -604,6 +604,10 @@ type Options struct {
 	inConfig  map[string]bool
 	inCmdLine map[string]bool
 
+	// private field, whether setBaselineOptions derived max_connect_line.
+	// Clone resets a derived value, so it's derived again.
+	maxConnectLineDerived bool
+
 	// private fields for operator mode
 	operatorJWT            []string
 	resolverPreloads       map[string]string
@@ -875,6 +879,10 @@ func (o *Options) Clone() *Options {
 	}
 	if len(o.operatorJWT) > 0 {
 		clone.operatorJWT = append([]string(nil), o.operatorJWT...)
+	}
+	// A derived max_connect_line is derived again, unless the caller sets it.
+	if clone.maxConnectLineDerived {
+		clone.MaxConnectLine, clone.maxConnectLineDerived = 0, false
 	}
 	// FIXME(dlc) - clone leaf node stuff.
 	return clone
@@ -4150,13 +4158,13 @@ func parseAccounts(v any, opts *Options, errors *[]error, warnings *[]error) err
 			continue
 		}
 		if stream.pre != _EMPTY_ {
-			if err := stream.acc.addStreamImportWithClaim(ta, stream.sub, stream.pre, stream.atrc, nil); err != nil {
+			if err := stream.acc.addStreamImportWithClaim(ta, stream.sub, stream.pre, stream.atrc, nil, nil); err != nil {
 				msg := fmt.Sprintf("Error adding stream import %q: %v", stream.sub, err)
 				*errors = append(*errors, &configErr{tk, msg})
 				continue
 			}
 		} else {
-			if err := stream.acc.addMappedStreamImportWithClaim(ta, stream.sub, stream.to, stream.atrc, nil); err != nil {
+			if err := stream.acc.addMappedStreamImportWithClaim(ta, stream.sub, stream.to, stream.atrc, nil, nil); err != nil {
 				msg := fmt.Sprintf("Error adding stream import %q: %v", stream.sub, err)
 				*errors = append(*errors, &configErr{tk, msg})
 				continue
@@ -6350,6 +6358,7 @@ func setBaselineOptions(opts *Options) {
 		} else {
 			opts.MaxConnectLine = opts.MaxControlLine
 		}
+		opts.maxConnectLineDerived = true
 	}
 	if opts.MaxPayload == 0 {
 		opts.MaxPayload = MAX_PAYLOAD_SIZE
@@ -6748,7 +6757,12 @@ func ConfigureOptions(fs *flag.FlagSet, args []string, printVersion, printHelp, 
 	if opts.CheckConfig {
 		copts := opts.Clone()
 		setBaselineOptions(copts)
-		if err = validateOptionsWithOperatorTimeCheck(copts, opts.CheckReloadTo == _EMPTY_); err != nil {
+		// When checking a reload, these are the options of a server that's already running.
+		var activeOps []*jwt.OperatorClaims
+		if opts.CheckReloadTo != _EMPTY_ {
+			activeOps = copts.TrustedOperators
+		}
+		if err = validateOptionsWithOperatorTimeCheck(copts, activeOps); err != nil {
 			return nil, err
 		}
 		// Check whether a server running with these options can reload the config file.
@@ -6759,7 +6773,12 @@ func ConfigureOptions(fs *flag.FlagSet, args []string, printVersion, printHelp, 
 			}
 			// A running server doesn't have the options for checking the config.
 			copts.CheckConfig, copts.CheckReloadTo = false, _EMPTY_
-			if err = checkReload(copts, newOpts); err != nil {
+			err = checkReload(copts, newOpts)
+			// The resolver parsed for the check is never used by a server.
+			if newOpts.AccountResolver != nil {
+				newOpts.AccountResolver.Close()
+			}
+			if err != nil {
 				return nil, err
 			}
 		}

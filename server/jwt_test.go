@@ -2438,6 +2438,205 @@ func TestJWTUserSigningKey(t *testing.T) {
 	}
 }
 
+func TestJWTAccountClaimsRefreshSkipsReplacedClaims(t *testing.T) {
+	s := opTrustBasicSetup()
+	defer s.Shutdown()
+	buildMemAccResolver(s)
+
+	akp, _ := nkeys.CreateAccount()
+	apub, _ := akp.PublicKey()
+	ac := jwt.NewAccountClaims(apub)
+	snapshotJWT, err := ac.Encode(oKp)
+	require_NoError(t, err)
+	addAccountToMemResolver(s, apub, snapshotJWT)
+	acc, err := s.LookupAccount(apub)
+	require_NoError(t, err)
+	snapshot, _, err := s.verifyAccountClaims(snapshotJWT)
+	require_NoError(t, err)
+
+	// A claim update lands after a reload took its snapshot.
+	ac.Exports.Add(&jwt.Export{Subject: "foo", Type: jwt.Stream})
+	newerJWT, err := ac.Encode(oKp)
+	require_NoError(t, err)
+	require_NoError(t, s.updateAccountWithClaimJWT(acc, newerJWT))
+
+	// Reapplying the snapshot must not roll the update back.
+	require_NoError(t, s.updateAccountClaimsWithRefresh(acc, snapshot, snapshotJWT, false, true))
+	acc.mu.RLock()
+	claimJWT, exports := acc.claimJWT, len(acc.exports.streams)
+	acc.mu.RUnlock()
+	require_Equal(t, claimJWT, newerJWT)
+	require_Len(t, exports, 1)
+}
+
+// Blocks each Fetch of the gated account until it is released, in the order of the calls.
+type gatedFetchAccResolver struct {
+	AccountResolver
+	mu      sync.Mutex
+	acc     string
+	gated   bool
+	gates   []chan struct{}
+	blocked chan struct{}
+}
+
+func (r *gatedFetchAccResolver) Fetch(name string) (string, error) {
+	r.mu.Lock()
+	if r.gated && name == r.acc {
+		gate := make(chan struct{})
+		r.gates = append(r.gates, gate)
+		r.mu.Unlock()
+		r.blocked <- struct{}{}
+		<-gate
+	} else {
+		r.mu.Unlock()
+	}
+	return r.AccountResolver.Fetch(name)
+}
+
+func (r *gatedFetchAccResolver) release(call int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	close(r.gates[call])
+}
+
+func TestJWTAccountClaimsRefreshOverlapsClaimsUpdate(t *testing.T) {
+	for _, test := range []struct {
+		name            string
+		snapshotBefore  bool // the reload took its snapshot before the update started
+		updateEndsFirst bool
+	}{
+		{name: "snapshot before update", snapshotBefore: true},
+		{name: "snapshot during update, update ends first", updateEndsFirst: true},
+		{name: "snapshot during update, reload ends first"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, missingAcc, _ := NewJwtAccountClaim("missing")
+			resolver := &gatedFetchAccResolver{AccountResolver: &MemAccResolver{}, acc: missingAcc, blocked: make(chan struct{}, 2)}
+			opPub, err := oKp.PublicKey()
+			require_NoError(t, err)
+			opts := DefaultOptions()
+			opts.TrustedKeys = []string{opPub}
+			opts.AccountResolver = resolver
+			s := RunServer(opts)
+			defer s.Shutdown()
+
+			skp, err := nkeys.CreateAccount()
+			require_NoError(t, err)
+			skPub, err := skp.PublicKey()
+			require_NoError(t, err)
+
+			// The import from the missing account is where a claims update blocks.
+			_, apub, ac := NewJwtAccountClaim("acc")
+			ac.Imports.Add(&jwt.Import{Type: jwt.Stream, Subject: "foo.>", Account: missingAcc})
+			ac.SigningKeys.Add(skPub)
+			snapshotJWT, err := ac.Encode(oKp)
+			require_NoError(t, err)
+			require_NoError(t, resolver.Store(apub, snapshotJWT))
+			acc, err := s.LookupAccount(apub)
+			require_NoError(t, err)
+
+			// The update removes the signing key, then blocks while it resolves the import.
+			ac.SigningKeys = jwt.SigningKeys{}
+			newerJWT, err := ac.Encode(oKp)
+			require_NoError(t, err)
+			resolver.mu.Lock()
+			resolver.gated = true
+			resolver.mu.Unlock()
+			updated := make(chan error, 1)
+			go func() { updated <- s.updateAccountWithClaimJWT(acc, newerJWT) }()
+			<-resolver.blocked
+
+			// A reload reapplies the claims it found, unless they were replaced since.
+			claimJWT := snapshotJWT
+			if !test.snapshotBefore {
+				acc.mu.RLock()
+				claimJWT = acc.claimJWT
+				acc.mu.RUnlock()
+				require_Equal(t, claimJWT, newerJWT)
+			}
+			snapshot, _, err := s.verifyAccountClaims(claimJWT)
+			require_NoError(t, err)
+			reloaded := make(chan error, 1)
+			go func() { reloaded <- s.updateAccountClaimsWithRefresh(acc, snapshot, claimJWT, false, true) }()
+
+			if test.snapshotBefore {
+				select {
+				case err := <-reloaded:
+					require_NoError(t, err)
+				case <-resolver.blocked:
+					t.Fatal("reload reapplied the replaced claims")
+				}
+				resolver.release(0)
+				require_NoError(t, <-updated)
+			} else {
+				<-resolver.blocked
+				if test.updateEndsFirst {
+					resolver.release(0)
+					require_NoError(t, <-updated)
+					resolver.release(1)
+					require_NoError(t, <-reloaded)
+				} else {
+					resolver.release(1)
+					require_NoError(t, <-reloaded)
+					resolver.release(0)
+					require_NoError(t, <-updated)
+				}
+			}
+
+			acc.mu.RLock()
+			claimJWT = acc.claimJWT
+			_, signerValid := acc.hasIssuerNoLock(skPub)
+			acc.mu.RUnlock()
+			require_Equal(t, claimJWT, newerJWT)
+			require_False(t, signerValid)
+		})
+	}
+}
+
+func TestJWTSignerRecheckFailsOnAnySignerChange(t *testing.T) {
+	s := opTrustBasicSetup()
+	defer s.Shutdown()
+	buildMemAccResolver(s)
+
+	akp, _ := nkeys.CreateAccount()
+	apub, _ := akp.PublicKey()
+	sk1, _ := nkeys.CreateAccount()
+	sk1Pub, _ := sk1.PublicKey()
+	sk2, _ := nkeys.CreateAccount()
+	sk2Pub, _ := sk2.PublicKey()
+
+	ac := jwt.NewAccountClaims(apub)
+	ac.SigningKeys.Add(sk1Pub)
+	ajwt, err := ac.Encode(oKp)
+	require_NoError(t, err)
+	addAccountToMemResolver(s, apub, ajwt)
+	acc, err := s.LookupAccount(apub)
+	require_NoError(t, err)
+
+	_, ok, gen := acc.hasIssuerWithGen(sk1Pub)
+	require_True(t, ok)
+
+	// A claims update that keeps the signers keeps an in-flight check valid.
+	ac.Name = "renamed"
+	s.UpdateAccountClaims(acc, ac)
+	require_True(t, acc.signersUnchangedSince(gen))
+
+	// Adding a signer fails it, even for a signer that is still valid.
+	ac.SigningKeys.Add(sk2Pub)
+	s.UpdateAccountClaims(acc, ac)
+	_, ok = acc.hasIssuer(sk1Pub)
+	require_True(t, ok)
+	require_False(t, acc.signersUnchangedSince(gen))
+
+	// And so does changing the scope of a signer.
+	_, _, gen = acc.hasIssuerWithGen(sk1Pub)
+	scope := jwt.NewUserScope()
+	scope.Key = sk1Pub
+	ac.SigningKeys.AddScopedSigner(scope)
+	s.UpdateAccountClaims(acc, ac)
+	require_False(t, acc.signersUnchangedSince(gen))
+}
+
 func TestJWTAccountImportSignerRemoved(t *testing.T) {
 	s := opTrustBasicSetup()
 	defer s.Shutdown()
@@ -7923,6 +8122,395 @@ func TestJWTImportsOnServerRestartAndClientsReconnect(t *testing.T) {
 	}
 }
 
+type blockedFetch struct {
+	once     sync.Once
+	fetching chan struct{}
+	release  chan struct{}
+}
+
+type blockingFetchAccResolver struct {
+	AccountResolver
+	blocked map[string]*blockedFetch
+}
+
+func newBlockingFetchAccResolver(accs ...string) *blockingFetchAccResolver {
+	r := &blockingFetchAccResolver{AccountResolver: &MemAccResolver{}, blocked: make(map[string]*blockedFetch)}
+	for _, acc := range accs {
+		r.blocked[acc] = &blockedFetch{fetching: make(chan struct{}), release: make(chan struct{})}
+	}
+	return r
+}
+
+func (r *blockingFetchAccResolver) Fetch(name string) (string, error) {
+	if b, ok := r.blocked[name]; ok {
+		b.once.Do(func() { close(b.fetching) })
+		<-b.release
+	}
+	return r.AccountResolver.Fetch(name)
+}
+
+func TestJWTStreamImportsKeptWhileClaimsUpdateResolvesImports(t *testing.T) {
+	_, missingAcc, _ := NewJwtAccountClaim("missing")
+	resolver := newBlockingFetchAccResolver(missingAcc)
+	opPub, err := oKp.PublicKey()
+	require_NoError(t, err)
+	opts := DefaultOptions()
+	opts.TrustedKeys = []string{opPub}
+	opts.AccountResolver = resolver
+	s := RunServer(opts)
+	defer s.Shutdown()
+
+	expKP, expAcc, expClaim := NewJwtAccountClaim("exp")
+	expClaim.Exports.Add(&jwt.Export{Type: jwt.Stream, Subject: "foo.>"})
+	expJWT, err := expClaim.Encode(oKp)
+	require_NoError(t, err)
+	require_NoError(t, resolver.Store(expAcc, expJWT))
+
+	impKP, impAcc, impClaim := NewJwtAccountClaim("imp")
+	impClaim.Imports.Add(&jwt.Import{Type: jwt.Stream, Subject: "foo.>", Account: expAcc})
+	impJWT, err := impClaim.Encode(oKp)
+	require_NoError(t, err)
+	require_NoError(t, resolver.Store(impAcc, impJWT))
+	acc, err := s.LookupAccount(impAcc)
+	require_NoError(t, err)
+
+	// Imports are sorted by subject, so the update resolves bar.> from the missing account first, and blocks on it.
+	impClaim.Imports = jwt.Imports{{Type: jwt.Stream, Subject: "bar.>", Account: missingAcc}}
+	impClaim.Imports.Add(&jwt.Import{Type: jwt.Stream, Subject: "foo.>", Account: expAcc})
+	updatedJWT, err := impClaim.Encode(oKp)
+	require_NoError(t, err)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.updateAccountWithClaimJWT(acc, updatedJWT)
+	}()
+	<-resolver.blocked[missingAcc].fetching
+
+	nc := natsConnect(t, s.ClientURL(), createUserCreds(t, s, impKP))
+	defer nc.Close()
+	sub := natsSubSync(t, nc, "foo.bar")
+	natsFlush(t, nc)
+
+	close(resolver.blocked[missingAcc].release)
+	<-done
+
+	ncExp := natsConnect(t, s.ClientURL(), createUserCreds(t, s, expKP))
+	defer ncExp.Close()
+	natsPub(t, ncExp, "foo.bar", []byte("hello"))
+	natsNexMsg(t, sub, time.Second)
+}
+
+func TestJWTStreamImportsKeptAfterNestedClaimsUpdate(t *testing.T) {
+	resolver := &MemAccResolver{}
+	opPub, err := oKp.PublicKey()
+	require_NoError(t, err)
+	opts := DefaultOptions()
+	opts.TrustedKeys = []string{opPub}
+	opts.AccountResolver = resolver
+	s := RunServer(opts)
+	defer s.Shutdown()
+
+	expKP, expAcc, expClaim := NewJwtAccountClaim("exp")
+	expClaim.Exports.Add(&jwt.Export{Type: jwt.Stream, Subject: "foo.>"})
+	expJWT, err := expClaim.Encode(oKp)
+	require_NoError(t, err)
+	require_NoError(t, resolver.Store(expAcc, expJWT))
+
+	_, xAcc, xClaim := NewJwtAccountClaim("x")
+	xClaim.Exports.Add(&jwt.Export{Type: jwt.Stream, Subject: "bar.>"})
+	xJWT, err := xClaim.Encode(oKp)
+	require_NoError(t, err)
+
+	// The importer waits for X, which isn't stored yet.
+	impKP, impAcc, impClaim := NewJwtAccountClaim("imp")
+	impClaim.Imports.Add(&jwt.Import{Type: jwt.Stream, Subject: "bar.>", Account: xAcc})
+	impClaim.Imports.Add(&jwt.Import{Type: jwt.Stream, Subject: "foo.>", Account: expAcc})
+	impJWT, err := impClaim.Encode(oKp)
+	require_NoError(t, err)
+	require_NoError(t, resolver.Store(impAcc, impJWT))
+	acc, err := s.LookupAccount(impAcc)
+	require_NoError(t, err)
+	acc.mu.RLock()
+	incomplete := acc.incomplete
+	acc.mu.RUnlock()
+	require_True(t, incomplete)
+
+	// The update fetches X, whose refresh updates the importer again before the update ends.
+	require_NoError(t, resolver.Store(xAcc, xJWT))
+	impClaim.Tags.Add("updated")
+	updatedJWT, err := impClaim.Encode(oKp)
+	require_NoError(t, err)
+	require_NoError(t, s.updateAccountWithClaimJWT(acc, updatedJWT))
+	acc.mu.RLock()
+	streams := len(acc.imports.streams)
+	acc.mu.RUnlock()
+	require_Equal(t, streams, 2)
+
+	nc := natsConnect(t, s.ClientURL(), createUserCreds(t, s, impKP))
+	defer nc.Close()
+	sub := natsSubSync(t, nc, "foo.bar")
+	natsFlush(t, nc)
+	ncExp := natsConnect(t, s.ClientURL(), createUserCreds(t, s, expKP))
+	defer ncExp.Close()
+	natsPub(t, ncExp, "foo.bar", []byte("hello"))
+	natsNexMsg(t, sub, time.Second)
+}
+
+func TestJWTStreamImportsKeptAfterOverlappingClaimsUpdates(t *testing.T) {
+	_, missingAcc1, _ := NewJwtAccountClaim("missing1")
+	_, missingAcc2, _ := NewJwtAccountClaim("missing2")
+	resolver := newBlockingFetchAccResolver(missingAcc1, missingAcc2)
+	opPub, err := oKp.PublicKey()
+	require_NoError(t, err)
+	opts := DefaultOptions()
+	opts.TrustedKeys = []string{opPub}
+	opts.AccountResolver = resolver
+	s := RunServer(opts)
+	defer s.Shutdown()
+
+	expKP, expAcc, expClaim := NewJwtAccountClaim("exp")
+	expClaim.Exports.Add(&jwt.Export{Type: jwt.Stream, Subject: "foo.>"})
+	expJWT, err := expClaim.Encode(oKp)
+	require_NoError(t, err)
+	require_NoError(t, resolver.Store(expAcc, expJWT))
+
+	impKP, impAcc, impClaim := NewJwtAccountClaim("imp")
+	impClaim.Imports.Add(&jwt.Import{Type: jwt.Stream, Subject: "foo.>", Account: expAcc})
+	impJWT, err := impClaim.Encode(oKp)
+	require_NoError(t, err)
+	require_NoError(t, resolver.Store(impAcc, impJWT))
+	acc, err := s.LookupAccount(impAcc)
+	require_NoError(t, err)
+
+	update := func(missingAcc string) chan struct{} {
+		// Imports are sorted by subject, so the update resolves bar.> from the missing account first, and blocks on it.
+		impClaim.Imports = jwt.Imports{{Type: jwt.Stream, Subject: "bar.>", Account: missingAcc}}
+		impClaim.Imports.Add(&jwt.Import{Type: jwt.Stream, Subject: "foo.>", Account: expAcc})
+		updatedJWT, err := impClaim.Encode(oKp)
+		require_NoError(t, err)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.updateAccountWithClaimJWT(acc, updatedJWT)
+		}()
+		<-resolver.blocked[missingAcc].fetching
+		return done
+	}
+
+	// The first update ends while the second one still resolves its imports.
+	done1 := update(missingAcc1)
+	done2 := update(missingAcc2)
+	close(resolver.blocked[missingAcc1].release)
+	<-done1
+	close(resolver.blocked[missingAcc2].release)
+	<-done2
+
+	acc.mu.RLock()
+	streams := len(acc.imports.streams)
+	acc.mu.RUnlock()
+	require_Equal(t, streams, 1)
+
+	nc := natsConnect(t, s.ClientURL(), createUserCreds(t, s, impKP))
+	defer nc.Close()
+	sub := natsSubSync(t, nc, "foo.bar")
+	natsFlush(t, nc)
+	ncExp := natsConnect(t, s.ClientURL(), createUserCreds(t, s, expKP))
+	defer ncExp.Close()
+	natsPub(t, ncExp, "foo.bar", []byte("hello"))
+	natsNexMsg(t, sub, time.Second)
+}
+
+func TestJWTStreamImportInvalidWhenExportRemovedDuringClaimsUpdate(t *testing.T) {
+	_, missingAcc, _ := NewJwtAccountClaim("missing")
+	resolver := newBlockingFetchAccResolver(missingAcc)
+	opPub, err := oKp.PublicKey()
+	require_NoError(t, err)
+	opts := DefaultOptions()
+	opts.TrustedKeys = []string{opPub}
+	opts.AccountResolver = resolver
+	s := RunServer(opts)
+	defer s.Shutdown()
+
+	expKP, expAcc, expClaim := NewJwtAccountClaim("exp")
+	expClaim.Exports.Add(&jwt.Export{Type: jwt.Stream, Subject: "foo.>"})
+	expJWT, err := expClaim.Encode(oKp)
+	require_NoError(t, err)
+	require_NoError(t, resolver.Store(expAcc, expJWT))
+	exp, err := s.LookupAccount(expAcc)
+	require_NoError(t, err)
+
+	impKP, impAcc, impClaim := NewJwtAccountClaim("imp")
+	impClaim.Imports.Add(&jwt.Import{Type: jwt.Stream, Subject: "foo.>", Account: expAcc})
+	impJWT, err := impClaim.Encode(oKp)
+	require_NoError(t, err)
+	require_NoError(t, resolver.Store(impAcc, impJWT))
+	imp, err := s.LookupAccount(impAcc)
+	require_NoError(t, err)
+
+	nc := natsConnect(t, s.ClientURL(), createUserCreds(t, s, impKP))
+	defer nc.Close()
+	sub := natsSubSync(t, nc, "foo.bar")
+	natsFlush(t, nc)
+
+	// Imports are sorted by subject, so the update builds foo.> and then blocks on the missing account.
+	impClaim.Imports.Add(&jwt.Import{Type: jwt.Stream, Subject: "zzz.>", Account: missingAcc})
+	updatedJWT, err := impClaim.Encode(oKp)
+	require_NoError(t, err)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.updateAccountWithClaimJWT(imp, updatedJWT)
+	}()
+	<-resolver.blocked[missingAcc].fetching
+
+	// The exporter removes the export while the importer still resolves its imports.
+	expClaim.Exports = nil
+	expJWT, err = expClaim.Encode(oKp)
+	require_NoError(t, err)
+	require_NoError(t, s.updateAccountWithClaimJWT(exp, expJWT))
+
+	close(resolver.blocked[missingAcc].release)
+	<-done
+
+	ncExp := natsConnect(t, s.ClientURL(), createUserCreds(t, s, expKP))
+	defer ncExp.Close()
+	natsPub(t, ncExp, "foo.bar", []byte("hello"))
+	natsFlush(t, ncExp)
+	_, err = sub.NextMsg(250 * time.Millisecond)
+	require_Error(t, err, nats.ErrTimeout)
+}
+
+func TestJWTStreamImportInvalidWhenExporterDisallowedDuringClaimsUpdate(t *testing.T) {
+	_, missingAcc, _ := NewJwtAccountClaim("missing")
+	resolver := newBlockingFetchAccResolver(missingAcc)
+	opPub, err := oKp.PublicKey()
+	require_NoError(t, err)
+	opts := DefaultOptions()
+	opts.TrustedKeys = []string{opPub}
+	opts.AccountResolver = resolver
+	s := RunServer(opts)
+	defer s.Shutdown()
+
+	expKP, expAcc, expClaim := NewJwtAccountClaim("exp")
+	expClaim.Exports.Add(&jwt.Export{Type: jwt.Stream, Subject: "foo.>"})
+	expJWT, err := expClaim.Encode(oKp)
+	require_NoError(t, err)
+	require_NoError(t, resolver.Store(expAcc, expJWT))
+	exp, err := s.LookupAccount(expAcc)
+	require_NoError(t, err)
+
+	impKP, impAcc, impClaim := NewJwtAccountClaim("imp")
+	impClaim.Imports.Add(&jwt.Import{Type: jwt.Stream, Subject: "foo.>", Account: expAcc})
+	impJWT, err := impClaim.Encode(oKp)
+	require_NoError(t, err)
+	require_NoError(t, resolver.Store(impAcc, impJWT))
+	imp, err := s.LookupAccount(impAcc)
+	require_NoError(t, err)
+
+	nc := natsConnect(t, s.ClientURL(), createUserCreds(t, s, impKP))
+	defer nc.Close()
+	sub := natsSubSync(t, nc, "foo.bar")
+	natsFlush(t, nc)
+	ncExp := natsConnect(t, s.ClientURL(), createUserCreds(t, s, expKP))
+	defer ncExp.Close()
+
+	// Imports are sorted by subject, so the update builds foo.> and then blocks on the missing account.
+	impClaim.Imports.Add(&jwt.Import{Type: jwt.Stream, Subject: "zzz.>", Account: missingAcc})
+	updatedJWT, err := impClaim.Encode(oKp)
+	require_NoError(t, err)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.updateAccountWithClaimJWT(imp, updatedJWT)
+	}()
+	<-resolver.blocked[missingAcc].fetching
+
+	// A config reload disallows the exporter's algorithm, then revalidates the imports.
+	s.mu.Lock()
+	s.setAllowedAlgorithmsLocked([]string{jwt.AlgorithmMLDSA44})
+	s.mu.Unlock()
+	require_False(t, s.isAccountAllowedByPolicy(exp))
+	s.revalidateAllCrossAccountImports()
+
+	close(resolver.blocked[missingAcc].release)
+	<-done
+
+	natsPub(t, ncExp, "foo.bar", []byte("hello"))
+	natsFlush(t, ncExp)
+	_, err = sub.NextMsg(250 * time.Millisecond)
+	require_Error(t, err, nats.ErrTimeout)
+}
+
+func TestJWTStreamImportShadowSubsRemovedAfterOverlappingClaimsUpdates(t *testing.T) {
+	_, missingAcc1, _ := NewJwtAccountClaim("missing1")
+	_, missingAcc2, _ := NewJwtAccountClaim("missing2")
+	resolver := newBlockingFetchAccResolver(missingAcc1, missingAcc2)
+	opPub, err := oKp.PublicKey()
+	require_NoError(t, err)
+	opts := DefaultOptions()
+	opts.TrustedKeys = []string{opPub}
+	opts.AccountResolver = resolver
+	s := RunServer(opts)
+	defer s.Shutdown()
+
+	expKP, expAcc, expClaim := NewJwtAccountClaim("exp")
+	expClaim.Exports.Add(&jwt.Export{Type: jwt.Stream, Subject: "foo.>"})
+	expClaim.Exports.Add(&jwt.Export{Type: jwt.Stream, Subject: "bar.>"})
+	expJWT, err := expClaim.Encode(oKp)
+	require_NoError(t, err)
+	require_NoError(t, resolver.Store(expAcc, expJWT))
+
+	impKP, impAcc, impClaim := NewJwtAccountClaim("imp")
+	impClaim.Imports.Add(&jwt.Import{Type: jwt.Stream, Subject: "foo.>", Account: expAcc})
+	impJWT, err := impClaim.Encode(oKp)
+	require_NoError(t, err)
+	require_NoError(t, resolver.Store(impAcc, impJWT))
+	acc, err := s.LookupAccount(impAcc)
+	require_NoError(t, err)
+
+	nc := natsConnect(t, s.ClientURL(), createUserCreds(t, s, impKP))
+	defer nc.Close()
+	sub := natsSubSync(t, nc, "bar.x")
+	natsFlush(t, nc)
+
+	update := func(missingAcc string, importBar bool) chan struct{} {
+		impClaim.Imports = jwt.Imports{{Type: jwt.Stream, Subject: "baz.>", Account: missingAcc}}
+		impClaim.Imports.Add(&jwt.Import{Type: jwt.Stream, Subject: "foo.>", Account: expAcc})
+		if importBar {
+			impClaim.Imports.Add(&jwt.Import{Type: jwt.Stream, Subject: "bar.>", Account: expAcc})
+		}
+		updatedJWT, err := impClaim.Encode(oKp)
+		require_NoError(t, err)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.updateAccountWithClaimJWT(acc, updatedJWT)
+		}()
+		<-resolver.blocked[missingAcc].fetching
+		return done
+	}
+
+	// The first update adds the bar.> import, the second one removes it again.
+	done1 := update(missingAcc1, true)
+	done2 := update(missingAcc2, false)
+	close(resolver.blocked[missingAcc1].release)
+	<-done1
+	close(resolver.blocked[missingAcc2].release)
+	<-done2
+
+	acc.mu.RLock()
+	streams := len(acc.imports.streams)
+	acc.mu.RUnlock()
+	require_Equal(t, streams, 1)
+
+	ncExp := natsConnect(t, s.ClientURL(), createUserCreds(t, s, expKP))
+	defer ncExp.Close()
+	natsPub(t, ncExp, "bar.x", []byte("hello"))
+	natsFlush(t, ncExp)
+	_, err = sub.NextMsg(250 * time.Millisecond)
+	require_Error(t, err, nats.ErrTimeout)
+}
+
 func TestJWTConcurrentAccountUpdateKeepsImportsValid(t *testing.T) {
 	preload := make(map[string]string)
 	_, sysAcc, sysAccClaim := NewJwtAccountClaim("sys")
@@ -9625,12 +10213,10 @@ func TestJWTPQCrossAccountActivation(t *testing.T) {
 }
 
 func TestJWTPQ2AccountPrincipalStrictAndLiveEviction(t *testing.T) {
-	now := time.Now().UTC()
 	opEd, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	opEdPub, _ := opEd.PublicKey()
 	opPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	opPQPub, _ := opPQ.PublicKey()
-	opPQID, _ := opPQ.ID()
 
 	oc := jwt.NewOperatorClaims(opPQPub)
 	oc.Name = "OP-PQ2"
@@ -9647,12 +10233,6 @@ func TestJWTPQ2AccountPrincipalStrictAndLiveEviction(t *testing.T) {
 	accSK, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	accSKPub, _ := accSK.PublicKey()
 
-	// Start with classical account JWT signed by opEd.
-	origAC := jwt.NewAccountClaims(accOldPub)
-	origAC.Name = "TENANT"
-	origJWT, err := origAC.Encode(opEd)
-	require_NoError(t, err)
-
 	// Upgrade A_old -> P1 (keeping immutable sub = A_old and retaining A_old in SigningKeys).
 	migratedAC := jwt.NewAccountClaims(accOldPub)
 	migratedAC.Name = "TENANT"
@@ -9660,9 +10240,6 @@ func TestJWTPQ2AccountPrincipalStrictAndLiveEviction(t *testing.T) {
 	migratedAC.SigningKeys.Add(accOldPub, accSKPub)
 	migratedJWT, err := migratedAC.Encode(opPQ)
 	require_NoError(t, err)
-	_ = origJWT
-	_ = opPQID
-	_ = now
 
 	mr := &MemAccResolver{}
 	require_NoError(t, mr.Store(accOldPub, migratedJWT))
@@ -9759,7 +10336,6 @@ func TestJWTPQ2AccountPrincipalStrictAndLiveEviction(t *testing.T) {
 	require_Equal(t, acc.Name, accOldPub)
 	require_Equal(t, acc.principalPublicKey(), accP2Pub)
 	require_True(t, ncSK.IsConnected())
-	_ = strictJWT
 }
 
 func TestJWTPQ2ColdSysBootstrapPolicy(t *testing.T) {
@@ -10185,7 +10761,6 @@ func TestJWTPQ2NonceDomainSeparation(t *testing.T) {
 
 	uKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
 	uPub, _ := uKP.PublicKey()
-	uSeed, _ := uKP.Seed()
 	uc := jwt.NewUserClaims(uPub)
 	uc.ProxyRequired = true
 	uJWT, err := uc.Encode(accKP)
@@ -10286,7 +10861,6 @@ func TestJWTPQ2NonceDomainSeparation(t *testing.T) {
 	sNKLeaf := RunServer(nkLeafOpts)
 	defer sNKLeaf.Shutdown()
 	checkLeafNodeConnectedCount(t, sNK, 1)
-	_ = uSeed
 }
 
 func TestJWTPQOperatorIdentityAndExpiryRenewal(t *testing.T) {
@@ -10484,8 +11058,9 @@ func TestJWTPQExpiredPreloadDoesNotAbortDirResolverStartup(t *testing.T) {
 func TestJWTActivationNegativeSignerChecks(t *testing.T) {
 	// Verify for both classical Ed25519 and PQ ML-DSA-44 exporter accounts:
 	// 1. Activation signed by a scoped signing key is rejected.
-	// 2. Activation signed by the account identity key under operator StrictSigningKeyUsage is rejected.
-	// 3. Activation signed by a valid unscoped signing key succeeds.
+	// 2. Activation signed by the account identity key under operator or account StrictSigningKeyUsage is rejected.
+	// 3. Activation signed by an unknown key is rejected.
+	// 4. Activation signed by a valid unscoped signing key succeeds.
 	for _, tc := range []struct {
 		name string
 		alg  nkeys.Alg
@@ -10501,11 +11076,18 @@ func TestJWTActivationNegativeSignerChecks(t *testing.T) {
 			require_NoError(t, err)
 			opSKPub, _ := opSK.PublicKey()
 
-			oc := jwt.NewOperatorClaims(opPub)
-			oc.Name = "OP-STRICT"
-			oc.StrictSigningKeyUsage = true
-			oc.SigningKeys.Add(opSKPub)
-			_, err = oc.Encode(opKP)
+			newOperator := func(strict bool) *jwt.OperatorClaims {
+				oc := jwt.NewOperatorClaims(opPub)
+				oc.Name = "OP"
+				oc.StrictSigningKeyUsage = strict
+				oc.SigningKeys.Add(opSKPub)
+				_, err := oc.Encode(opKP)
+				require_NoError(t, err)
+				return oc
+			}
+			ocStrict, ocLoose := newOperator(true), newOperator(false)
+
+			unknownKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, tc.alg)
 			require_NoError(t, err)
 
 			expKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, tc.alg)
@@ -10543,6 +11125,9 @@ func TestJWTActivationNegativeSignerChecks(t *testing.T) {
 			})
 			expJWT, err := expAC.Encode(opSK)
 			require_NoError(t, err)
+			expAC.StrictSigningKeyUsage = true
+			expStrictJWT, err := expAC.Encode(opSK)
+			require_NoError(t, err)
 
 			makeActivation := func(signer nkeys.KeyPair, setIssuerAccount bool) string {
 				act := jwt.NewActivationClaims(impID)
@@ -10557,14 +11142,18 @@ func TestJWTActivationNegativeSignerChecks(t *testing.T) {
 			}
 
 			for _, sub := range []struct {
-				name       string
-				signer     nkeys.KeyPair
-				issAccount bool
-				expectOK   bool
+				name          string
+				signer        nkeys.KeyPair
+				issAccount    bool
+				accountStrict bool
+				expectOK      bool
 			}{
-				{"scoped_signer_rejected", expScopedSK, true, false},
-				{"identity_key_under_strict_rejected", expKP, false, false},
-				{"unscoped_signer_accepted", expUnscopedSK, true, true},
+				{"scoped_signer_rejected", expScopedSK, true, false, false},
+				{"identity_key_under_strict_rejected", expKP, false, false, false},
+				{"identity_key_under_account_strict_rejected", expKP, false, true, false},
+				{"unknown_signer_rejected", unknownKP, true, false, false},
+				{"unscoped_signer_accepted", expUnscopedSK, true, false, true},
+				{"unscoped_signer_under_account_strict_accepted", expUnscopedSK, true, true, true},
 			} {
 				t.Run(sub.name, func(t *testing.T) {
 					impAC := jwt.NewAccountClaims(impPub)
@@ -10580,8 +11169,13 @@ func TestJWTActivationNegativeSignerChecks(t *testing.T) {
 					impJWT, ierr := impAC.Encode(opSK)
 					require_NoError(t, ierr)
 
+					// Either the operator or the exporter account is strict.
+					oc, expAccJWT := ocStrict, expJWT
+					if sub.accountStrict {
+						oc, expAccJWT = ocLoose, expStrictJWT
+					}
 					mr := &MemAccResolver{}
-					require_NoError(t, mr.Store(expID, expJWT))
+					require_NoError(t, mr.Store(expID, expAccJWT))
 					require_NoError(t, mr.Store(impID, impJWT))
 
 					opts := DefaultOptions()
@@ -10674,15 +11268,18 @@ func TestJWTAllowedAlgorithmsEd25519ExpandsAndLogs(t *testing.T) {
 	credsFile := filepath.Join(t.TempDir(), "u.creds")
 	require_NoError(t, os.WriteFile(credsFile, creds, 0600))
 
-	conf := createConfFile(t, fmt.Appendf(nil, `
-		port: -1
-		allowed_algorithms: ["ed25519"]
-		operator: %s
-		resolver: MEMORY
-		resolver_preload: {
-			%s: %s
-		}
-	`, opJWT, accPub, acJWT))
+	render := func(algs string) []byte {
+		return fmt.Appendf(nil, `
+			listen: 127.0.0.1:-1
+			allowed_algorithms: [%s]
+			operator: %s
+			resolver: MEMORY
+			resolver_preload: {
+				%s: %s
+			}
+		`, algs, opJWT, accPub, acJWT)
+	}
+	conf := createConfFile(t, render(`"ed25519"`))
 	defer removeFile(t, conf)
 
 	opts, err := ProcessConfigFile(conf)
@@ -10702,6 +11299,40 @@ func TestJWTAllowedAlgorithmsEd25519ExpandsAndLogs(t *testing.T) {
 	nc, err := nats.Connect(s.ClientURL(), nats.UserCredentials(credsFile), nats.NoReconnect())
 	require_NoError(t, err)
 	nc.Close()
+
+	// Reloading to only "ed25519-nkey" closes nothing, and back to "ed25519" expands and logs again.
+	nc, err = nats.Connect(s.ClientURL(), nats.UserCredentials(credsFile), nats.NoReconnect())
+	require_NoError(t, err)
+	defer nc.Close()
+	changeCurrentConfigContentWithNewContent(t, conf, render(`"ed25519-nkey"`))
+	require_NoError(t, s.Reload())
+	logger = &captureAllowedAlgNoticeLogger{}
+	s.SetLogger(logger, false, false)
+	changeCurrentConfigContentWithNewContent(t, conf, render(`"ed25519", "ML-DSA-44"`))
+	require_NoError(t, s.Reload())
+	require_True(t, logger.hasNotice(`Expanded allowed_algorithms "ed25519" to also include "ed25519-nkey"`))
+	require_True(t, nc.IsConnected())
+	require_NoError(t, nc.Flush())
+
+	nc2, err := nats.Connect(s.ClientURL(), nats.UserCredentials(credsFile), nats.NoReconnect())
+	require_NoError(t, err)
+	nc2.Close()
+}
+
+func TestJWTAllowedAlgorithmsMLDSAIsCaseSensitive(t *testing.T) {
+	require_NoError(t, validateAllowedAlgorithms([]string{"ML-DSA-44", "ML-DSA-65", "ML-DSA-87", "ED25519", "Ed25519-NKey"}))
+	for _, alg := range []string{"ml-dsa-44", "Ml-Dsa-65", "ml-dsa-87"} {
+		require_Error(t, validateAllowedAlgorithms([]string{alg}))
+
+		opts := DefaultOptions()
+		opts.AllowedAlgorithms = []string{alg}
+		s, err := NewServer(opts)
+		if s != nil {
+			s.Shutdown()
+		}
+		require_Error(t, err)
+		require_Contains(t, err.Error(), fmt.Sprintf("unsupported algorithm %q", alg))
+	}
 }
 
 func TestJWTSystemAccountRejectsFullPQPublicKey(t *testing.T) {
@@ -10808,15 +11439,19 @@ func TestJWTLegacyClassicalAccountQuirksTolerated(t *testing.T) {
 	skKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	skPub, _ := skKP.PublicKey()
+	scopedKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	scopedPub, _ := scopedKP.PublicKey()
 
 	// Construct a raw legacy v2.8.3-era classical account JWT containing:
 	// - the account's own key in signing_keys
-	// - duplicate signing keys
-	// - an invalid revocation key
+	// - duplicate signing keys, plain and scoped
+	// - an invalid revocation key, in the account and in an export
 	now := time.Now().UTC().Unix()
 	header := base64.RawURLEncoding.EncodeToString([]byte(`{"typ":"JWT","alg":"ed25519-nkey"}`))
-	payloadJSON := fmt.Sprintf(`{"jti":"legacy-test-1","iat":%d,"iss":%q,"name":"LEGACY","sub":%q,"nats":{"type":"account","version":2,"limits":{"conn":-1,"subs":-1,"payload":-1},"signing_keys":[%q,%q,%q],"revocations":{"INVALID_REVOCATION_KEY":%d}}}`,
-		now, opPub, accPub, accPub, skPub, skPub, now)
+	scoped := fmt.Sprintf(`{"kind":"user_scope","key":%q,"role":"r","template":{}}`, scopedPub)
+	payloadJSON := fmt.Sprintf(`{"jti":"legacy-test-1","iat":%d,"iss":%q,"name":"LEGACY","sub":%q,"nats":{"type":"account","version":2,"limits":{"conn":-1,"subs":-1,"payload":-1,"exports":-1},"signing_keys":[%q,%q,%q,%s,%s],"revocations":{"INVALID_REVOCATION_KEY":%d},"exports":[{"name":"svc","subject":"svc","type":"service","revocations":{"INVALID_REVOCATION_KEY":%d}}]}}`,
+		now, opPub, accPub, accPub, skPub, skPub, scoped, scoped, now, now)
 	payload := base64.RawURLEncoding.EncodeToString([]byte(payloadJSON))
 	signingInput := header + "." + payload
 	sig, err := opKP.Sign([]byte(signingInput))
@@ -10848,6 +11483,29 @@ func TestJWTLegacyClassicalAccountQuirksTolerated(t *testing.T) {
 	nc, err := nats.Connect(s.ClientURL(), nats.UserCredentials(credsFile), nats.NoReconnect())
 	require_NoError(t, err)
 	nc.Close()
+
+	// The scoped key listed twice signs users too, and the export is kept.
+	ucScoped := jwt.NewUserClaims(uPub)
+	ucScoped.IssuerAccount = accPub
+	ucScoped.UserPermissionLimits = jwt.UserPermissionLimits{}
+	uScopedJWT, err := ucScoped.Encode(scopedKP)
+	require_NoError(t, err)
+	scopedCreds, err := jwt.FormatUserConfig(uScopedJWT, uSeed)
+	require_NoError(t, err)
+	scopedCredsFile := filepath.Join(t.TempDir(), "legacy-scoped.creds")
+	require_NoError(t, os.WriteFile(scopedCredsFile, scopedCreds, 0600))
+	nc, err = nats.Connect(s.ClientURL(), nats.UserCredentials(scopedCredsFile), nats.NoReconnect())
+	require_NoError(t, err)
+	nc.Close()
+
+	acc, err := s.LookupAccount(accPub)
+	require_NoError(t, err)
+	acc.mu.RLock()
+	_, hasExport := acc.exports.services["svc"]
+	_, scopedOK := acc.hasIssuerNoLock(scopedPub)
+	acc.mu.RUnlock()
+	require_True(t, hasExport)
+	require_True(t, scopedOK)
 }
 
 func TestJWTStrictSigningKeyRejectsSelfListedAccountIdentityKey(t *testing.T) {

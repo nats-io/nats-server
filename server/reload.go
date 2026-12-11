@@ -792,13 +792,16 @@ func (s *Server) enforceAllowedAlgorithmsAfterReload() {
 				// Re-enabling a previously expired account still requires full verification
 				// (including an active non-expired operator), failing safe when expired.
 				if ac, _, err := s.verifyAccountClaims(claimJWT); err == nil && ac != nil {
-					// Skip if a newer claim update landed after our snapshot.
+					// Skip if a newer claim update landed after our snapshot, checked under
+					// the claim-update lock so one can't land in between.
+					acc.cmu.Lock()
 					acc.mu.RLock()
 					unchanged := acc.claimJWT == claimJWT
 					acc.mu.RUnlock()
 					if unchanged {
 						acc.checkExpiration(&ac.ClaimsData)
 					}
+					acc.cmu.Unlock()
 				}
 			}
 		}
@@ -860,19 +863,26 @@ func (s *Server) revalidateAllCrossAccountImports() {
 	// Collect unique exporter accounts first, then acquire each exporter's cmu
 	// outside s.mu (matching locksordering.txt: Account.cmu -> Server -> Account.mu)
 	// so revalidation never observes an exporter's exports map mid-rebuild.
-	exporters := map[*Account]struct{}{}
+	// Map each exporter to its importers, so only those are visited below.
+	exporters := map[*Account]map[*Account]struct{}{}
+	addImporter := func(expAcc, acc *Account) {
+		if exporters[expAcc] == nil {
+			exporters[expAcc] = map[*Account]struct{}{}
+		}
+		exporters[expAcc][acc] = struct{}{}
+	}
 	s.accounts.Range(func(_, v any) bool {
 		acc := v.(*Account)
 		acc.mu.RLock()
-		for _, im := range acc.imports.streams {
+		for im := range acc.allStreamImports() {
 			if im != nil && im.acc != nil && im.acc != acc {
-				exporters[im.acc] = struct{}{}
+				addImporter(im.acc, acc)
 			}
 		}
 		for _, sis := range acc.imports.services {
 			for _, si := range sis {
 				if si != nil && si.acc != nil && si.acc != acc {
-					exporters[si.acc] = struct{}{}
+					addImporter(si.acc, acc)
 				}
 			}
 		}
@@ -883,17 +893,13 @@ func (s *Server) revalidateAllCrossAccountImports() {
 	clients := map[*client]struct{}{}
 	awcsti := map[string]struct{}{}
 
-	for expAcc := range exporters {
+	for expAcc, importers := range exporters {
 		expAcc.cmu.Lock()
 		expAllowed := s.isAccountAllowedByPolicy(expAcc)
 		s.mu.Lock()
-		s.accounts.Range(func(_, v any) bool {
-			acc := v.(*Account)
-			if acc == expAcc {
-				return true
-			}
+		for acc := range importers {
 			acc.mu.Lock()
-			for _, im := range acc.imports.streams {
+			for im := range acc.allStreamImports() {
 				if im != nil && im.acc == expAcc {
 					var valid bool
 					if !expAllowed {
@@ -905,9 +911,7 @@ func (s *Server) revalidateAllCrossAccountImports() {
 						im.invalid = !valid
 						awcsti[acc.Name] = struct{}{}
 						for c := range acc.clients {
-							if !isInternalClient(c.kind) {
-								clients[c] = struct{}{}
-							}
+							clients[c] = struct{}{}
 						}
 					}
 				}
@@ -924,8 +928,7 @@ func (s *Server) revalidateAllCrossAccountImports() {
 				}
 			}
 			acc.mu.Unlock()
-			return true
-		})
+		}
 		s.mu.Unlock()
 		expAcc.cmu.Unlock()
 	}
@@ -993,13 +996,8 @@ func (s *Server) enforceTrustedOperatorsAfterReload() {
 				acc.expired.Store(true)
 			} else if aIssuer != _EMPTY_ && s.isTrustedIssuer(aIssuer) {
 				if ac, _, err := s.verifyAccountClaims(claimJWT); err == nil && ac != nil {
-					// Skip if a newer claim update landed after our snapshot.
-					acc.mu.RLock()
-					unchanged := acc.claimJWT == claimJWT
-					acc.mu.RUnlock()
-					if unchanged {
-						_ = s.updateAccountClaimsWithRefresh(acc, ac, claimJWT, false)
-					}
+					// Skipped if a newer claim update landed after our snapshot.
+					_ = s.updateAccountClaimsWithRefresh(acc, ac, claimJWT, false, true)
 				}
 			}
 		} else if acc == sysAcc {
@@ -1109,11 +1107,11 @@ func validateTrustedOperatorsReload(oldOpts, newOpts *Options) error {
 		if canonicalKeyID(oldOp.SystemAccount) != canonicalKeyID(newOp.SystemAccount) {
 			return fmt.Errorf("system_account changed for operator %q", oldOp.Subject)
 		}
-		if !newOp.IsSelfSigned() {
-			return fmt.Errorf("updated operator %q must be self-signed", newOp.Subject)
-		}
 		// Verify any changed same-subject operator directly against the active operator's public key.
 		if !reflect.DeepEqual(oldOp, newOp) {
+			if !newOp.IsSelfSigned() {
+				return fmt.Errorf("updated operator %q must be self-signed", newOp.Subject)
+			}
 			oldPub := oldOp.SubjectPublicKey()
 			if oldPub == _EMPTY_ {
 				return fmt.Errorf("missing active operator public key for %q", oldOp.Subject)
@@ -2015,6 +2013,7 @@ func (s *Server) ReloadOptions(newOpts *Options) error {
 // applying them. Errors that require a restart wrap ErrConfigReloadNotSupported.
 // The provided Options type should not be re-used afterwards.
 // Either use Options.Clone() to pass a copy, or make a new one.
+// Its account resolver is left open, a clone shares it with the original.
 func (s *Server) CheckReloadOptions(newOpts *Options) error {
 	// If the server is starting, wait for startup to finish;
 	// this avoids racing against the initial setup.
@@ -2085,9 +2084,10 @@ func prepareReloadOptions(curOpts, newOpts *Options) *Options {
 // CheckReload checks whether a server running with the current options can reload the new options.
 // Errors that require a restart wrap ErrConfigReloadNotSupported.
 // Both options are changed by the check and should not be re-used.
+// Their account resolvers are left open for the caller.
 func CheckReload(curOpts, newOpts *Options) error {
 	setBaselineOptions(curOpts)
-	if err := validateOptionsWithOperatorTimeCheck(curOpts, false); err != nil {
+	if err := validateOptionsWithOperatorTimeCheck(curOpts, curOpts.TrustedOperators); err != nil {
 		return err
 	}
 	return checkReload(curOpts, newOpts)
@@ -2178,57 +2178,15 @@ func checkReloadOptions(s *Server, curOpts, newOpts *Options) ([]option, error) 
 	// effects of calling validateOptions(), in that some default values
 	// may be set, etc... but that should be ok since the current options
 	// went through the same process on startup/previous reload.
-	// Allow unrelated reloads (e.g. TLS cert rotation) to proceed when the
-	// trusted operators themselves are unchanged, even if an operator is expired.
-	checkOperatorTime := true
-	if curOpts != nil && len(curOpts.TrustedOperators) > 0 && sameTrustedOperators(curOpts.TrustedOperators, newOpts.TrustedOperators) {
-		checkOperatorTime = false
-	}
-	if err := validateOptionsWithOperatorTimeCheck(newOpts, checkOperatorTime); err != nil {
+	// Allow unrelated reloads (e.g. TLS cert rotation), and renewing one operator,
+	// while an unchanged operator is expired.
+	if err := validateOptionsWithOperatorTimeCheck(newOpts, curOpts.TrustedOperators); err != nil {
 		return nil, err
 	}
 	if err := validateResolverPreloadsForOpts(newOpts); err != nil {
 		return nil, err
 	}
 	return diffOptions(s, curOpts, newOpts)
-}
-
-// sameTrustedOperators reports whether a and b contain the same operator claims
-// regardless of slice order, without mutating either slice (imposeOrder sorts
-// TrustedOperators in place during diffOptions).
-func sameTrustedOperators(a, b []*jwt.OperatorClaims) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	if len(a) == 0 {
-		return true
-	}
-	sa := append([]*jwt.OperatorClaims(nil), a...)
-	sb := append([]*jwt.OperatorClaims(nil), b...)
-	cmpOp := func(x, y *jwt.OperatorClaims) int {
-		if x == nil || y == nil {
-			if x == y {
-				return 0
-			}
-			if x == nil {
-				return -1
-			}
-			return 1
-		}
-		if c := cmp.Compare(x.Issuer, y.Issuer); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(x.Subject, y.Subject); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(x.IssuedAt, y.IssuedAt); c != 0 {
-			return c
-		}
-		return cmp.Compare(x.ID, y.ID)
-	}
-	slices.SortFunc(sa, cmpOp)
-	slices.SortFunc(sb, cmpOp)
-	return reflect.DeepEqual(sa, sb)
 }
 
 // For the purpose of comparing, impose a order on slice data types where order does not matter

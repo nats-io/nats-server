@@ -38,14 +38,15 @@ import (
 
 func checkOptionsEqual(t *testing.T, golden, opts *Options) {
 	t.Helper()
-	// Clone them so we can remove private fields that we don't
-	// want to be compared.
-	goldenClone := golden.Clone()
-	goldenClone.inConfig, goldenClone.inCmdLine = nil, nil
-	optsClone := opts.Clone()
-	optsClone.inConfig, optsClone.inCmdLine = nil, nil
-	if !reflect.DeepEqual(goldenClone, optsClone) {
-		t.Fatalf("Options are incorrect.\nexpected: %+v\ngot: %+v", goldenClone, optsClone)
+	// Copy them so we can remove private fields that we don't
+	// want to be compared, Clone would reset a derived MaxConnectLine.
+	goldenCopy, optsCopy := *golden, *opts
+	goldenCopy.inConfig, goldenCopy.inCmdLine = nil, nil
+	goldenCopy.maxConnectLineDerived = false
+	optsCopy.inConfig, optsCopy.inCmdLine = nil, nil
+	optsCopy.maxConnectLineDerived = false
+	if !reflect.DeepEqual(&goldenCopy, &optsCopy) {
+		t.Fatalf("Options are incorrect.\nexpected: %+v\ngot: %+v", &goldenCopy, &optsCopy)
 	}
 }
 
