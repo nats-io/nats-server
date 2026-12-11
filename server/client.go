@@ -3604,6 +3604,11 @@ func (c *client) unsubscribe(acc *Account, sub *subscription, force, remove bool
 
 	// Process shadow subs if we have them.
 	for _, nsub := range shadowSubs {
+		// nsub is its own copy (see addShadowSub), so sub.close() above did not
+		// close it; a message already matched against it by the exporting
+		// account's sublist, concurrently with this removal, would otherwise
+		// still pass isClosed() and be delivered to this now-departed client.
+		nsub.close()
 		if err := nsub.im.acc.sl.Remove(nsub); err != nil {
 			c.Debugf("Could not remove shadow import subscription for account %q", nsub.im.acc.Name)
 		}
@@ -6520,6 +6525,8 @@ func (c *client) processSubsOnConfigReload(awcsti map[string]struct{}) {
 		c.mu.Unlock()
 		c.addShadowSubscriptions(acc, sub)
 		for _, nsub := range oldShadows {
+			// Same stale-copy issue as in unsubscribe(): close it before removal.
+			nsub.close()
 			nsub.im.acc.sl.Remove(nsub)
 		}
 	}
