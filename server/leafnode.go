@@ -3324,7 +3324,7 @@ func (c *client) processLeafUnsub(arg []byte) error {
 	// We store local subs by account and subject and optionally queue name.
 	// LS- will have the arg exactly as the key.
 	sub, ok := c.subs[string(arg)]
-	if !ok {
+	if !ok || sub.isClosed() {
 		// If not found, don't try to update routes/gws/leaf nodes.
 		c.mu.Unlock()
 		return nil
@@ -3335,17 +3335,18 @@ func (c *client) processLeafUnsub(arg []byte) error {
 	}
 	c.mu.Unlock()
 
-	c.unsubscribe(acc, sub, true, true)
-	if !spoke {
-		// If we are routing subtract from the route map for the associated account.
-		srv.updateRouteSubscriptionMap(acc, sub, -delta)
-		// Gateways
-		if srv.gateway.enabled {
-			srv.gatewayUpdateSubInterest(acc.Name, sub, -delta)
+	if c.unsubscribe(acc, sub, true, true) {
+		if !spoke {
+			// If we are routing subtract from the route map for the associated account.
+			srv.updateRouteSubscriptionMap(acc, sub, -delta)
+			// Gateways
+			if srv.gateway.enabled {
+				srv.gatewayUpdateSubInterest(acc.Name, sub, -delta)
+			}
 		}
+		// Now check on leafnode updates for other leaf nodes.
+		acc.updateLeafNodes(sub, -delta)
 	}
-	// Now check on leafnode updates for other leaf nodes.
-	acc.updateLeafNodes(sub, -delta)
 	return nil
 }
 

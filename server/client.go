@@ -3564,17 +3564,22 @@ func queueMatches(queue string, qsubs [][]*subscription) bool {
 	return false
 }
 
-// Low level unsubscribe for a given client.
-func (c *client) unsubscribe(acc *Account, sub *subscription, force, remove bool) {
+// Low level unsubscribe for a given client. Returns true if this call
+// unsubscribed the subscription.
+func (c *client) unsubscribe(acc *Account, sub *subscription, force, remove bool) bool {
 	if s := c.srv; s != nil && s.isShuttingDown() {
-		return
+		return false
 	}
 
 	c.mu.Lock()
+	if remove && sub.isClosed() {
+		c.mu.Unlock()
+		return false
+	}
 	if !force && sub.max > 0 && sub.nm < sub.max {
 		c.Debugf("Deferring actual UNSUB(%s): %d max, %d received", sub.subject, sub.max, sub.nm)
 		c.mu.Unlock()
-		return
+		return false
 	}
 
 	if c.trace {
@@ -3620,6 +3625,7 @@ func (c *client) unsubscribe(acc *Account, sub *subscription, force, remove bool
 	if acc != nil && !isServiceReply(sub.subject) && !isJSAckSubject(sub.subject) && !hasGWRoutedReplyPrefix(sub.subject) {
 		acc.checkForReverseEntry(string(sub.subject), nil, true)
 	}
+	return true
 }
 
 func (c *client) processUnsub(arg []byte) error {
@@ -3650,8 +3656,13 @@ func (c *client) processUnsub(arg []byte) error {
 	srv := c.srv
 	var acc *Account
 
+	if (c.isClosed() && !isInternalClient(kind)) || c.flags.isSet(closeConnection) || c.subs == nil {
+		c.mu.Unlock()
+		return nil
+	}
+
 	updateGWs := false
-	if sub, ok = c.subs[string(sid)]; ok {
+	if sub, ok = c.subs[string(sid)]; ok && !sub.isClosed() {
 		acc = c.acc
 		if max > 0 && max > sub.nm {
 			sub.max = max
@@ -3660,7 +3671,7 @@ func (c *client) processUnsub(arg []byte) error {
 			sub.max = 0
 			unsub = true
 		}
-		updateGWs = srv.gateway.enabled
+		updateGWs = srv != nil && srv.gateway.enabled
 	}
 	c.mu.Unlock()
 
@@ -3668,9 +3679,8 @@ func (c *client) processUnsub(arg []byte) error {
 		c.sendOK()
 	}
 
-	if unsub {
-		c.unsubscribe(acc, sub, false, true)
-		if acc != nil && (kind == CLIENT || kind == SYSTEM || kind == ACCOUNT || kind == JETSTREAM) {
+	if unsub && c.unsubscribe(acc, sub, false, true) {
+		if srv != nil && acc != nil && (kind == CLIENT || kind == SYSTEM || kind == ACCOUNT || kind == JETSTREAM) {
 			srv.updateRouteSubscriptionMap(acc, sub, -1)
 			if updateGWs {
 				srv.gatewayUpdateSubInterest(acc.Name, sub, -1)
@@ -4013,19 +4023,19 @@ func (c *client) deliverMsg(prodIsMQTT bool, sub *subscription, acc *Account, su
 			// unsubscribe and drop message on the floor.
 			if sub.nm == sub.max {
 				client.Debugf("Auto-unsubscribe limit of %d reached for sid '%s'", sub.max, sub.sid)
-				// Due to defer, reverse the code order so that execution
-				// is consistent with other cases where we unsubscribe.
-				if shouldForward {
-					defer srv.updateRemoteSubscription(client.acc, sub, -1)
-				}
-				defer client.unsubscribe(client.acc, sub, true, true)
+				acc := client.acc
+				defer func() {
+					if client.unsubscribe(acc, sub, true, true) && shouldForward {
+						srv.updateRemoteSubscription(acc, sub, -1)
+					}
+				}()
 			} else if sub.nm > sub.max {
 				client.Debugf("Auto-unsubscribe limit [%d] exceeded", sub.max)
 				mt.addEgressEvent(client, sub, errMsgTraceAutoSubExceeded)
+				acc := client.acc
 				client.mu.Unlock()
-				client.unsubscribe(client.acc, sub, true, true)
-				if shouldForward {
-					srv.updateRemoteSubscription(client.acc, sub, -1)
+				if client.unsubscribe(acc, sub, true, true) && shouldForward {
+					srv.updateRemoteSubscription(acc, sub, -1)
 				}
 				return false
 			}
@@ -6651,6 +6661,9 @@ func (c *client) clearAccountSubs(close bool) {
 	// it will be needed in saveClosedClient (which has been started as a
 	// go routine in markConnAsClosed). Cleanup will be done there.
 	for _, sub := range c.subs {
+		if sub.isClosed() {
+			continue
+		}
 		// Auto-unsubscribe subscriptions must be unsubscribed forcibly.
 		sub.max = 0
 		sub.close()

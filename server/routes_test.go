@@ -6083,3 +6083,138 @@ func TestRouteCompressionReconnectAfterWriteError(t *testing.T) {
 		})
 	}
 }
+
+// https://github.com/nats-io/nats-server/issues/9006
+func TestRouteAndLeafQueueUnsubCloseRace(t *testing.T) {
+	o1 := DefaultOptions()
+	o1.Cluster.Name = "hub"
+	o1.Cluster.Host = "127.0.0.1"
+	o1.Cluster.Port = -1
+	o1.LeafNode.Host = "127.0.0.1"
+	o1.LeafNode.Port = -1
+	s1 := RunServer(o1)
+	defer s1.Shutdown()
+
+	o2 := DefaultOptions()
+	o2.Cluster.Name = "hub"
+	o2.Cluster.Host = "127.0.0.1"
+	o2.Cluster.Port = -1
+	o2.Routes = RoutesFromStr(fmt.Sprintf("nats://127.0.0.1:%d", o1.Cluster.Port))
+	s2 := RunServer(o2)
+	defer s2.Shutdown()
+
+	checkClusterFormed(t, s1, s2)
+
+	leaf, _ := runSolicitLeafServer(o1)
+	defer leaf.Shutdown()
+	checkLeafNodeConnected(t, leaf)
+
+	localReq := natsConnect(t, s1.ClientURL())
+	defer localReq.Close()
+	peerReq := natsConnect(t, s2.ClientURL())
+	defer peerReq.Close()
+	leafReq := natsConnect(t, leaf.ClientURL())
+	defer leafReq.Close()
+
+	const (
+		numSubjs = 40
+		iters    = 30
+	)
+
+	for _, mode := range []string{"unsub_then_close", "drain_then_close", "autounsub_then_close"} {
+		t.Run(mode, func(t *testing.T) {
+			for iter := range iters {
+				old := natsConnect(t, s1.ClientURL())
+				stay := natsConnect(t, s1.ClientURL())
+
+				oldCID, err := old.GetClientID()
+				require_NoError(t, err)
+
+				subjects := make([]string, numSubjs)
+				oldSubs := make([]*nats.Subscription, numSubjs)
+				for i := range numSubjs {
+					subj := fmt.Sprintf("rpc.%s.%d.%d", mode, iter, i)
+					subjects[i] = subj
+					oldSubs[i], err = old.QueueSubscribe(subj, "q", func(m *nats.Msg) {
+						_ = m.Respond([]byte("old"))
+					})
+					require_NoError(t, err)
+					_, err = stay.QueueSubscribe(subj, "q", func(m *nats.Msg) {
+						_ = m.Respond([]byte("survivor"))
+					})
+					require_NoError(t, err)
+				}
+				natsFlush(t, old)
+				natsFlush(t, stay)
+
+				checkFor(t, 2*time.Second, 2*time.Millisecond, func() error {
+					for _, idx := range []int{0, numSubjs - 1} {
+						if _, err := peerReq.Request(subjects[idx], nil, 100*time.Millisecond); err != nil {
+							return err
+						}
+						if _, err := leafReq.Request(subjects[idx], nil, 100*time.Millisecond); err != nil {
+							return err
+						}
+					}
+					return nil
+				})
+
+				ctx, cancel := context.WithCancel(context.Background())
+				var trafficWG sync.WaitGroup
+				for w := range 2 {
+					trafficWG.Add(1)
+					go func(worker int) {
+						defer trafficWG.Done()
+						i := worker
+						for ctx.Err() == nil {
+							subj := subjects[i%len(subjects)]
+							i++
+							_ = localReq.PublishRequest(subj, "_INBOX.discard", []byte("req"))
+						}
+					}(w)
+				}
+
+				for _, sub := range oldSubs {
+					switch mode {
+					case "drain_then_close":
+						_ = sub.Drain()
+					case "autounsub_then_close":
+						_ = sub.AutoUnsubscribe(1)
+					default:
+						_ = sub.Unsubscribe()
+					}
+				}
+				old.Close()
+
+				cancel()
+				trafficWG.Wait()
+
+				checkFor(t, 2*time.Second, 2*time.Millisecond, func() error {
+					if c := s1.getClient(oldCID); c != nil {
+						c.sendRTTPing()
+						return fmt.Errorf("client %d still registered", oldCID)
+					}
+					return nil
+				})
+
+				acc := s1.globalAccount()
+				for _, subj := range subjects {
+					msg, err := peerReq.Request(subj, nil, time.Second)
+					require_NoError(t, err)
+					require_Equal(t, string(msg.Data), "survivor")
+
+					msg, err = leafReq.Request(subj, nil, time.Second)
+					require_NoError(t, err)
+					require_Equal(t, string(msg.Data), "survivor")
+
+					acc.mu.RLock()
+					n := acc.rm[keyRoutedSub+" "+subj+" q"]
+					acc.mu.RUnlock()
+					require_Equal(t, n, int64(1))
+				}
+
+				stay.Close()
+			}
+		})
+	}
+}
