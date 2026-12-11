@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"iter"
 	"math"
 	"math/rand/v2"
 	"net/http"
@@ -429,9 +430,30 @@ type exportMap struct {
 // importMap tracks the imported streams and services.
 // For services we will also track the response mappings as well.
 type importMap struct {
-	streams  []*streamImport
+	streams []*streamImport
+	// Stream imports that claims updates are still building, so export changes reach them too.
+	building []*[]*streamImport
 	services map[string][]*serviceImport
 	rrMap    map[string]respEntries
+}
+
+// allStreamImports iterates over the current stream imports and those still being built.
+// Lock should be held.
+func (a *Account) allStreamImports() iter.Seq[*streamImport] {
+	return func(yield func(*streamImport) bool) {
+		for _, si := range a.imports.streams {
+			if !yield(si) {
+				return
+			}
+		}
+		for _, b := range a.imports.building {
+			for _, si := range *b {
+				if !yield(si) {
+					return
+				}
+			}
+		}
+	}
 }
 
 // addRespEntry records an outstanding response entry under reply.
@@ -3132,12 +3154,12 @@ func (a *Account) getWildcardServiceExport(from string) *serviceExport {
 // These are import stream specific versions for when an activation expires.
 func (a *Account) streamActivationExpired(exportAcc *Account, subject string) {
 	a.mu.RLock()
-	if a.expired.Load() || a.imports.streams == nil {
+	if a.expired.Load() {
 		a.mu.RUnlock()
 		return
 	}
 	var candidates []*streamImport
-	for _, im := range a.imports.streams {
+	for im := range a.allStreamImports() {
 		if im.acc == exportAcc && !im.invalid && (im.from == subject || subjectIsSubsetMatch(im.from, subject)) {
 			candidates = append(candidates, im)
 		}
@@ -3981,6 +4003,9 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 	var incompleteImports []*jwt.Import
 	// Built apart from the current stream imports, which stay in use until this update replaces them.
 	var streams []*streamImport
+	a.mu.Lock()
+	a.imports.building = append(a.imports.building, &streams)
+	a.mu.Unlock()
 	for _, i := range ac.Imports {
 		acc, err := s.lookupAccount(i.Account)
 		if acc == nil || err != nil {
@@ -4033,6 +4058,7 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 
 	// Compare against the list this update replaces, an overlapping update may have swapped in its own.
 	a.mu.Lock()
+	a.imports.building = slices.DeleteFunc(a.imports.building, func(b *[]*streamImport) bool { return b == &streams })
 	old.imports.streams = a.imports.streams
 	a.imports.streams = streams
 	a.mu.Unlock()
@@ -4060,7 +4086,7 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 				return true
 			}
 			acc.mu.Lock()
-			for _, im := range acc.imports.streams {
+			for im := range acc.allStreamImports() {
 				if im != nil && im.acc.Name == a.Name {
 					// Check for if we are still authorized for an import.
 					im.invalid = !a.checkStreamImportAuthorized(acc, im.from, im.claim)

@@ -864,7 +864,7 @@ func (s *Server) revalidateAllCrossAccountImports() {
 	s.accounts.Range(func(_, v any) bool {
 		acc := v.(*Account)
 		acc.mu.RLock()
-		for _, im := range acc.imports.streams {
+		for im := range acc.allStreamImports() {
 			if im != nil && im.acc != nil && im.acc != acc {
 				exporters[im.acc] = struct{}{}
 			}
@@ -893,7 +893,7 @@ func (s *Server) revalidateAllCrossAccountImports() {
 				return true
 			}
 			acc.mu.Lock()
-			for _, im := range acc.imports.streams {
+			for im := range acc.allStreamImports() {
 				if im != nil && im.acc == expAcc {
 					var valid bool
 					if !expAllowed {
