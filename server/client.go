@@ -3600,6 +3600,9 @@ func (c *client) unsubscribe(acc *Account, sub *subscription, force, remove bool
 		updateRoute = !isSpokeLeaf && (c.kind == CLIENT || c.kind == SYSTEM || c.kind == LEAF || c.kind == JETSTREAM) && c.srv != nil
 	}
 	sub.close()
+	for _, nsub := range shadowSubs {
+		nsub.close()
+	}
 	c.mu.Unlock()
 
 	// Process shadow subs if we have them.
