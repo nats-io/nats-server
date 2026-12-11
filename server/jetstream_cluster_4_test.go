@@ -13520,3 +13520,84 @@ func TestJetStreamClusterConsumerAssignmentNormalizedOnApply(t *testing.T) {
 		return nil
 	})
 }
+
+func TestJetStreamClusterSealedWorkQueueAndInterestRetention(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	for _, test := range []struct {
+		name      string
+		retention nats.RetentionPolicy
+	}{
+		{"WorkQueue", nats.WorkQueuePolicy},
+		{"Interest", nats.InterestPolicy},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			sname := "S_" + test.name
+			subj := "a." + test.name
+			cfg := &nats.StreamConfig{
+				Name:      sname,
+				Subjects:  []string{subj},
+				Storage:   nats.FileStorage,
+				Retention: test.retention,
+				Replicas:  3,
+			}
+			_, err := js.AddStream(cfg)
+			require_NoError(t, err)
+
+			_, err = js.AddConsumer(sname, &nats.ConsumerConfig{
+				Durable:   "c0",
+				AckPolicy: nats.AckExplicitPolicy,
+				Replicas:  3,
+			})
+			require_NoError(t, err)
+
+			_, err = js.Publish(subj, []byte("m1"))
+			require_NoError(t, err)
+			_, err = js.Publish(subj, []byte("m2"))
+			require_NoError(t, err)
+
+			cfg.Sealed = true
+			si, err := js.UpdateStream(cfg)
+			require_NoError(t, err)
+			require_True(t, si.Config.Sealed)
+
+			sub, err := js.PullSubscribe(subj, "c0", nats.Bind(sname, "c0"))
+			require_NoError(t, err)
+			msgs, err := sub.Fetch(1)
+			require_NoError(t, err)
+			require_Len(t, len(msgs), 1)
+			require_NoError(t, msgs[0].AckSync())
+
+			ci, err := js.ConsumerInfo(sname, "c0")
+			require_NoError(t, err)
+			require_Equal(t, ci.AckFloor.Stream, 1)
+
+			// Trigger interest state checks across all servers and ensure all replicas keep both messages.
+			for _, srv := range c.servers {
+				mset, err := srv.GlobalAccount().lookupStream(sname)
+				require_NoError(t, err)
+				mset.checkInterestState()
+			}
+
+			if test.retention == nats.InterestPolicy {
+				require_NoError(t, js.DeleteConsumer(sname, "c0"))
+			}
+
+			for _, srv := range c.servers {
+				mset, err := srv.GlobalAccount().lookupStream(sname)
+				require_NoError(t, err)
+				state := mset.state()
+				require_Equal(t, state.Msgs, 2)
+				require_Equal(t, state.FirstSeq, 1)
+			}
+
+			rm, err := js.GetMsg(sname, 1)
+			require_NoError(t, err)
+			require_Equal(t, string(rm.Data), "m1")
+		})
+	}
+}

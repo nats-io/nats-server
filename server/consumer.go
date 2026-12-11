@@ -7118,7 +7118,11 @@ func (o *consumer) cleanupNoInterestMessages(mset *stream, ignoreInterest bool) 
 	}
 
 	var rmseqs []uint64
-	mset.mu.RLock()
+	mset.mu.Lock()
+	if mset.closed.Load() || mset.cfg.Sealed {
+		mset.mu.Unlock()
+		return
+	}
 
 	// If over this amount of messages to check, optimistically call to checkInterestState().
 	// It will not always do the right thing in removing messages that lost interest, but ensures
@@ -7129,8 +7133,6 @@ func (o *consumer) cleanupNoInterestMessages(mset *stream, ignoreInterest bool) 
 
 	// Check if we would be spending too much time here and defer to separate go routine.
 	if len(mset.consumers) == 0 {
-		mset.mu.RUnlock()
-		mset.mu.Lock()
 		defer mset.mu.Unlock()
 		mset.store.Purge()
 		var state StreamState
@@ -7140,24 +7142,22 @@ func (o *consumer) cleanupNoInterestMessages(mset *stream, ignoreInterest bool) 
 		mset.clearAllPreAcksBelowFloor(state.FirstSeq)
 		return
 	} else if stop-start > bailThresh {
-		mset.mu.RUnlock()
+		mset.mu.Unlock()
 		go mset.checkInterestState()
 		return
 	}
 
-	mset.mu.RUnlock()
-	mset.mu.Lock()
 	for seq := start; seq <= stop; seq++ {
 		if mset.noInterest(seq, co) {
 			rmseqs = append(rmseqs, seq)
 		}
 	}
-	mset.mu.Unlock()
 
-	// These can be removed.
+	// Hold mset.mu while removing so a concurrent seal cannot commit before removals finish.
 	for _, seq := range rmseqs {
 		mset.store.RemoveMsg(seq)
 	}
+	mset.mu.Unlock()
 }
 
 // Check that we do not form a cycle by delivering to a delivery subject

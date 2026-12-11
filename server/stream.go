@@ -3041,7 +3041,7 @@ func (mset *stream) updateWithAdvisory(config *StreamConfig, sendAdvisory bool, 
 		var ss StreamState
 		mset.store.FastState(&ss)
 		// Switching to Interest without any consumers drops all messages.
-		if cfg.Retention == InterestPolicy && len(toUpdate) == 0 && ss.Msgs > 0 {
+		if !cfg.Sealed && cfg.Retention == InterestPolicy && len(toUpdate) == 0 && ss.Msgs > 0 {
 			mset.store.Compact(ss.LastSeq + 1)
 		}
 		mset.mu.Unlock()
@@ -3049,7 +3049,7 @@ func (mset *stream) updateWithAdvisory(config *StreamConfig, sendAdvisory bool, 
 			c.mu.Lock()
 			c.retention = cfg.Retention
 			c.mu.Unlock()
-			if c.retention == InterestPolicy {
+			if !cfg.Sealed && c.retention == InterestPolicy {
 				// If we're switching to interest, force a check of the
 				// interest of existing stream messages.
 				c.checkStateForInterestStream(&ss)
@@ -9069,8 +9069,8 @@ var (
 // that have been acked are processed and removed.
 // This will check the ack floors of all consumers, and adjust our first sequence accordingly.
 func (mset *stream) checkInterestState() {
-	if mset == nil || !mset.isInterestRetention() {
-		// If we are limits based nothing to do.
+	if mset == nil || mset.isSealed() || !mset.isInterestRetention() {
+		// If we are sealed or limits based nothing to do.
 		return
 	}
 
@@ -9092,21 +9092,26 @@ func (mset *stream) checkInterestState() {
 		asflr = min(asflr, chkflr)
 	}
 
-	mset.cfgMu.RLock()
-	rp := mset.cfg.Retention
-	mset.cfgMu.RUnlock()
+	mset.mu.Lock()
 	// Remove as many messages from the "head" of the stream if there's no interest anymore.
 	// Only compact up to the current stream state, consumers may be ahead while replaying.
 	// A check floor of 0 means a consumer has not completed a check yet, and Compact(0) purges.
-	if rp == InterestPolicy && asflr != math.MaxUint64 && asflr > 0 {
+	if !mset.closed.Load() && !mset.cfg.Sealed && mset.cfg.Retention == InterestPolicy && asflr != math.MaxUint64 && asflr > 0 {
 		mset.store.Compact(min(asflr, ss.LastSeq+1))
 	}
+	mset.mu.Unlock()
 }
 
 func (mset *stream) isInterestRetention() bool {
 	mset.mu.RLock()
 	defer mset.mu.RUnlock()
 	return mset.cfg.Retention != LimitsPolicy
+}
+
+func (mset *stream) isSealed() bool {
+	mset.cfgMu.RLock()
+	defer mset.cfgMu.RUnlock()
+	return mset.cfg.Sealed
 }
 
 // NumConsumers reports on number of active consumers for this stream.
@@ -9430,7 +9435,7 @@ func (mset *stream) ackMsg(o *consumer, seq uint64) bool {
 
 	// Don't make this RLock(). We need to have only 1 running at a time to gauge interest across all consumers.
 	mset.mu.Lock()
-	if mset.closed.Load() || mset.cfg.Retention == LimitsPolicy {
+	if mset.closed.Load() || mset.cfg.Sealed || mset.cfg.Retention == LimitsPolicy {
 		mset.mu.Unlock()
 		return false
 	}
@@ -9467,12 +9472,12 @@ func (mset *stream) ackMsg(o *consumer, seq uint64) bool {
 	}
 
 	if !mset.isClustered() {
-		mset.mu.Unlock()
-		// If we are here we should attempt to remove.
+		// Hold mset.mu across RemoveMsg so a concurrent seal cannot commit in between.
 		if _, err := store.RemoveMsg(seq); err == ErrStoreEOF {
 			// This should not happen, but being pedantic.
-			mset.registerPreAckLock(o, seq)
+			mset.registerPreAck(o, seq)
 		}
+		mset.mu.Unlock()
 		return true
 	}
 
@@ -9488,14 +9493,13 @@ func (mset *stream) ackMsg(o *consumer, seq uint64) bool {
 		// or not store some initial set of messages that gained new interest. To get the stream back in sync,
 		// we allow moving the first sequence up.
 		// TODO(mvv): later on only the stream leader should determine "no interest"
-		interestRaiseFirst := mset.cfg.Retention == InterestPolicy && seq == state.FirstSeq
-		mset.mu.Unlock()
-		if interestRaiseFirst {
+		if mset.cfg.Retention == InterestPolicy && seq == state.FirstSeq {
 			if _, err := store.RemoveMsg(seq); err == ErrStoreEOF {
 				// This should not happen, but being pedantic.
-				mset.registerPreAckLock(o, seq)
+				mset.registerPreAck(o, seq)
 			}
 		}
+		mset.mu.Unlock()
 		// Must still mark as removal if follower. If we become leader later, we must be able to retry the proposal.
 		return true
 	}

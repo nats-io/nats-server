@@ -29959,3 +29959,241 @@ func TestJetStreamDirectGetGenHeader(t *testing.T) {
 		require_Equal(t, string(hdr), string(orig))
 	}
 }
+
+func TestJetStreamSealedWorkQueueAndInterestRetention(t *testing.T) {
+	for _, stype := range []nats.StorageType{nats.FileStorage, nats.MemoryStorage} {
+		t.Run(stype.String(), func(t *testing.T) {
+			t.Run("WorkQueue", func(t *testing.T) {
+				s := RunBasicJetStreamServer(t)
+				defer s.Shutdown()
+
+				nc, js := jsClientConnect(t, s)
+				defer nc.Close()
+
+				cfg := &nats.StreamConfig{
+					Name:      "S0",
+					Subjects:  []string{"a.>"},
+					Storage:   stype,
+					Retention: nats.WorkQueuePolicy,
+				}
+				_, err := js.AddStream(cfg)
+				require_NoError(t, err)
+
+				_, err = js.AddConsumer("S0", &nats.ConsumerConfig{
+					Durable:   "c0",
+					AckPolicy: nats.AckExplicitPolicy,
+				})
+				require_NoError(t, err)
+
+				_, err = js.Publish("a.x", []byte("m1"))
+				require_NoError(t, err)
+				_, err = js.Publish("a.x", []byte("m2"))
+				require_NoError(t, err)
+
+				cfg.Sealed = true
+				si, err := js.UpdateStream(cfg)
+				require_NoError(t, err)
+				require_True(t, si.Config.Sealed)
+				require_Equal(t, si.State.Msgs, 2)
+				require_Equal(t, si.State.FirstSeq, 1)
+
+				sub, err := js.PullSubscribe("a.>", "c0", nats.Bind("S0", "c0"))
+				require_NoError(t, err)
+				msgs, err := sub.Fetch(1)
+				require_NoError(t, err)
+				require_Len(t, len(msgs), 1)
+				require_Equal(t, string(msgs[0].Data), "m1")
+				require_NoError(t, msgs[0].AckSync())
+
+				// Consumer ack floor advances, while the sealed stream retains both messages.
+				ci, err := js.ConsumerInfo("S0", "c0")
+				require_NoError(t, err)
+				require_Equal(t, ci.AckFloor.Stream, 1)
+				require_Equal(t, ci.NumPending, 1)
+
+				si, err = js.StreamInfo("S0")
+				require_NoError(t, err)
+				require_Equal(t, si.State.Msgs, 2)
+				require_Equal(t, si.State.FirstSeq, 1)
+
+				rm, err := js.GetMsg("S0", 1)
+				require_NoError(t, err)
+				require_Equal(t, string(rm.Data), "m1")
+
+				// A periodic interest check or server restart must also keep the sealed messages.
+				mset, err := s.GlobalAccount().lookupStream("S0")
+				require_NoError(t, err)
+				mset.checkInterestState()
+
+				if stype == nats.FileStorage {
+					sd := s.JetStreamConfig().StoreDir
+					nc.Close()
+					s.Shutdown()
+					s = RunJetStreamServerOnPort(-1, sd)
+					defer s.Shutdown()
+					nc, js = jsClientConnect(t, s)
+					defer nc.Close()
+				}
+
+				si, err = js.StreamInfo("S0")
+				require_NoError(t, err)
+				require_Equal(t, si.State.Msgs, 2)
+				require_Equal(t, si.State.FirstSeq, 1)
+
+				rm, err = js.GetMsg("S0", 1)
+				require_NoError(t, err)
+				require_Equal(t, string(rm.Data), "m1")
+			})
+
+			t.Run("Interest", func(t *testing.T) {
+				s := RunBasicJetStreamServer(t)
+				defer s.Shutdown()
+
+				nc, js := jsClientConnect(t, s)
+				defer nc.Close()
+
+				cfg := &nats.StreamConfig{
+					Name:      "SI",
+					Subjects:  []string{"a.>"},
+					Storage:   stype,
+					Retention: nats.InterestPolicy,
+				}
+				_, err := js.AddStream(cfg)
+				require_NoError(t, err)
+
+				_, err = js.AddConsumer("SI", &nats.ConsumerConfig{
+					Durable:   "c0",
+					AckPolicy: nats.AckExplicitPolicy,
+				})
+				require_NoError(t, err)
+
+				_, err = js.Publish("a.x", []byte("m1"))
+				require_NoError(t, err)
+				_, err = js.Publish("a.x", []byte("m2"))
+				require_NoError(t, err)
+
+				cfg.Sealed = true
+				_, err = js.UpdateStream(cfg)
+				require_NoError(t, err)
+
+				sub, err := js.PullSubscribe("a.>", "c0", nats.Bind("SI", "c0"))
+				require_NoError(t, err)
+				msgs, err := sub.Fetch(1)
+				require_NoError(t, err)
+				require_Len(t, len(msgs), 1)
+				require_NoError(t, msgs[0].AckSync())
+
+				mset, err := s.GlobalAccount().lookupStream("SI")
+				require_NoError(t, err)
+				mset.checkInterestState()
+
+				// Deleting the last consumer on a sealed interest stream must not purge messages either.
+				require_NoError(t, js.DeleteConsumer("SI", "c0"))
+
+				si, err := js.StreamInfo("SI")
+				require_NoError(t, err)
+				require_Equal(t, si.State.Msgs, 2)
+				require_Equal(t, si.State.FirstSeq, 1)
+
+				rm, err := js.GetMsg("SI", 1)
+				require_NoError(t, err)
+				require_Equal(t, string(rm.Data), "m1")
+
+				// Switching a sealed Limits stream to Interest retention must not drop messages either.
+				lcfg := &nats.StreamConfig{
+					Name:      "SL",
+					Subjects:  []string{"b.>"},
+					Storage:   stype,
+					Retention: nats.LimitsPolicy,
+				}
+				_, err = js.AddStream(lcfg)
+				require_NoError(t, err)
+				_, err = js.Publish("b.x", []byte("m1"))
+				require_NoError(t, err)
+				lcfg.Sealed = true
+				si, err = js.UpdateStream(lcfg)
+				require_NoError(t, err)
+				ncfg := si.Config
+				ncfg.Retention = nats.InterestPolicy
+				si, err = js.UpdateStream(&ncfg)
+				require_NoError(t, err)
+				require_Equal(t, si.State.Msgs, 1)
+			})
+		})
+	}
+}
+
+func TestJetStreamSealedConcurrentAckCleanupAndSeal(t *testing.T) {
+	for _, rp := range []nats.RetentionPolicy{nats.WorkQueuePolicy, nats.InterestPolicy} {
+		t.Run(rp.String(), func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+
+			nc, js := jsClientConnect(t, s)
+			defer nc.Close()
+
+			cfg := &nats.StreamConfig{
+				Name:      "S_RACE",
+				Subjects:  []string{"r.>"},
+				Storage:   nats.MemoryStorage,
+				Retention: rp,
+			}
+			_, err := js.AddStream(cfg)
+			require_NoError(t, err)
+
+			_, err = js.AddConsumer("S_RACE", &nats.ConsumerConfig{
+				Durable:   "c0",
+				AckPolicy: nats.AckExplicitPolicy,
+			})
+			require_NoError(t, err)
+
+			const total = 25
+			for i := 0; i < total; i++ {
+				_, err = js.Publish("r.x", []byte("m"))
+				require_NoError(t, err)
+			}
+
+			sub, err := js.PullSubscribe("r.>", "c0", nats.Bind("S_RACE", "c0"))
+			require_NoError(t, err)
+			msgs, err := sub.Fetch(total)
+			require_NoError(t, err)
+			require_Len(t, len(msgs), total)
+
+			mset, err := s.GlobalAccount().lookupStream("S_RACE")
+			require_NoError(t, err)
+
+			var wg sync.WaitGroup
+			wg.Add(3)
+			go func() {
+				defer wg.Done()
+				for _, m := range msgs {
+					_ = m.AckSync()
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				for i := 0; i < 10; i++ {
+					mset.checkInterestState()
+				}
+			}()
+			var msgsAtSeal uint64
+			go func() {
+				defer wg.Done()
+				time.Sleep(time.Millisecond)
+				cfg.Sealed = true
+				si, uerr := js.UpdateStream(cfg)
+				require_NoError(t, uerr)
+				msgsAtSeal = si.State.Msgs
+			}()
+			wg.Wait()
+
+			_ = js.DeleteConsumer("S_RACE", "c0")
+			mset.checkInterestState()
+
+			si, err := js.StreamInfo("S_RACE")
+			require_NoError(t, err)
+			require_True(t, si.Config.Sealed)
+			require_Equal(t, si.State.Msgs, msgsAtSeal)
+		})
+	}
+}
