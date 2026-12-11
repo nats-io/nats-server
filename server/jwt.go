@@ -58,9 +58,10 @@ var supportedAlgorithms = []supportedAlgorithm{
 	{jwtAlg: jwt.AlgorithmNkeyOld, nkeyAlg: nkeys.AlgEd25519},
 }
 
+// lookupSupportedAlgorithm matches like the jwt library, ML-DSA names are case-sensitive.
 func lookupSupportedAlgorithm(alg string) (supportedAlgorithm, bool) {
 	for _, sa := range supportedAlgorithms {
-		if strings.EqualFold(sa.jwtAlg, alg) {
+		if sa.jwtAlg == alg || (!sa.nkeyAlg.IsPostQuantum() && strings.EqualFold(sa.jwtAlg, alg)) {
 			return sa, true
 		}
 	}

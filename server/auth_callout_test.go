@@ -5308,7 +5308,6 @@ func TestAuthCalloutPQDualXKeyAndCutover(t *testing.T) {
 	// Auth service users: one classical Ed25519 + one PQ ML-DSA-44.
 	svcEd, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	svcEdPub, _ := svcEd.PublicKey()
-	svcEdSeed, _ := svcEd.Seed()
 	svcPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
 	svcPQPub, _ := svcPQ.PublicKey()
 	svcPQID, _ := svcPQ.ID()
@@ -5370,7 +5369,6 @@ func TestAuthCalloutPQDualXKeyAndCutover(t *testing.T) {
 	require_NoError(t, err)
 	svcCredsFile := filepath.Join(t.TempDir(), "svc.creds")
 	require_NoError(t, os.WriteFile(svcCredsFile, svcCreds, 0600))
-	_ = svcEdSeed
 
 	ncSvc, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, svcCredsFile))
 	require_NoError(t, err)
@@ -5557,18 +5555,21 @@ func TestAuthCalloutNegativeSignerChecks(t *testing.T) {
 	// Operator-mode negative checks for both classical Ed25519 and PQ ML-DSA-44,
 	// covering plaintext and encrypted responses:
 	// 1. Scoped signing key rejected
-	// 2. Account identity key rejected under operator StrictSigningKeyUsage
+	// 2. Account identity key rejected under operator or account StrictSigningKeyUsage
 	// 3. Unknown signing key rejected (including when encrypted)
 	for _, alg := range []struct {
-		name      string
-		alg       nkeys.Alg
-		xkeyAlg   nkeys.Alg
-		encrypted bool
+		name          string
+		alg           nkeys.Alg
+		xkeyAlg       nkeys.Alg
+		encrypted     bool
+		accountStrict bool
 	}{
-		{"ed25519_plain", nkeys.AlgEd25519, nkeys.AlgX25519, false},
-		{"ed25519_encrypted", nkeys.AlgEd25519, nkeys.AlgX25519, true},
-		{"mldsa44_plain", nkeys.AlgMLDSA44, nkeys.AlgXWingMLDSA44, false},
-		{"mldsa44_encrypted", nkeys.AlgMLDSA44, nkeys.AlgXWingMLDSA44, true},
+		{"ed25519_plain", nkeys.AlgEd25519, nkeys.AlgX25519, false, false},
+		{"ed25519_encrypted", nkeys.AlgEd25519, nkeys.AlgX25519, true, false},
+		{"mldsa44_plain", nkeys.AlgMLDSA44, nkeys.AlgXWingMLDSA44, false, false},
+		{"mldsa44_encrypted", nkeys.AlgMLDSA44, nkeys.AlgXWingMLDSA44, true, false},
+		{"ed25519_plain_account_strict", nkeys.AlgEd25519, nkeys.AlgX25519, false, true},
+		{"mldsa44_encrypted_account_strict", nkeys.AlgMLDSA44, nkeys.AlgXWingMLDSA44, true, true},
 	} {
 		t.Run(alg.name, func(t *testing.T) {
 			if alg.encrypted && fips140.Enabled() {
@@ -5589,7 +5590,7 @@ func TestAuthCalloutNegativeSignerChecks(t *testing.T) {
 			oc := jwt.NewOperatorClaims(opPub)
 			oc.Name = "OP-STRICT"
 			oc.SystemAccount = sysID
-			oc.StrictSigningKeyUsage = true
+			oc.StrictSigningKeyUsage = !alg.accountStrict
 			oc.SigningKeys.Add(opSKPub)
 			_, err = oc.Encode(opKP)
 			require_NoError(t, err)
@@ -5639,6 +5640,7 @@ func TestAuthCalloutNegativeSignerChecks(t *testing.T) {
 			ac.Authorization.AuthUsers.Add(svcUserID)
 			ac.Authorization.AllowedAccounts.Add(accID)
 			ac.Authorization.XKey = xpub
+			ac.StrictSigningKeyUsage = alg.accountStrict
 			acJWT, err := ac.Encode(opSK)
 			require_NoError(t, err)
 
@@ -5745,38 +5747,39 @@ func TestAuthCalloutNegativeSignerChecks(t *testing.T) {
 			require_NoError(t, err)
 			ncOK.Close()
 
-			// Case 1: scoped signing key rejected.
-			mu.Lock()
-			respSigner = scopedSK
-			respIssAcc = accID
-			mu.Unlock()
-			ncBad, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
-			if ncBad != nil {
-				ncBad.Close()
+			logger := &captureWarnLogger{warn: make(chan string, 100)}
+			s.SetLogger(logger, false, false)
+			requireRejected := func(signer nkeys.KeyPair, issAcc string) {
+				t.Helper()
+				mu.Lock()
+				respSigner = signer
+				respIssAcc = issAcc
+				mu.Unlock()
+				ncBad, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+				if ncBad != nil {
+					ncBad.Close()
+				}
+				require_Error(t, err)
+				for {
+					select {
+					case w := <-logger.warn:
+						if w == "Auth callout signing key is unknown" {
+							return
+						}
+					case <-time.After(time.Second):
+						t.Fatal("Expected the auth callout signing key to be rejected as unknown")
+					}
+				}
 			}
-			require_Error(t, err)
 
-			// Case 2: account identity key rejected under operator StrictSigningKeyUsage.
-			mu.Lock()
-			respSigner = accKP
-			respIssAcc = ""
-			mu.Unlock()
-			ncBad, err = nats.Connect(s.ClientURL(), nats.NoReconnect())
-			if ncBad != nil {
-				ncBad.Close()
-			}
-			require_Error(t, err)
+			// Case 1: scoped signing key rejected.
+			requireRejected(scopedSK, accID)
+
+			// Case 2: account identity key rejected under operator or account StrictSigningKeyUsage.
+			requireRejected(accKP, "")
 
 			// Case 3: unknown key rejected (even when encrypted).
-			mu.Lock()
-			respSigner = unknownKP
-			respIssAcc = accID
-			mu.Unlock()
-			ncBad, err = nats.Connect(s.ClientURL(), nats.NoReconnect())
-			if ncBad != nil {
-				ncBad.Close()
-			}
-			require_Error(t, err)
+			requireRejected(unknownKP, accID)
 		})
 	}
 
@@ -6035,6 +6038,180 @@ func TestAuthCalloutAltServerIDSystemRequests(t *testing.T) {
 	}
 }
 
+func TestAuthCalloutAltServerIDSystemRequestsPQIssuerConfigMode(t *testing.T) {
+	// Classical server, ML-DSA-44 config-mode issuer: the request is signed with the server's PQ alt key.
+	issuerKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	issuerPub, _ := issuerKP.PublicKey()
+
+	conf := createConfFile(t, fmt.Appendf(nil, `
+		port: -1
+		system_account: SYS
+		accounts {
+			AUTH: { users: [{user: auth, password: pwd}] }
+			SYS: { users: [{user: sys, password: pwd}] }
+		}
+		authorization {
+			auth_callout {
+				issuer: %s
+				auth_users: [auth, sys]
+				account: AUTH
+			}
+		}
+	`, issuerPub))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+	require_False(t, nkeys.Algorithm(s.ID()).IsPostQuantum())
+
+	authNC, err := nats.Connect(s.ClientURL(), nats.UserInfo("auth", "pwd"))
+	require_NoError(t, err)
+	defer authNC.Close()
+
+	var mu sync.Mutex
+	var altServerID string
+	var clientCID uint64
+	_, err = authNC.Subscribe(AuthCalloutSubject, func(m *nats.Msg) {
+		req, err := jwt.DecodeAuthorizationRequestClaims(string(m.Data))
+		if err != nil {
+			return
+		}
+		mu.Lock()
+		altServerID = req.Server.ID
+		clientCID = req.ClientInformation.ID
+		mu.Unlock()
+		uc := jwt.NewUserClaims(req.UserNkey)
+		uc.Audience = "AUTH"
+		uJWT, err := uc.Encode(issuerKP)
+		if err != nil {
+			return
+		}
+		rc := jwt.NewAuthorizationResponseClaims(req.UserNkey)
+		rc.Audience = req.Server.ID
+		rc.Jwt = uJWT
+		rJWT, err := rc.Encode(issuerKP)
+		if err != nil {
+			return
+		}
+		_ = m.Respond([]byte(rJWT))
+	})
+	require_NoError(t, err)
+	require_NoError(t, authNC.Flush())
+
+	closedCh := make(chan struct{}, 1)
+	clientNC, err := nats.Connect(s.ClientURL(), nats.UserInfo("user", "pwd"), nats.NoReconnect(), nats.ClosedHandler(func(_ *nats.Conn) {
+		select {
+		case closedCh <- struct{}{}:
+		default:
+		}
+	}))
+	require_NoError(t, err)
+	defer clientNC.Close()
+
+	mu.Lock()
+	gotAltID, gotCID := altServerID, clientCID
+	mu.Unlock()
+	require_NotEqual(t, gotAltID, s.ID())
+	require_Equal(t, nkeys.Algorithm(gotAltID), nkeys.AlgMLDSA44)
+	require_True(t, gotCID > 0)
+
+	sysNC, err := nats.Connect(s.ClientURL(), nats.UserInfo("sys", "pwd"))
+	require_NoError(t, err)
+	defer sysNC.Close()
+
+	// $SYS.REQ.SERVER.<altID>.IDZ returns this server's canonical ID.
+	resp, err := sysNC.Request(fmt.Sprintf("$SYS.REQ.SERVER.%s.IDZ", gotAltID), nil, 2*time.Second)
+	require_NoError(t, err)
+	var idResp ServerID
+	require_NoError(t, json.Unmarshal(resp.Data, &idResp))
+	require_Equal(t, idResp.ID, s.ID())
+
+	// $SYS.REQ.SERVER.<altID>.VARZ succeeds.
+	resp, err = sysNC.Request(fmt.Sprintf("$SYS.REQ.SERVER.%s.VARZ", gotAltID), nil, 2*time.Second)
+	require_NoError(t, err)
+	require_Contains(t, string(resp.Data), s.ID())
+
+	// $SYS.REQ.SERVER.<altID>.KICK disconnects the callout-authenticated client by CID.
+	kickPayload, err := json.Marshal(&KickClientReq{CID: gotCID})
+	require_NoError(t, err)
+	_, err = sysNC.Request(fmt.Sprintf("$SYS.REQ.SERVER.%s.KICK", gotAltID), kickPayload, 2*time.Second)
+	require_NoError(t, err)
+	select {
+	case <-closedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Expected client to be disconnected via alternate server ID KICK")
+	}
+}
+
+func TestAuthCalloutAltServerIDDroppedWhenPQKeyReplaced(t *testing.T) {
+	tmpl := `
+		port: -1
+		allowed_algorithms: ["ed25519", %q]
+		system_account: SYS
+		accounts {
+			SYS: { users: [{user: sys, password: pwd}] }
+		}
+	`
+	conf := createConfFile(t, fmt.Appendf(nil, tmpl, "ML-DSA-44"))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+	require_False(t, nkeys.Algorithm(s.ID()).IsPostQuantum())
+
+	sysNC, err := nats.Connect(s.ClientURL(), nats.UserInfo("sys", "pwd"))
+	require_NoError(t, err)
+	defer sysNC.Close()
+	idz := func(id string) error {
+		_, err := sysNC.Request(fmt.Sprintf("$SYS.REQ.SERVER.%s.IDZ", id), nil, time.Second)
+		return err
+	}
+
+	_, oldID, err := s.authCalloutSigner(false)
+	require_NoError(t, err)
+	require_Equal(t, nkeys.Algorithm(oldID), nkeys.AlgMLDSA44)
+	require_NoError(t, idz(oldID))
+
+	require_NoError(t, os.WriteFile(conf, fmt.Appendf(nil, tmpl, "ML-DSA-65"), 0600))
+	require_NoError(t, s.Reload())
+	_, newID, err := s.authCalloutSigner(false)
+	require_NoError(t, err)
+	require_Equal(t, nkeys.Algorithm(newID), nkeys.AlgMLDSA65)
+	require_NoError(t, idz(newID))
+	require_Error(t, idz(oldID), nats.ErrNoResponders)
+
+	// A caller that read the replaced key before the reload doesn't subscribe its ID again.
+	s.ensureAltServerIDSubscribed(oldID)
+	require_Error(t, idz(oldID), nats.ErrNoResponders)
+}
+
+func TestAuthCalloutPQServerKeyReplacedKeepsServerID(t *testing.T) {
+	tmpl := `
+		port: -1
+		allowed_algorithms: [%q]
+		system_account: SYS
+		accounts {
+			SYS: { users: [{user: sys, password: pwd}] }
+		}
+	`
+	conf := createConfFile(t, fmt.Appendf(nil, tmpl, "ML-DSA-44"))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+	require_Equal(t, nkeys.Algorithm(s.ID()), nkeys.AlgMLDSA44)
+
+	sysNC, err := nats.Connect(s.ClientURL(), nats.UserInfo("sys", "pwd"))
+	require_NoError(t, err)
+	defer sysNC.Close()
+
+	// The server's own ML-DSA-44 key is replaced as the callout signer, but its ID keeps addressing the server.
+	require_NoError(t, os.WriteFile(conf, fmt.Appendf(nil, tmpl, "ML-DSA-65"), 0600))
+	require_NoError(t, s.Reload())
+	_, newID, err := s.authCalloutSigner(false)
+	require_NoError(t, err)
+	require_Equal(t, nkeys.Algorithm(newID), nkeys.AlgMLDSA65)
+	for _, id := range []string{s.ID(), newID} {
+		_, err = sysNC.Request(fmt.Sprintf("$SYS.REQ.SERVER.%s.IDZ", id), nil, time.Second)
+		require_NoError(t, err)
+	}
+}
+
 func TestAuthCalloutConfigModeIssuerDisallowedByAllowedAlgorithms(t *testing.T) {
 	issuerEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	require_NoError(t, err)
@@ -6097,4 +6274,83 @@ func TestAuthCalloutConfigModeIssuerDisallowedByAllowedAlgorithms(t *testing.T) 
 	err = s.Reload()
 	require_Error(t, err)
 	require_Contains(t, err.Error(), "auth_callout issuer")
+}
+
+func TestAuthCalloutConfigModeXWingXKeyDisallowedByAllowedAlgorithms(t *testing.T) {
+	issuerEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	issuerEdPub, _ := issuerEd.PublicKey()
+	xkp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteCurve, nkeys.AlgXWingMLDSA44)
+	require_NoError(t, err)
+	xpub, _ := xkp.PublicKey()
+
+	newServer := func(algs string) (*Server, error) {
+		t.Helper()
+		conf := createConfFile(t, fmt.Appendf(nil, `
+			port: -1
+			allowed_algorithms: [%s]
+			accounts {
+				AUTH: {
+					users: [{user: auth, password: secret}]
+				}
+			}
+			authorization {
+				auth_callout {
+					issuer: %s
+					xkey: %s
+					auth_users: [auth]
+					account: AUTH
+				}
+			}
+		`, algs, issuerEdPub, xpub))
+		defer removeFile(t, conf)
+		opts, err := ProcessConfigFile(conf)
+		require_NoError(t, err)
+		s, err := NewServer(opts)
+		if s != nil {
+			s.Shutdown()
+		}
+		return s, err
+	}
+
+	_, err = newServer(`"ed25519-nkey"`)
+	require_Error(t, err)
+	require_Contains(t, err.Error(), "auth_callout xkey")
+
+	_, err = newServer(`"ed25519-nkey", "ML-DSA-65"`)
+	require_NoError(t, err)
+}
+
+func TestAuthCalloutAltServerIDInIDZ(t *testing.T) {
+	conf := createConfFile(t, []byte(`
+		port: -1
+		allowed_algorithms: ["ed25519", "ML-DSA-44"]
+		system_account: SYS
+		accounts {
+			SYS: { users: [{user: sys, password: pwd}] }
+		}
+	`))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+	require_False(t, nkeys.Algorithm(s.ID()).IsPostQuantum())
+
+	sysNC, err := nats.Connect(s.ClientURL(), nats.UserInfo("sys", "pwd"))
+	require_NoError(t, err)
+	defer sysNC.Close()
+	idz := func() ServerID {
+		resp, err := sysNC.Request(fmt.Sprintf("$SYS.REQ.SERVER.%s.IDZ", s.ID()), nil, time.Second)
+		require_NoError(t, err)
+		var id ServerID
+		require_NoError(t, json.Unmarshal(resp.Data, &id))
+		return id
+	}
+	require_Len(t, len(idz().AltIDs), 0)
+
+	_, altID, err := s.authCalloutSigner(false)
+	require_NoError(t, err)
+	require_NotEqual(t, altID, s.ID())
+	id := idz()
+	require_Equal(t, id.ID, s.ID())
+	require_Len(t, len(id.AltIDs), 1)
+	require_Equal(t, id.AltIDs[0], altID)
 }

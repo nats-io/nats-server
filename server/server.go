@@ -773,9 +773,8 @@ func NewServer(opts *Options) (*Server, error) {
 	pub, _ := kp.ID()
 
 	// Maintain a classical Ed25519 server keypair strictly for backwards-compatible
-	// auth-callout request signing, and a PQ ML-DSA server keypair so servers that
-	// start classical and SIGHUP-rotate to a PQ operator can immediately sign PQ
-	// auth-callout requests without restarting.
+	// auth-callout request signing, and a PQ ML-DSA server keypair so a classical
+	// server can sign PQ auth-callout requests, e.g. for an ML-DSA config-mode issuer.
 	legacyKP, legacyPub := kp, pub
 	if kp.Algorithm() != nkeys.AlgEd25519 {
 		legacyKP, _ = nkeys.CreatePairWithAlg(nkeys.PrefixByteServer, nkeys.AlgEd25519)
@@ -1988,6 +1987,41 @@ func (s *Server) setAllowedAlgorithmsLocked(algs []string) bool {
 	return expandedEd
 }
 
+// keyAlgorithmsLocked returns the algorithms of the server's own key and the trusted operator keys,
+// named as in allowed_algorithms.
+// Server lock is held on entry.
+func (s *Server) keyAlgorithmsLocked() []string {
+	used := make(map[nkeys.Alg]struct{})
+	if s.kp != nil {
+		used[s.kp.Algorithm()] = struct{}{}
+	}
+	for _, keys := range s.trustedKeyMap {
+		for _, k := range keys {
+			used[nkeys.Algorithm(k.pubKey)] = struct{}{}
+			// A strict operator's identity key isn't in the map, but its accounts still need its algorithm.
+			if k.opSubjAlg != nkeys.AlgUnknown {
+				used[k.opSubjAlg] = struct{}{}
+			}
+		}
+	}
+	algs := make([]string, 0, len(used))
+	for _, sa := range supportedAlgorithms {
+		if _, ok := used[sa.nkeyAlg]; !ok {
+			continue
+		}
+		// A key algorithm leaves used once it's listed,
+		// so it's listed once even when several JWT algorithms share it.
+		delete(used, sa.nkeyAlg)
+		name := sa.jwtAlg
+		// Ed25519 keys are named "ed25519", like the algorithm in allowed_algorithms.
+		if sa.nkeyAlg == nkeys.AlgEd25519 {
+			name = jwt.AlgorithmNkeyOld
+		}
+		algs = append(algs, name)
+	}
+	return algs
+}
+
 func (s *Server) verifyOptions() []jwt.VerifyOption {
 	p := s.allowedPolicy.Load()
 	if p == nil || len(p.algs) == 0 {
@@ -2070,13 +2104,19 @@ func (s *Server) authCalloutSigner(classical bool) (nkeys.KeyPair, string, error
 		if err != nil {
 			return nil, _EMPTY_, err
 		}
+		var replacedPub string
 		s.mu.Lock()
 		if s.pqKP == nil || !s.isKeyAlgorithmAllowed(s.pqKP.Algorithm()) {
+			replacedPub = s.pqPub
 			s.pqKP = newKP
 			s.pqPub = newPub
 		}
 		pqKP, pqPub = s.pqKP, s.pqPub
 		s.mu.Unlock()
+		// The replaced key no longer signs requests, so its ID is no longer addressable either.
+		if replacedPub != _EMPTY_ {
+			s.dropAltServerID(replacedPub)
+		}
 		s.ensureAltServerIDSubscribed(pqPub)
 		return pqKP, pqPub, nil
 	}

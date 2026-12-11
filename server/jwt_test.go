@@ -2593,6 +2593,50 @@ func TestJWTAccountClaimsRefreshOverlapsClaimsUpdate(t *testing.T) {
 	}
 }
 
+func TestJWTSignerRecheckFailsOnAnySignerChange(t *testing.T) {
+	s := opTrustBasicSetup()
+	defer s.Shutdown()
+	buildMemAccResolver(s)
+
+	akp, _ := nkeys.CreateAccount()
+	apub, _ := akp.PublicKey()
+	sk1, _ := nkeys.CreateAccount()
+	sk1Pub, _ := sk1.PublicKey()
+	sk2, _ := nkeys.CreateAccount()
+	sk2Pub, _ := sk2.PublicKey()
+
+	ac := jwt.NewAccountClaims(apub)
+	ac.SigningKeys.Add(sk1Pub)
+	ajwt, err := ac.Encode(oKp)
+	require_NoError(t, err)
+	addAccountToMemResolver(s, apub, ajwt)
+	acc, err := s.LookupAccount(apub)
+	require_NoError(t, err)
+
+	_, ok, gen := acc.hasIssuerWithGen(sk1Pub)
+	require_True(t, ok)
+
+	// A claims update that keeps the signers keeps an in-flight check valid.
+	ac.Name = "renamed"
+	s.UpdateAccountClaims(acc, ac)
+	require_True(t, acc.signersUnchangedSince(gen))
+
+	// Adding a signer fails it, even for a signer that is still valid.
+	ac.SigningKeys.Add(sk2Pub)
+	s.UpdateAccountClaims(acc, ac)
+	_, ok = acc.hasIssuer(sk1Pub)
+	require_True(t, ok)
+	require_False(t, acc.signersUnchangedSince(gen))
+
+	// And so does changing the scope of a signer.
+	_, _, gen = acc.hasIssuerWithGen(sk1Pub)
+	scope := jwt.NewUserScope()
+	scope.Key = sk1Pub
+	ac.SigningKeys.AddScopedSigner(scope)
+	s.UpdateAccountClaims(acc, ac)
+	require_False(t, acc.signersUnchangedSince(gen))
+}
+
 func TestJWTAccountImportSignerRemoved(t *testing.T) {
 	s := opTrustBasicSetup()
 	defer s.Shutdown()
@@ -10466,12 +10510,10 @@ func TestJWTPQCrossAccountActivation(t *testing.T) {
 }
 
 func TestJWTPQ2AccountPrincipalStrictAndLiveEviction(t *testing.T) {
-	now := time.Now().UTC()
 	opEd, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	opEdPub, _ := opEd.PublicKey()
 	opPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	opPQPub, _ := opPQ.PublicKey()
-	opPQID, _ := opPQ.ID()
 
 	oc := jwt.NewOperatorClaims(opPQPub)
 	oc.Name = "OP-PQ2"
@@ -10488,12 +10530,6 @@ func TestJWTPQ2AccountPrincipalStrictAndLiveEviction(t *testing.T) {
 	accSK, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	accSKPub, _ := accSK.PublicKey()
 
-	// Start with classical account JWT signed by opEd.
-	origAC := jwt.NewAccountClaims(accOldPub)
-	origAC.Name = "TENANT"
-	origJWT, err := origAC.Encode(opEd)
-	require_NoError(t, err)
-
 	// Upgrade A_old -> P1 (keeping immutable sub = A_old and retaining A_old in SigningKeys).
 	migratedAC := jwt.NewAccountClaims(accOldPub)
 	migratedAC.Name = "TENANT"
@@ -10501,9 +10537,6 @@ func TestJWTPQ2AccountPrincipalStrictAndLiveEviction(t *testing.T) {
 	migratedAC.SigningKeys.Add(accOldPub, accSKPub)
 	migratedJWT, err := migratedAC.Encode(opPQ)
 	require_NoError(t, err)
-	_ = origJWT
-	_ = opPQID
-	_ = now
 
 	mr := &MemAccResolver{}
 	require_NoError(t, mr.Store(accOldPub, migratedJWT))
@@ -10600,7 +10633,6 @@ func TestJWTPQ2AccountPrincipalStrictAndLiveEviction(t *testing.T) {
 	require_Equal(t, acc.Name, accOldPub)
 	require_Equal(t, acc.principalPublicKey(), accP2Pub)
 	require_True(t, ncSK.IsConnected())
-	_ = strictJWT
 }
 
 func TestJWTPQ2ColdSysBootstrapPolicy(t *testing.T) {
@@ -11026,7 +11058,6 @@ func TestJWTPQ2NonceDomainSeparation(t *testing.T) {
 
 	uKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
 	uPub, _ := uKP.PublicKey()
-	uSeed, _ := uKP.Seed()
 	uc := jwt.NewUserClaims(uPub)
 	uc.ProxyRequired = true
 	uJWT, err := uc.Encode(accKP)
@@ -11127,7 +11158,6 @@ func TestJWTPQ2NonceDomainSeparation(t *testing.T) {
 	sNKLeaf := RunServer(nkLeafOpts)
 	defer sNKLeaf.Shutdown()
 	checkLeafNodeConnectedCount(t, sNK, 1)
-	_ = uSeed
 }
 
 func TestJWTPQOperatorIdentityAndExpiryRenewal(t *testing.T) {
@@ -11325,8 +11355,9 @@ func TestJWTPQExpiredPreloadDoesNotAbortDirResolverStartup(t *testing.T) {
 func TestJWTActivationNegativeSignerChecks(t *testing.T) {
 	// Verify for both classical Ed25519 and PQ ML-DSA-44 exporter accounts:
 	// 1. Activation signed by a scoped signing key is rejected.
-	// 2. Activation signed by the account identity key under operator StrictSigningKeyUsage is rejected.
-	// 3. Activation signed by a valid unscoped signing key succeeds.
+	// 2. Activation signed by the account identity key under operator or account StrictSigningKeyUsage is rejected.
+	// 3. Activation signed by an unknown key is rejected.
+	// 4. Activation signed by a valid unscoped signing key succeeds.
 	for _, tc := range []struct {
 		name string
 		alg  nkeys.Alg
@@ -11342,11 +11373,18 @@ func TestJWTActivationNegativeSignerChecks(t *testing.T) {
 			require_NoError(t, err)
 			opSKPub, _ := opSK.PublicKey()
 
-			oc := jwt.NewOperatorClaims(opPub)
-			oc.Name = "OP-STRICT"
-			oc.StrictSigningKeyUsage = true
-			oc.SigningKeys.Add(opSKPub)
-			_, err = oc.Encode(opKP)
+			newOperator := func(strict bool) *jwt.OperatorClaims {
+				oc := jwt.NewOperatorClaims(opPub)
+				oc.Name = "OP"
+				oc.StrictSigningKeyUsage = strict
+				oc.SigningKeys.Add(opSKPub)
+				_, err := oc.Encode(opKP)
+				require_NoError(t, err)
+				return oc
+			}
+			ocStrict, ocLoose := newOperator(true), newOperator(false)
+
+			unknownKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, tc.alg)
 			require_NoError(t, err)
 
 			expKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, tc.alg)
@@ -11384,6 +11422,9 @@ func TestJWTActivationNegativeSignerChecks(t *testing.T) {
 			})
 			expJWT, err := expAC.Encode(opSK)
 			require_NoError(t, err)
+			expAC.StrictSigningKeyUsage = true
+			expStrictJWT, err := expAC.Encode(opSK)
+			require_NoError(t, err)
 
 			makeActivation := func(signer nkeys.KeyPair, setIssuerAccount bool) string {
 				act := jwt.NewActivationClaims(impID)
@@ -11398,14 +11439,18 @@ func TestJWTActivationNegativeSignerChecks(t *testing.T) {
 			}
 
 			for _, sub := range []struct {
-				name       string
-				signer     nkeys.KeyPair
-				issAccount bool
-				expectOK   bool
+				name          string
+				signer        nkeys.KeyPair
+				issAccount    bool
+				accountStrict bool
+				expectOK      bool
 			}{
-				{"scoped_signer_rejected", expScopedSK, true, false},
-				{"identity_key_under_strict_rejected", expKP, false, false},
-				{"unscoped_signer_accepted", expUnscopedSK, true, true},
+				{"scoped_signer_rejected", expScopedSK, true, false, false},
+				{"identity_key_under_strict_rejected", expKP, false, false, false},
+				{"identity_key_under_account_strict_rejected", expKP, false, true, false},
+				{"unknown_signer_rejected", unknownKP, true, false, false},
+				{"unscoped_signer_accepted", expUnscopedSK, true, false, true},
+				{"unscoped_signer_under_account_strict_accepted", expUnscopedSK, true, true, true},
 			} {
 				t.Run(sub.name, func(t *testing.T) {
 					impAC := jwt.NewAccountClaims(impPub)
@@ -11421,8 +11466,13 @@ func TestJWTActivationNegativeSignerChecks(t *testing.T) {
 					impJWT, ierr := impAC.Encode(opSK)
 					require_NoError(t, ierr)
 
+					// Either the operator or the exporter account is strict.
+					oc, expAccJWT := ocStrict, expJWT
+					if sub.accountStrict {
+						oc, expAccJWT = ocLoose, expStrictJWT
+					}
 					mr := &MemAccResolver{}
-					require_NoError(t, mr.Store(expID, expJWT))
+					require_NoError(t, mr.Store(expID, expAccJWT))
 					require_NoError(t, mr.Store(impID, impJWT))
 
 					opts := DefaultOptions()
@@ -11515,15 +11565,18 @@ func TestJWTAllowedAlgorithmsEd25519ExpandsAndLogs(t *testing.T) {
 	credsFile := filepath.Join(t.TempDir(), "u.creds")
 	require_NoError(t, os.WriteFile(credsFile, creds, 0600))
 
-	conf := createConfFile(t, fmt.Appendf(nil, `
-		port: -1
-		allowed_algorithms: ["ed25519"]
-		operator: %s
-		resolver: MEMORY
-		resolver_preload: {
-			%s: %s
-		}
-	`, opJWT, accPub, acJWT))
+	render := func(algs string) []byte {
+		return fmt.Appendf(nil, `
+			listen: 127.0.0.1:-1
+			allowed_algorithms: [%s]
+			operator: %s
+			resolver: MEMORY
+			resolver_preload: {
+				%s: %s
+			}
+		`, algs, opJWT, accPub, acJWT)
+	}
+	conf := createConfFile(t, render(`"ed25519"`))
 	defer removeFile(t, conf)
 
 	opts, err := ProcessConfigFile(conf)
@@ -11543,6 +11596,40 @@ func TestJWTAllowedAlgorithmsEd25519ExpandsAndLogs(t *testing.T) {
 	nc, err := nats.Connect(s.ClientURL(), nats.UserCredentials(credsFile), nats.NoReconnect())
 	require_NoError(t, err)
 	nc.Close()
+
+	// Reloading to only "ed25519-nkey" closes nothing, and back to "ed25519" expands and logs again.
+	nc, err = nats.Connect(s.ClientURL(), nats.UserCredentials(credsFile), nats.NoReconnect())
+	require_NoError(t, err)
+	defer nc.Close()
+	changeCurrentConfigContentWithNewContent(t, conf, render(`"ed25519-nkey"`))
+	require_NoError(t, s.Reload())
+	logger = &captureAllowedAlgNoticeLogger{}
+	s.SetLogger(logger, false, false)
+	changeCurrentConfigContentWithNewContent(t, conf, render(`"ed25519", "ML-DSA-44"`))
+	require_NoError(t, s.Reload())
+	require_True(t, logger.hasNotice(`Expanded allowed_algorithms "ed25519" to also include "ed25519-nkey"`))
+	require_True(t, nc.IsConnected())
+	require_NoError(t, nc.Flush())
+
+	nc2, err := nats.Connect(s.ClientURL(), nats.UserCredentials(credsFile), nats.NoReconnect())
+	require_NoError(t, err)
+	nc2.Close()
+}
+
+func TestJWTAllowedAlgorithmsMLDSAIsCaseSensitive(t *testing.T) {
+	require_NoError(t, validateAllowedAlgorithms([]string{"ML-DSA-44", "ML-DSA-65", "ML-DSA-87", "ED25519", "Ed25519-NKey"}))
+	for _, alg := range []string{"ml-dsa-44", "Ml-Dsa-65", "ml-dsa-87"} {
+		require_Error(t, validateAllowedAlgorithms([]string{alg}))
+
+		opts := DefaultOptions()
+		opts.AllowedAlgorithms = []string{alg}
+		s, err := NewServer(opts)
+		if s != nil {
+			s.Shutdown()
+		}
+		require_Error(t, err)
+		require_Contains(t, err.Error(), fmt.Sprintf("unsupported algorithm %q", alg))
+	}
 }
 
 func TestJWTSystemAccountRejectsFullPQPublicKey(t *testing.T) {
@@ -11649,15 +11736,19 @@ func TestJWTLegacyClassicalAccountQuirksTolerated(t *testing.T) {
 	skKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	skPub, _ := skKP.PublicKey()
+	scopedKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	scopedPub, _ := scopedKP.PublicKey()
 
 	// Construct a raw legacy v2.8.3-era classical account JWT containing:
 	// - the account's own key in signing_keys
-	// - duplicate signing keys
-	// - an invalid revocation key
+	// - duplicate signing keys, plain and scoped
+	// - an invalid revocation key, in the account and in an export
 	now := time.Now().UTC().Unix()
 	header := base64.RawURLEncoding.EncodeToString([]byte(`{"typ":"JWT","alg":"ed25519-nkey"}`))
-	payloadJSON := fmt.Sprintf(`{"jti":"legacy-test-1","iat":%d,"iss":%q,"name":"LEGACY","sub":%q,"nats":{"type":"account","version":2,"limits":{"conn":-1,"subs":-1,"payload":-1},"signing_keys":[%q,%q,%q],"revocations":{"INVALID_REVOCATION_KEY":%d}}}`,
-		now, opPub, accPub, accPub, skPub, skPub, now)
+	scoped := fmt.Sprintf(`{"kind":"user_scope","key":%q,"role":"r","template":{}}`, scopedPub)
+	payloadJSON := fmt.Sprintf(`{"jti":"legacy-test-1","iat":%d,"iss":%q,"name":"LEGACY","sub":%q,"nats":{"type":"account","version":2,"limits":{"conn":-1,"subs":-1,"payload":-1,"exports":-1},"signing_keys":[%q,%q,%q,%s,%s],"revocations":{"INVALID_REVOCATION_KEY":%d},"exports":[{"name":"svc","subject":"svc","type":"service","revocations":{"INVALID_REVOCATION_KEY":%d}}]}}`,
+		now, opPub, accPub, accPub, skPub, skPub, scoped, scoped, now, now)
 	payload := base64.RawURLEncoding.EncodeToString([]byte(payloadJSON))
 	signingInput := header + "." + payload
 	sig, err := opKP.Sign([]byte(signingInput))
@@ -11689,6 +11780,29 @@ func TestJWTLegacyClassicalAccountQuirksTolerated(t *testing.T) {
 	nc, err := nats.Connect(s.ClientURL(), nats.UserCredentials(credsFile), nats.NoReconnect())
 	require_NoError(t, err)
 	nc.Close()
+
+	// The scoped key listed twice signs users too, and the export is kept.
+	ucScoped := jwt.NewUserClaims(uPub)
+	ucScoped.IssuerAccount = accPub
+	ucScoped.UserPermissionLimits = jwt.UserPermissionLimits{}
+	uScopedJWT, err := ucScoped.Encode(scopedKP)
+	require_NoError(t, err)
+	scopedCreds, err := jwt.FormatUserConfig(uScopedJWT, uSeed)
+	require_NoError(t, err)
+	scopedCredsFile := filepath.Join(t.TempDir(), "legacy-scoped.creds")
+	require_NoError(t, os.WriteFile(scopedCredsFile, scopedCreds, 0600))
+	nc, err = nats.Connect(s.ClientURL(), nats.UserCredentials(scopedCredsFile), nats.NoReconnect())
+	require_NoError(t, err)
+	nc.Close()
+
+	acc, err := s.LookupAccount(accPub)
+	require_NoError(t, err)
+	acc.mu.RLock()
+	_, hasExport := acc.exports.services["svc"]
+	_, scopedOK := acc.hasIssuerNoLock(scopedPub)
+	acc.mu.RUnlock()
+	require_True(t, hasExport)
+	require_True(t, scopedOK)
 }
 
 func TestJWTStrictSigningKeyRejectsSelfListedAccountIdentityKey(t *testing.T) {

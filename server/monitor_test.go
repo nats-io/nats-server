@@ -275,6 +275,165 @@ func TestMonitorVarzSubscriptionsResetProperly(t *testing.T) {
 	}
 }
 
+func TestMonitorVarzAlgorithms(t *testing.T) {
+	// An ML-DSA-44 operator with an Ed25519 signing key.
+	pqOp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	pqOpPub, err := pqOp.PublicKey()
+	require_NoError(t, err)
+	sk, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	skPub, err := sk.PublicKey()
+	require_NoError(t, err)
+	oc := jwt.NewOperatorClaims(pqOpPub)
+	oc.SigningKeys.Add(skPub)
+	pqOpJWT, err := oc.Encode(pqOp)
+	require_NoError(t, err)
+
+	// An Ed25519 operator: a v2 JWT, so its header algorithm is "ed25519-nkey".
+	// The v1 operator JWT in ojwt has the header algorithm "ed25519".
+	edOp, err := nkeys.CreateOperator()
+	require_NoError(t, err)
+	edOpPub, err := edOp.PublicKey()
+	require_NoError(t, err)
+	edOpJWT, err := jwt.NewOperatorClaims(edOpPub).Encode(edOp)
+	require_NoError(t, err)
+
+	// A strict ML-DSA-87 operator with an ML-DSA-44 signing key, listed after an ML-DSA-65 operator.
+	firstOp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA65)
+	require_NoError(t, err)
+	firstOpPub, err := firstOp.PublicKey()
+	require_NoError(t, err)
+	firstOpJWT, err := jwt.NewOperatorClaims(firstOpPub).Encode(firstOp)
+	require_NoError(t, err)
+	strictOp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA87)
+	require_NoError(t, err)
+	strictOpPub, err := strictOp.PublicKey()
+	require_NoError(t, err)
+	strictSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	strictSKPub, err := strictSK.PublicKey()
+	require_NoError(t, err)
+	oc = jwt.NewOperatorClaims(strictOpPub)
+	oc.StrictSigningKeyUsage = true
+	oc.SigningKeys.Add(strictSKPub)
+	strictOpJWT, err := oc.Encode(strictOp)
+	require_NoError(t, err)
+	strictOps := fmt.Sprintf("[%s, %s]", firstOpJWT, strictOpJWT)
+
+	for _, test := range []struct {
+		name     string
+		allowed  string // allowed_algorithms, unset when empty
+		operator string
+		err      string // the error starting the server, when it's rejected
+		// allowed_algorithms is shown as accepted, in the jwt library's spelling, and only when configured:
+		// "ed25519" also accepts v2 JWTs, so it brings "ed25519-nkey".
+		// key_algorithms names an Ed25519 key "ed25519", whichever JWT header algorithm it signs with.
+		wantAllowed, wantKeys string
+	}{
+		{name: "unset", wantKeys: "ed25519"},
+		{name: "ed25519", allowed: `["ed25519"]`, wantAllowed: "ed25519,ed25519-nkey", wantKeys: "ed25519"},
+		{name: "ed25519 in another case", allowed: `["ED25519"]`, wantAllowed: "ed25519,ed25519-nkey", wantKeys: "ed25519"},
+		{name: "ed25519-nkey", allowed: `["ed25519-nkey"]`, wantAllowed: "ed25519-nkey", wantKeys: "ed25519"},
+		{name: "ed25519-nkey in another case", allowed: `["Ed25519-NKEY"]`, wantAllowed: "ed25519-nkey", wantKeys: "ed25519"},
+		{name: "both ed25519 names", allowed: `["ed25519", "ed25519-nkey"]`, wantAllowed: "ed25519,ed25519-nkey", wantKeys: "ed25519"},
+		{name: "ed25519 in two cases", allowed: `["ed25519", "ED25519"]`, wantAllowed: "ed25519,ed25519-nkey", wantKeys: "ed25519"},
+		{name: "ed25519-nkey in two cases", allowed: `["ed25519-nkey", "ED25519-NKEY"]`, wantAllowed: "ed25519-nkey", wantKeys: "ed25519"},
+		{name: "ML-DSA only", allowed: `["ML-DSA-65"]`, wantAllowed: "ML-DSA-65", wantKeys: "ML-DSA-65"},
+		{name: "ML-DSA and ed25519", allowed: `["ML-DSA-87", "ed25519"]`, wantAllowed: "ML-DSA-87,ed25519,ed25519-nkey", wantKeys: "ed25519"},
+		{name: "ML-DSA in another case", allowed: `["ml-dsa-44"]`, err: `unsupported algorithm "ml-dsa-44" in allowed_algorithms`},
+		{name: "ML-DSA operator", operator: pqOpJWT, wantKeys: "ML-DSA-44,ed25519"},
+		// Accounts of a strict operator are only accepted when its identity key's algorithm is allowed.
+		{name: "strict ML-DSA operator", operator: strictOps, wantKeys: "ML-DSA-44,ML-DSA-65,ML-DSA-87"},
+		{name: "ML-DSA operator, ML-DSA and ed25519", allowed: `["ML-DSA-44", "ed25519"]`, operator: pqOpJWT, wantAllowed: "ML-DSA-44,ed25519,ed25519-nkey", wantKeys: "ML-DSA-44,ed25519"},
+		{name: "v2 operator, ed25519", allowed: `["ed25519"]`, operator: edOpJWT, wantAllowed: "ed25519,ed25519-nkey", wantKeys: "ed25519"},
+		{name: "v2 operator, ed25519-nkey", allowed: `["ed25519-nkey"]`, operator: edOpJWT, wantAllowed: "ed25519-nkey", wantKeys: "ed25519"},
+		{name: "v1 operator, ed25519", allowed: `["ed25519"]`, operator: ojwt, wantAllowed: "ed25519,ed25519-nkey", wantKeys: "ed25519"},
+		{name: "v1 operator, ed25519-nkey", allowed: `["ed25519-nkey"]`, operator: ojwt, err: "disallowed JWT algorithm"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			conf := "listen: 127.0.0.1:-1\n"
+			if test.allowed != _EMPTY_ {
+				conf += fmt.Sprintf("allowed_algorithms: %s\n", test.allowed)
+			}
+			if test.operator != _EMPTY_ {
+				conf += fmt.Sprintf("operator: %s\nresolver: MEM\n", test.operator)
+			}
+			opts, err := ProcessConfigFile(createConfFile(t, []byte(conf)))
+			if err == nil {
+				opts.NoLog, opts.NoSigs = true, true
+				var s *Server
+				if s, err = NewServer(opts); err == nil {
+					s.Start()
+					defer s.Shutdown()
+					v, err := s.Varz(nil)
+					require_NoError(t, err)
+					require_Equal(t, strings.Join(v.AllowedAlgorithms, ","), test.wantAllowed)
+					require_Equal(t, strings.Join(v.KeyAlgorithms, ","), test.wantKeys)
+				}
+			}
+			if test.err == _EMPTY_ {
+				require_NoError(t, err)
+			} else {
+				require_Error(t, err)
+				require_Contains(t, err.Error(), test.err)
+			}
+		})
+	}
+
+	t.Run("reload", func(t *testing.T) {
+		conf := createConfFile(t, []byte(`
+			listen: 127.0.0.1:-1
+			allowed_algorithms: ["ED25519"]
+		`))
+		s, _ := RunServerWithConfig(conf)
+		defer s.Shutdown()
+		v, err := s.Varz(nil)
+		require_NoError(t, err)
+		require_Equal(t, strings.Join(v.AllowedAlgorithms, ","), "ed25519,ed25519-nkey")
+
+		changeCurrentConfigContentWithNewContent(t, conf, []byte(`
+			listen: 127.0.0.1:-1
+			allowed_algorithms: ["ML-DSA-65", "ed25519-nkey"]
+		`))
+		require_NoError(t, s.Reload())
+		v, err = s.Varz(nil)
+		require_NoError(t, err)
+		// A reload sorts list options to compare them.
+		require_Equal(t, strings.Join(v.AllowedAlgorithms, ","), "ML-DSA-65,ed25519-nkey")
+		// The server's own key is kept through a reload.
+		require_Equal(t, strings.Join(v.KeyAlgorithms, ","), "ed25519")
+	})
+}
+
+// Must be run with -race.
+func TestMonitorVarzAllowedAlgorithmsReloadRace(t *testing.T) {
+	conf := createConfFile(t, []byte(`
+		listen: 127.0.0.1:-1
+		allowed_algorithms: ["ed25519-nkey", "ML-DSA-65", "ML-DSA-44"]
+	`))
+	// Only the first reload sorts the unsorted list in place, so each round uses a new server.
+	for range 10 {
+		s, _ := RunServerWithConfig(conf)
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					s.Varz(nil)
+				}
+			}
+		})
+		require_NoError(t, s.ReloadOptions(s.getOpts().Clone()))
+		close(stop)
+		wg.Wait()
+		s.Shutdown()
+	}
+}
+
 // Must be run with -race.
 func TestMonitorVarzReloadRace(t *testing.T) {
 	resetPreviousHTTPConnections()

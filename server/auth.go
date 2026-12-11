@@ -1207,8 +1207,8 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options, isR
 			return false
 		}
 		// Recheck signer if active account signers changed while auth was in flight.
-		if !acc.checkIssuerStillValid(juc.Issuer, signerGen) {
-			c.Debugf("User JWT issuer is no longer valid")
+		if !acc.signersUnchangedSince(signerGen) {
+			c.Debugf("Account signing keys changed while the user JWT was verified")
 			return false
 		}
 
@@ -1840,11 +1840,23 @@ func validateAuth(o *Options) error {
 			return fmt.Errorf("invalid permissions for nkey %q: %w", u.Nkey, err)
 		}
 	}
-	if o.AuthCallout != nil && o.AuthCallout.Issuer != _EMPTY_ && len(o.AllowedAlgorithms) > 0 {
+	if o.AuthCallout != nil && len(o.AllowedAlgorithms) > 0 {
 		allowed := allowedKeyAlgsFromList(o.AllowedAlgorithms)
-		if alg := nkeys.Algorithm(o.AuthCallout.Issuer); alg != nkeys.AlgUnknown {
-			if _, ok := allowed[alg]; !ok {
-				return fmt.Errorf("auth_callout issuer %q uses disallowed algorithm %q", o.AuthCallout.Issuer, alg)
+		if o.AuthCallout.Issuer != _EMPTY_ {
+			if alg := nkeys.Algorithm(o.AuthCallout.Issuer); alg != nkeys.AlgUnknown {
+				if _, ok := allowed[alg]; !ok {
+					return fmt.Errorf("auth_callout issuer %q uses disallowed algorithm %q", o.AuthCallout.Issuer, alg)
+				}
+			}
+		}
+		// An X-Wing xkey makes the server sign callout requests with an ML-DSA key.
+		if nkeys.Algorithm(o.AuthCallout.XKey) == nkeys.AlgXWingMLDSA44 {
+			var pqAllowed bool
+			for alg := range allowed {
+				pqAllowed = pqAllowed || alg.IsPostQuantum()
+			}
+			if !pqAllowed {
+				return fmt.Errorf("auth_callout xkey %q requires an ML-DSA algorithm in allowed_algorithms", o.AuthCallout.XKey)
 			}
 		}
 	}

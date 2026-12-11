@@ -5374,6 +5374,23 @@ func TestMaxConnectLineDefaults(t *testing.T) {
 	oAllowedPQ.AllowedAlgorithms = []string{"ML-DSA-44", "ed25519-nkey"}
 	setBaselineOptions(oAllowedPQ)
 	require_Equal(t, oAllowedPQ.MaxConnectLine, int32(MAX_CONNECT_LINE_SIZE))
+
+	// 7. A trusted proxy with a PQ key defaults max_connect_line to 64 KiB, with an Ed25519 key it doesn't.
+	for _, tc := range []struct {
+		alg      nkeys.Alg
+		expected int32
+	}{
+		{nkeys.AlgEd25519, MAX_CONTROL_LINE_SIZE},
+		{nkeys.AlgMLDSA87, MAX_CONNECT_LINE_SIZE},
+	} {
+		proxyKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, tc.alg)
+		require_NoError(t, err)
+		proxyPub, _ := proxyKP.PublicKey()
+		oProxy := DefaultOptions()
+		oProxy.Proxies = &ProxiesConfig{Trusted: []*ProxyConfig{{Key: proxyPub}}}
+		setBaselineOptions(oProxy)
+		require_Equal(t, oProxy.MaxConnectLine, tc.expected)
+	}
 }
 
 func TestMaxConnectLineEnforcementAndReload(t *testing.T) {
@@ -5391,16 +5408,25 @@ func TestMaxConnectLineEnforcementAndReload(t *testing.T) {
 	s, opts := RunServerWithConfig(conf)
 	defer s.Shutdown()
 
-	sendConnect := func(addr string, payloadLen int, splitAt int, isRoute bool) string {
+	var sendConnectOn func(conn net.Conn, br *bufio.Reader, payloadLen int, splitAt int, isRoute bool) string
+	dial := func(addr string) (net.Conn, *bufio.Reader) {
 		conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
 		require_NoError(t, err)
-		defer conn.Close()
 		require_NoError(t, conn.SetDeadline(time.Now().Add(2*time.Second)))
 		br := bufio.NewReader(conn)
 		infoLine, err := br.ReadString('\n')
 		require_NoError(t, err)
 		require_True(t, strings.HasPrefix(infoLine, "INFO "))
+		return conn, br
+	}
 
+	sendConnect := func(addr string, payloadLen int, splitAt int, isRoute bool) string {
+		conn, br := dial(addr)
+		defer conn.Close()
+		return sendConnectOn(conn, br, payloadLen, splitAt, isRoute)
+	}
+	sendConnectOn = func(conn net.Conn, br *bufio.Reader, payloadLen int, splitAt int, isRoute bool) string {
+		var err error
 		prefix := `CONNECT {"verbose":false,"pedantic":false,"name":"`
 		if isRoute {
 			prefix = `CONNECT {"verbose":false,"pedantic":false,"cluster":"mccl-test","name":"`
@@ -5445,19 +5471,42 @@ func TestMaxConnectLineEnforcementAndReload(t *testing.T) {
 	routeOver := sendConnect(routeAddr, 4500, 0, true)
 	require_Contains(t, routeOver, "maximum control line exceeded")
 
-	// Reload max_connect_line higher (2048) and verify previously rejected client CONNECT now succeeds.
-	newConf := fmt.Sprintf(`
-		port: %d
-		max_control_line: 256
-		max_connect_line: 2048
-		cluster {
-			name: "mccl-test"
-			listen: 127.0.0.1:%d
-		}
-	`, opts.Port, opts.Cluster.Port)
-	require_NoError(t, os.WriteFile(conf, []byte(newConf), 0600))
-	require_NoError(t, s.Reload())
+	// A CONNECT without a newline is rejected once it's over the limit.
+	conn, br := dial(clientAddr)
+	_, err := conn.Write([]byte(`CONNECT {"name":"` + strings.Repeat("a", 1200)))
+	require_NoError(t, err)
+	line, _ := br.ReadString('\n')
+	require_Contains(t, line, "maximum control line exceeded")
+	conn.Close()
+
+	reloadMaxConnectLine := func(mccl int) {
+		t.Helper()
+		newConf := fmt.Sprintf(`
+			port: %d
+			max_control_line: 256
+			max_connect_line: %d
+			cluster {
+				name: "mccl-test"
+				listen: 127.0.0.1:%d
+			}
+		`, opts.Port, mccl, opts.Cluster.Port)
+		require_NoError(t, os.WriteFile(conf, []byte(newConf), 0600))
+		require_NoError(t, s.Reload())
+	}
+
+	// Reload max_connect_line higher (2048) and verify previously rejected client CONNECT now succeeds,
+	// also on a connection that was accepted before the reload.
+	preAuth, preAuthBr := dial(clientAddr)
+	defer preAuth.Close()
+	reloadMaxConnectLine(2048)
+	require_Equal(t, sendConnectOn(preAuth, preAuthBr, 1500, 600, false), "PONG\r\n")
 
 	require_Equal(t, sendConnect(clientAddr, 1500, 600, false), "PONG\r\n")
 	require_Contains(t, sendConnect(clientAddr, 2200, 0, false), "maximum control line exceeded")
+
+	// Lowering it applies to connections accepted before the reload too.
+	preAuth2, preAuth2Br := dial(clientAddr)
+	defer preAuth2.Close()
+	reloadMaxConnectLine(1024)
+	require_Contains(t, sendConnectOn(preAuth2, preAuth2Br, 1500, 0, false), "maximum control line exceeded")
 }

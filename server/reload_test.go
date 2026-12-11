@@ -8334,7 +8334,7 @@ func testConfigReloadAddsAccountServiceImport(t *testing.T, sysLine string) {
 	}
 }
 
-func TestReloadPQAllowedAlgorithmsAndMaxConnectLine(t *testing.T) {
+func TestConfigReloadPQAllowedAlgorithmsAndMaxConnectLine(t *testing.T) {
 	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	opPQPub, _ := opPQ.PublicKey()
@@ -8450,7 +8450,7 @@ func TestReloadPQAllowedAlgorithmsAndMaxConnectLine(t *testing.T) {
 	require_True(t, strings.HasPrefix(l3, "+OK"))
 }
 
-func TestReloadPQAllowedAlgorithmsParentChainAndProxyKey(t *testing.T) {
+func TestConfigReloadPQAllowedAlgorithmsParentChainAndProxyKey(t *testing.T) {
 	// 1. Classical Ed25519 operator: tightening allowed_algorithms to ML-DSA-44 only
 	// must fail Reload() because the parent operator JWT/key is Ed25519!
 	opEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
@@ -8617,7 +8617,7 @@ func TestReloadPQAllowedAlgorithmsParentChainAndProxyKey(t *testing.T) {
 	}
 }
 
-func TestReloadPQOperatorSameSubjectAndRejectSubjectChange(t *testing.T) {
+func TestConfigReloadPQOperatorSameSubjectAndRejectSubjectChange(t *testing.T) {
 	// Classical O_old -> PQ O_new (ML-DSA-44) subject change requires a restart,
 	// while same-subject operator updates (adding/removing signing keys) succeed live on SIGHUP.
 	opOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
@@ -8742,7 +8742,7 @@ func TestReloadPQOperatorSameSubjectAndRejectSubjectChange(t *testing.T) {
 	require_True(t, ncOld.IsConnected())
 }
 
-func TestReloadPQ2AuditRegressions(t *testing.T) {
+func TestConfigReloadStrictSigningKeysAndPQOnlyAlgorithms(t *testing.T) {
 	// 1. Enabling Operator.StrictSigningKeyUsage on SIGHUP reload recomputes cached
 	//    account signers and immediately evicts live principal-signed clients!
 	opPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
@@ -8932,9 +8932,7 @@ func TestReloadPQ2AuditRegressions(t *testing.T) {
 	require_True(t, sDir.getOpts().AccountResolver == sDir.AccountResolver())
 }
 
-func TestReloadPQ2SanjayAuditRegressions(t *testing.T) {
-	now := time.Now().UTC()
-
+func TestConfigReloadPQOperatorRotationKeepsLiveClients(t *testing.T) {
 	// Setup: PQ O_old (ML-DSA-65) -> PQ O_new (ML-DSA-44), with O_old initially in O_new.SigningKeys,
 	// then simultaneously drop O_old + update resolver_preload to O_new-signed account
 	// + tighten allowed_algorithms to ML-DSA-44. Live PQ client + PQ bearer client
@@ -8943,7 +8941,6 @@ func TestReloadPQ2SanjayAuditRegressions(t *testing.T) {
 	opOldPub, _ := opOld.PublicKey()
 	opNew, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	opNewPub, _ := opNew.PublicKey()
-	opNewID, _ := opNew.ID()
 
 	sysKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	sysPub, _ := sysKP.PublicKey()
@@ -9186,13 +9183,9 @@ func TestReloadPQ2SanjayAuditRegressions(t *testing.T) {
 	}
 	err = validateTrustedOperatorsReload(oldOpts, newOpts)
 	require_Error(t, err)
-	_ = opOld
-	_ = opOldPub
-	_ = opNewID
-	_ = now
 }
 
-func TestReloadUntrustedOperatorAndDisallowedAlgsInvalidateImports(t *testing.T) {
+func TestConfigReloadUntrustedOperatorAndDisallowedAlgsInvalidateImports(t *testing.T) {
 	// Verify that SIGHUP dropping an exporter's operator OR tightening allowed_algorithms
 	// marks the exporter account expired and immediately stops cross-account public
 	// stream and service exports/imports from routing messages.
@@ -9402,11 +9395,143 @@ func TestReloadUntrustedOperatorAndDisallowedAlgsInvalidateImports(t *testing.T)
 				require_NoError(t, err)
 				require_Equal(t, string(resp.Data), "restored")
 			}
+
+			// Re-issuing the exporter by a trusted operator, with the same exports, restores the imports.
+			if mode == "drop_operator" {
+				reissuedJWT, err := expAC.Encode(opNew)
+				require_NoError(t, err)
+				require_NoError(t, s.updateAccountWithClaimJWT(expAcc, reissuedJWT))
+				require_False(t, expAcc.expired.Load())
+
+				ncExp2, err := nats.Connect(s.ClientURL(), nats.UserCredentials(expCredsFile), nats.NoReconnect())
+				require_NoError(t, err)
+				defer ncExp2.Close()
+
+				_, err = ncExp2.Subscribe("pub.svc", func(m *nats.Msg) {
+					_ = m.Respond([]byte("reissued"))
+				})
+				require_NoError(t, err)
+				require_NoError(t, ncExp2.Flush())
+
+				require_NoError(t, ncExp2.Publish("pub.stream.test", []byte("reissued-stream")))
+				msg, err := subImp.NextMsg(2 * time.Second)
+				require_NoError(t, err)
+				require_Equal(t, string(msg.Data), "reissued-stream")
+
+				resp, err := ncImp.Request("pub.svc", []byte("ping2"), 2*time.Second)
+				require_NoError(t, err)
+				require_Equal(t, string(resp.Data), "reissued")
+			}
 		})
 	}
 }
 
-func TestReloadColdSysDoesNotCloseInternalClients(t *testing.T) {
+func TestConfigReloadDisallowedExporterStopsJetStreamImport(t *testing.T) {
+	opOld, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opOldPub, _ := opOld.PublicKey()
+	opNew, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opNewPub, _ := opNew.PublicKey()
+
+	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	sysPub, _ := sysKP.PublicKey()
+	sysID, _ := sysKP.ID()
+
+	oc := jwt.NewOperatorClaims(opNewPub)
+	oc.Name = "OP"
+	oc.SystemAccount = sysID
+	oc.SigningKeys.Add(opOldPub)
+	opJWT, err := oc.Encode(opNew)
+	require_NoError(t, err)
+	sysJWT, err := jwt.NewAccountClaims(sysPub).Encode(opNew)
+	require_NoError(t, err)
+
+	// The exporter is signed by the Ed25519 operator signing key, so allowing only ML-DSA-44 disallows it.
+	expKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	expPub, _ := expKP.PublicKey()
+	expAC := jwt.NewAccountClaims(expPub)
+	expAC.Exports.Add(&jwt.Export{Subject: "pub.>", Type: jwt.Stream})
+	expJWT, err := expAC.Encode(opOld)
+	require_NoError(t, err)
+
+	impKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	impPub, _ := impKP.PublicKey()
+	impID, _ := impKP.ID()
+	impAC := jwt.NewAccountClaims(impPub)
+	impAC.Imports.Add(&jwt.Import{Subject: "pub.>", Account: expPub, Type: jwt.Stream})
+	impAC.Limits.JetStreamLimits.DiskStorage = -1
+	impAC.Limits.JetStreamLimits.MemoryStorage = -1
+	impJWT, err := impAC.Encode(opNew)
+	require_NoError(t, err)
+
+	opFile := filepath.Join(t.TempDir(), "op.jwt")
+	require_NoError(t, os.WriteFile(opFile, []byte(opJWT), 0600))
+	storeDir, resolverDir := t.TempDir(), t.TempDir()
+	conf := filepath.Join(t.TempDir(), "srv.conf")
+	writeConf := func(port int, algsLine string) {
+		cfg := fmt.Sprintf(`
+			port: %d
+			%s
+			operator: %q
+			jetstream: {store_dir: %q}
+			resolver: {
+				type: full
+				dir: %q
+			}
+			resolver_preload: {
+				%s: %s
+				%s: %s
+				%s: %s
+			}
+		`, port, algsLine, opFile, storeDir, resolverDir, sysID, sysJWT, expPub, expJWT, impID, impJWT)
+		require_NoError(t, os.WriteFile(conf, []byte(cfg), 0600))
+	}
+	writeConf(-1, _EMPTY_)
+	s, opts := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	expAcc, err := s.LookupAccount(expPub)
+	require_NoError(t, err)
+	impAcc, err := s.LookupAccount(impID)
+	require_NoError(t, err)
+	mset, err := impAcc.addStream(&StreamConfig{Name: "S", Subjects: []string{"pub.>"}, Storage: MemoryStorage})
+	require_NoError(t, err)
+
+	require_NoError(t, s.sendInternalAccountMsg(expAcc, "pub.1", "allowed"))
+	checkFor(t, 2*time.Second, 50*time.Millisecond, func() error {
+		if msgs := mset.state().Msgs; msgs != 1 {
+			return fmt.Errorf("expected 1 message, got %d", msgs)
+		}
+		return nil
+	})
+
+	writeConf(opts.Port, `allowed_algorithms: ["ML-DSA-44"]`)
+	require_NoError(t, s.Reload())
+	require_True(t, expAcc.expired.Load())
+	require_NoError(t, s.sendInternalAccountMsg(expAcc, "pub.2", "disallowed"))
+
+	writeConf(opts.Port, `allowed_algorithms: ["ML-DSA-44", "ed25519-nkey"]`)
+	require_NoError(t, s.Reload())
+	require_False(t, expAcc.expired.Load())
+	require_NoError(t, s.sendInternalAccountMsg(expAcc, "pub.3", "allowed again"))
+
+	// The message published while disallowed must not be stored, the one after it must.
+	checkFor(t, 2*time.Second, 50*time.Millisecond, func() error {
+		if state := mset.state(); state.LastSeq != 2 {
+			return fmt.Errorf("expected last sequence 2, got %d", state.LastSeq)
+		}
+		return nil
+	})
+	sm, err := mset.getMsg(2)
+	require_NoError(t, err)
+	require_Equal(t, sm.Subject, "pub.3")
+}
+
+func TestConfigReloadColdSysDoesNotCloseInternalClients(t *testing.T) {
 	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	opPub, _ := opKP.PublicKey()
@@ -9475,7 +9600,7 @@ func TestReloadColdSysDoesNotCloseInternalClients(t *testing.T) {
 	require_True(t, s.EventsEnabled())
 }
 
-func TestReloadTrustedOperatorUpdatesVarzAndAllowsUnrelatedReloadWhenExpired(t *testing.T) {
+func TestConfigReloadTrustedOperatorUpdatesVarzAndAllowsUnrelatedReloadWhenExpired(t *testing.T) {
 	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	opPub, _ := opKP.PublicKey()
@@ -9914,7 +10039,7 @@ func TestCheckReloadExpiredOperator(t *testing.T) {
 	})
 }
 
-func TestReloadDirResolverFetchTimeoutRejectedAndProcessConfigFileClosesOnError(t *testing.T) {
+func TestConfigReloadDirResolverFetchTimeoutRejectedAndProcessConfigFileClosesOnError(t *testing.T) {
 	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	opPub, _ := opKP.PublicKey()
@@ -9968,6 +10093,103 @@ func TestReloadDirResolverFetchTimeoutRejectedAndProcessConfigFileClosesOnError(
 	defer removeFile(t, badConf)
 	_, err = ProcessConfigFile(badConf)
 	require_Error(t, err)
+}
+
+func TestConfigReloadCheckAndConstructorsCloseResolvers(t *testing.T) {
+	countExpiring := func() int {
+		buf := make([]byte, 1<<24)
+		n := runtime.Stack(buf, true)
+		return strings.Count(string(buf[:n]), "(*DirJWTStore).startExpiring.func")
+	}
+	checkNoLeak := func(t *testing.T, baseline int) {
+		t.Helper()
+		checkFor(t, 2*time.Second, 20*time.Millisecond, func() error {
+			if n := countExpiring(); n > baseline {
+				return fmt.Errorf("expected at most %d store goroutines, got %d", baseline, n)
+			}
+			return nil
+		})
+	}
+
+	baseline := countExpiring()
+	_, err := NewDirAccResolver(t.TempDir(), 0, 0, NoDelete, FetchTimeout(-1))
+	require_Error(t, err)
+	_, err = NewCacheDirAccResolver(t.TempDir(), 0, time.Hour, FetchTimeout(-1))
+	require_Error(t, err)
+	checkNoLeak(t, baseline)
+
+	opKP, err := nkeys.CreateOperator()
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+	sysKP, err := nkeys.CreateAccount()
+	require_NoError(t, err)
+	sysPub, _ := sysKP.PublicKey()
+	oc := jwt.NewOperatorClaims(opPub)
+	oc.SystemAccount = sysPub
+	opJWT, err := oc.Encode(opKP)
+	require_NoError(t, err)
+
+	conf := createConfFile(t, fmt.Appendf(nil, `
+		listen: 127.0.0.1:-1
+		operator: %q
+		resolver: {
+			type: full
+			dir: %q
+		}
+	`, opJWT, t.TempDir()))
+	defer removeFile(t, conf)
+
+	// ProcessConfigFile closes the resolver it created before returning a parse error.
+	badConf := createConfFile(t, fmt.Appendf(nil, `
+		operator: %q
+		resolver: {
+			type: full
+			dir: %q
+		}
+		unknown_directive_for_test: true
+	`, opJWT, t.TempDir()))
+	defer removeFile(t, badConf)
+	_, err = ProcessConfigFile(badConf)
+	require_Error(t, err)
+	checkNoLeak(t, baseline)
+
+	// Checking a reload with -t closes the resolver it parsed for the new config, but not the current one.
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	opts, err := ConfigureOptions(fs, []string{"-t", "-c", conf, "--test_reload", conf}, func() {}, func() {}, func() {})
+	require_NoError(t, err)
+	defer opts.AccountResolver.Close()
+	checkNoLeak(t, baseline+1)
+}
+
+func TestConfigReloadCheckOnCloneThenReloadWithDirResolver(t *testing.T) {
+	opKP, err := nkeys.CreateOperator()
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+	sysKP, err := nkeys.CreateAccount()
+	require_NoError(t, err)
+	sysPub, _ := sysKP.PublicKey()
+	oc := jwt.NewOperatorClaims(opPub)
+	oc.SystemAccount = sysPub
+	opJWT, err := oc.Encode(opKP)
+	require_NoError(t, err)
+
+	conf := createConfFile(t, fmt.Appendf(nil, `
+		listen: 127.0.0.1:-1
+		operator: %q
+		resolver: {
+			type: full
+			dir: %q
+		}
+	`, opJWT, t.TempDir()))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	// The clone shares the account resolver with the options that are reloaded after the check.
+	newOpts, err := ProcessConfigFile(conf)
+	require_NoError(t, err)
+	require_NoError(t, s.CheckReloadOptions(newOpts.Clone()))
+	require_NoError(t, s.ReloadOptions(newOpts))
 }
 
 func TestConfigReloadFeatureFlags(t *testing.T) {
@@ -10043,6 +10265,38 @@ func TestConfigReloadFeatureFlags(t *testing.T) {
 	})
 }
 
+func TestConfigReloadClonedOptionsDeriveMaxConnectLineAgain(t *testing.T) {
+	s := RunServer(DefaultOptions())
+	defer s.Shutdown()
+	require_Equal(t, s.getOpts().MaxConnectLine, MAX_CONTROL_LINE_SIZE)
+
+	// Adding PQ algorithms to a clone raises the derived default.
+	opts := s.getOpts().Clone()
+	opts.AllowedAlgorithms = []string{jwt.AlgorithmMLDSA44}
+	require_NoError(t, s.ReloadOptions(opts))
+	require_Equal(t, s.getOpts().MaxConnectLine, MAX_CONNECT_LINE_SIZE)
+
+	// And removing them lowers it again.
+	opts = s.getOpts().Clone()
+	opts.AllowedAlgorithms = nil
+	require_NoError(t, s.ReloadOptions(opts))
+	require_Equal(t, s.getOpts().MaxConnectLine, MAX_CONTROL_LINE_SIZE)
+
+	// An explicit value equal to the derived default is kept too.
+	opts = s.getOpts().Clone()
+	opts.MaxConnectLine = MAX_CONTROL_LINE_SIZE
+	opts.AllowedAlgorithms = []string{jwt.AlgorithmMLDSA44}
+	require_NoError(t, s.ReloadOptions(opts))
+	require_Equal(t, s.getOpts().MaxConnectLine, MAX_CONTROL_LINE_SIZE)
+
+	// An explicit value is kept.
+	opts = s.getOpts().Clone()
+	opts.MaxConnectLine = 8192
+	opts.AllowedAlgorithms = []string{jwt.AlgorithmMLDSA44}
+	require_NoError(t, s.ReloadOptions(opts))
+	require_Equal(t, s.getOpts().MaxConnectLine, 8192)
+}
+
 func TestConfigReloadFeatureFlagsLogging(t *testing.T) {
 	conf := createConfFile(t, []byte(`
 		listen: 127.0.0.1:-1
@@ -10064,7 +10318,7 @@ func TestConfigReloadFeatureFlagsLogging(t *testing.T) {
 	checkNoticeContains(t, l, "Reloaded: feature_flags, unsupported: js_ack_fc_v3")
 }
 
-func TestReloadMultiOperatorUnsortedAfterExpiry(t *testing.T) {
+func TestConfigReloadMultiOperatorUnsortedAfterExpiry(t *testing.T) {
 	opEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	opEdPub, _ := opEd.PublicKey()
@@ -10131,7 +10385,7 @@ func TestReloadMultiOperatorUnsortedAfterExpiry(t *testing.T) {
 	}
 }
 
-func TestReloadPreservesLiveClientsAndPreloadsWhenOperatorExpired(t *testing.T) {
+func TestConfigReloadPreservesLiveClientsAndPreloadsWhenOperatorExpired(t *testing.T) {
 	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	opPub, _ := opKP.PublicKey()
