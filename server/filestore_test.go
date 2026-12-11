@@ -9654,6 +9654,25 @@ func TestFileStoreInlineCompactionSync(t *testing.T) {
 			require_LessThan(t, newRawbytes, oldRawbytes)
 			// Durability modes should sync inline compaction.
 			require_Equal(t, needSync, test.needSync)
+
+			if canFsyncDirectories && os.Geteuid() != 0 {
+				// Files remain accessible by name, but opening msgs/ to sync it fails.
+				mdir := filepath.Join(fs.fcfg.StoreDir, msgDir)
+				require_NoError(t, os.Chmod(mdir, 0o300))
+				defer os.Chmod(mdir, defaultDirPerms)
+				fs.syncBlocks()
+				fs.mu.RLock()
+				err := fs.werr
+				fs.mu.RUnlock()
+				if test.needSync {
+					require_Error(t, err, os.ErrPermission)
+					var pathErr *os.PathError
+					require_True(t, errors.As(err, &pathErr))
+					require_Equal(t, pathErr.Path, mdir)
+				} else {
+					require_NoError(t, err)
+				}
+			}
 		})
 	}
 }
