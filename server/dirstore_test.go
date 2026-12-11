@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1570,4 +1571,115 @@ func TestDirStoreSaveUpdateRefusesOlderJWT(t *testing.T) {
 	// A sync does not return an error for an older JWT.
 	require_NoError(t, dirStore.saveIfNewer(pubKey, olderJWT))
 	loaded(newerJWT)
+}
+
+func TestDirStoreReloadConcurrentDeleteKeepsIndexInSync(t *testing.T) {
+	for range 50 {
+		dir := t.TempDir()
+		store, err := NewExpiringDirJWTStore(dir, false, false, HardDelete, time.Hour, 0, false, 0, nil)
+		require_NoError(t, err)
+		jwts := map[string]string{}
+		for range 50 {
+			kp, err := nkeys.CreateAccount()
+			require_NoError(t, err)
+			pub, err := kp.PublicKey()
+			require_NoError(t, err)
+			jwts[pub] = createTestAccount(t, store, 0, kp)
+		}
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			store.Reload()
+		}()
+		go func() {
+			defer wg.Done()
+			for pub := range jwts {
+				store.delete(pub, time.Now().Unix(), nil)
+			}
+		}()
+		wg.Wait()
+
+		files, err := filepath.Glob(filepath.Join(dir, "*"+fileExtension))
+		require_NoError(t, err)
+		store.Lock()
+		tracked := len(store.expiration.idx)
+		store.Unlock()
+		require_Equal(t, tracked, len(files))
+
+		// Storing a deleted JWT again must write it back to disk.
+		for pub, theJWT := range jwts {
+			require_NoError(t, store.saveIfNewer(pub, theJWT))
+			_, err := store.LoadAcc(pub)
+			require_NoError(t, err)
+			break
+		}
+		store.Close()
+	}
+}
+
+func TestDirStoreEvictionWithMissingFile(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewExpiringDirJWTStore(dir, false, false, HardDelete, time.Hour, 2, true, 0, nil)
+	require_NoError(t, err)
+	defer store.Close()
+
+	kp1, err := nkeys.CreateAccount()
+	require_NoError(t, err)
+	createTestAccount(t, store, 0, kp1)
+	kp2, err := nkeys.CreateAccount()
+	require_NoError(t, err)
+	createTestAccount(t, store, 0, kp2)
+
+	// The least recently used JWT is the one to evict, and its file is gone.
+	pub1, err := kp1.PublicKey()
+	require_NoError(t, err)
+	require_NoError(t, os.Remove(filepath.Join(dir, pub1+fileExtension)))
+
+	for range 3 {
+		kp, err := nkeys.CreateAccount()
+		require_NoError(t, err)
+		pub, err := kp.PublicKey()
+		require_NoError(t, err)
+		theJWT, err := jwt.NewAccountClaims(pub).Encode(kp)
+		require_NoError(t, err)
+		require_NoError(t, store.SaveAcc(pub, theJWT))
+	}
+}
+
+func TestDirStoreExpirationWithMissingFile(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewExpiringDirJWTStore(dir, false, false, HardDelete, 20*time.Millisecond, 10, true, 200*time.Millisecond, nil)
+	require_NoError(t, err)
+	defer store.Close()
+
+	kp1, err := nkeys.CreateAccount()
+	require_NoError(t, err)
+	createTestAccount(t, store, 0, kp1)
+	time.Sleep(10 * time.Millisecond)
+	kp2, err := nkeys.CreateAccount()
+	require_NoError(t, err)
+	createTestAccount(t, store, 0, kp2)
+
+	// The first JWT to expire has its file removed, which must not block
+	// the expiration of the second one.
+	pub1, err := kp1.PublicKey()
+	require_NoError(t, err)
+	require_NoError(t, os.Remove(filepath.Join(dir, pub1+fileExtension)))
+
+	checkFor(t, 2*time.Second, 50*time.Millisecond, func() error {
+		files, err := filepath.Glob(filepath.Join(dir, "*"+fileExtension))
+		if err != nil {
+			return err
+		}
+		if len(files) != 0 {
+			return fmt.Errorf("JWTs not expired: %v", files)
+		}
+		return nil
+	})
+	store.Lock()
+	tracked := len(store.expiration.idx)
+	store.Unlock()
+	require_Equal(t, tracked, 0)
 }
