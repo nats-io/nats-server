@@ -190,7 +190,8 @@ type fileStore struct {
 	ageChkTime  int64       // When the message expiration is scheduled to run.
 	recovering  bool        // Timers, schedules, TTLs etc won't fire while set.
 	syncTmr     *time.Timer
-	syncMu      sync.Mutex // Serializes background and explicit block syncs.
+	syncMu      sync.Mutex  // Serializes background and explicit block syncs.
+	needDirSync atomic.Bool // A change to a directory entry in msgs/ still needs an fsync.
 	cfg         FileStreamInfo
 	fcfg        FileStoreConfig
 	syncAlways  atomic.Bool // Effective SyncAlways behavior for lock-free reads.
@@ -2107,7 +2108,7 @@ func (fs *fileStore) recoverFullState() (rerr error) {
 
 	const minLen = 32
 	if len(buf) < minLen {
-		_ = os.Remove(fn)
+		_ = fs.removeFileFromMsgDir(fn)
 		fs.warn("Stream state too short (%d bytes)", len(buf))
 		return errCorruptState
 	}
@@ -2119,7 +2120,7 @@ func (fs *fileStore) recoverFullState() (rerr error) {
 	fs.hh.Write(buf)
 	var hb [highwayhash.Size64]byte
 	if !bytes.Equal(h, fs.hh.Sum(hb[:0])) {
-		_ = os.Remove(fn)
+		_ = fs.removeFileFromMsgDir(fn)
 		fs.warn("Stream state checksum did not match")
 		return errCorruptState
 	}
@@ -2138,7 +2139,7 @@ func (fs *fileStore) recoverFullState() (rerr error) {
 
 	version := buf[1]
 	if buf[0] != fullStateMagic || version < fullStateMinVersion || version > fullStateVersion {
-		_ = os.Remove(fn)
+		_ = fs.removeFileFromMsgDir(fn)
 		fs.warn("Stream state magic and version mismatch")
 		return errCorruptState
 	}
@@ -2191,7 +2192,7 @@ func (fs *fileStore) recoverFullState() (rerr error) {
 	numSubjects := readU64()
 	// Each subject takes at least one byte, so the count can't exceed the remaining length.
 	if bi < 0 || numSubjects > uint64(len(buf)-bi) {
-		_ = os.Remove(fn)
+		_ = fs.removeFileFromMsgDir(fn)
 		fs.warn("Stream state bad subject count (%d)", numSubjects)
 		return errCorruptState
 	}
@@ -2201,7 +2202,7 @@ func (fs *fileStore) recoverFullState() (rerr error) {
 			// Compare against the remaining length so a large subject length can't overflow.
 			n := readU64()
 			if bi < 0 || n > uint64(len(buf)-bi) {
-				_ = os.Remove(fn)
+				_ = fs.removeFileFromMsgDir(fn)
 				fs.warn("Stream state bad subject len (%d)", n)
 				return errCorruptState
 			}
@@ -2213,7 +2214,7 @@ func (fs *fileStore) recoverFullState() (rerr error) {
 				// We had a bug that could cause memory corruption in the PSIM that could have gotten stored to disk.
 				// Only would affect subjects, so do quick check.
 				if !isValidSubject(bytesToString(subj), true) {
-					_ = os.Remove(fn)
+					_ = fs.removeFileFromMsgDir(fn)
 					fs.warn("Stream state corrupt subject detected")
 					return errCorruptState
 				}
@@ -2236,7 +2237,7 @@ func (fs *fileStore) recoverFullState() (rerr error) {
 	numBlocks := readU64()
 	// Each block takes at least one byte, so the count can't exceed the remaining length.
 	if bi < 0 || numBlocks > uint64(len(buf)-bi) {
-		_ = os.Remove(fn)
+		_ = fs.removeFileFromMsgDir(fn)
 		fs.warn("Stream state bad block count (%d)", numBlocks)
 		return errCorruptState
 	}
@@ -2258,7 +2259,7 @@ func (fs *fileStore) recoverFullState() (rerr error) {
 				rfseq = readU64()
 			}
 			if bi < 0 {
-				_ = os.Remove(fn)
+				_ = fs.removeFileFromMsgDir(fn)
 				return errCorruptState
 			}
 			mb := fs.initMsgBlock(index)
@@ -2272,7 +2273,7 @@ func (fs *fileStore) recoverFullState() (rerr error) {
 			if numDeleted > 0 {
 				dmap, n, err := avl.Decode(buf[bi:])
 				if err != nil {
-					_ = os.Remove(fn)
+					_ = fs.removeFileFromMsgDir(fn)
 					fs.warn("Stream state error decoding avl dmap: %v", err)
 					return errCorruptState
 				}
@@ -2309,7 +2310,7 @@ func (fs *fileStore) recoverFullState() (rerr error) {
 
 	// Check if we had any errors.
 	if bi < 0 {
-		_ = os.Remove(fn)
+		_ = fs.removeFileFromMsgDir(fn)
 		fs.warn("Stream state has no checksum present")
 		return errCorruptState
 	}
@@ -2322,7 +2323,7 @@ func (fs *fileStore) recoverFullState() (rerr error) {
 	var matched bool
 	mb := fs.lmb
 	if mb == nil || mb.index != blkIndex {
-		_ = os.Remove(fn)
+		_ = fs.removeFileFromMsgDir(fn)
 		fs.warn("Stream state block does not exist or index mismatch")
 		return errCorruptState
 	}
@@ -2394,7 +2395,7 @@ func (fs *fileStore) recoverFullState() (rerr error) {
 	// We check first and last seq and number of msgs and bytes. If there is a difference,
 	// return and error so we rebuild from the message block state on disk.
 	if !trackingStatesEqual(&fs.state, &mstate) {
-		_ = os.Remove(fn)
+		_ = fs.removeFileFromMsgDir(fn)
 		fs.warn("Stream state encountered internal inconsistency on recover")
 		return errCorruptState
 	}
@@ -2633,7 +2634,7 @@ func (fs *fileStore) recoverTTLState() uint64 {
 		if err != nil {
 			fs.warn("Error decoding TTL state: %s", err)
 			// Remove the file, and reset collected state (if any).
-			_ = os.Remove(fn)
+			_ = fs.removeFileFromMsgDir(fn)
 			fs.ttls = thw.NewHashWheel()
 		}
 	}
@@ -2665,7 +2666,7 @@ func (fs *fileStore) recoverMsgSchedulingState() uint64 {
 		if err != nil {
 			fs.warn("Error decoding message scheduling state: %s", err)
 			// Remove the file, and reset collected state (if any).
-			_ = os.Remove(fn)
+			_ = fs.removeFileFromMsgDir(fn)
 			fs.scheduling = newMsgScheduling(fs.runMsgScheduling)
 			fs.scheduling.paused = fs.recovering
 		}
@@ -2735,7 +2736,7 @@ func (fs *fileStore) cleanupOldMeta() {
 	)
 	for _, fi := range dirs {
 		if name := fi.Name(); strings.HasSuffix(name, idxSuffix) || strings.HasSuffix(name, fssSuffix) {
-			os.Remove(filepath.Join(mdir, name))
+			fs.removeFileFromMsgDir(filepath.Join(mdir, name))
 		}
 	}
 }
@@ -2893,7 +2894,7 @@ func (fs *fileStore) recoverMsgs() error {
 				shouldRemove = false
 			}
 			if shouldRemove {
-				os.Remove(fn)
+				fs.removeFileFromMsgDir(fn)
 			}
 		}
 	}
@@ -5456,6 +5457,8 @@ func (fs *fileStore) newMsgBlockForWrite() (*msgBlock, error) {
 			_ = mb.dirtyCloseWithRemove(true)
 			return nil, err
 		}
+	} else if fs.prf == nil {
+		fs.needDirSync.Store(true)
 	}
 
 	// Check if encryption is enabled.
@@ -6879,7 +6882,7 @@ func (mb *msgBlock) compactWithFloor(floor uint64, fsDmap *interiorDeletes) erro
 	// We will write to a new file and mv/rename it in case of failure.
 	mfn := filepath.Join(mb.fs.fcfg.StoreDir, msgDir, fmt.Sprintf(newScan, mb.index))
 	sync := mb.fs.syncAlways.Load() || mb.fs.syncOnFlush.Load()
-	if err := writeAtomicallyWithTemp(mb.fs.dios, mfn, mb.mfn, nbuf, defaultFilePerms, sync); err != nil {
+	if err := mb.fs.replaceFileInMsgDir(mfn, mb.mfn, nbuf, sync); err != nil {
 		return err
 	}
 
@@ -7892,7 +7895,7 @@ func (mb *msgBlock) enableForWriting(fip bool) error {
 		return nil
 	}
 	mb.fs.dios.acquire()
-	mfd, err := os.OpenFile(mb.mfn, os.O_CREATE|os.O_RDWR, defaultFilePerms)
+	mfd, err := mb.fs.openFileInMsgDir(mb.mfn, os.O_CREATE|os.O_RDWR)
 	mb.fs.dios.release()
 	if err != nil {
 		return fmt.Errorf("error opening msg block file [%q]: %v", mb.mfn, err)
@@ -8392,6 +8395,7 @@ func (mb *msgBlock) atomicOverwriteFile(buf []byte, allowCompress bool) error {
 	if err := os.Rename(tmpFN, origFN); err != nil {
 		return fmt.Errorf("failed to move temporary file into place: %w", err)
 	}
+	mb.fs.needDirSync.Store(true)
 
 	// Since the message block might be retained in memory, make sure the
 	// compression algorithm is up-to-date, since this will be needed when
@@ -8507,6 +8511,37 @@ func (mb *msgBlock) syncFile() error {
 	return nil
 }
 
+// Try the open without O_CREATE first so a reopen can skip the directory sync.
+// The caller holds dios.
+func (fs *fileStore) openFileInMsgDir(name string, flags int) (*os.File, error) {
+	f, err := os.OpenFile(name, flags&^os.O_CREATE, defaultFilePerms)
+	if !os.IsNotExist(err) || flags&os.O_CREATE == 0 {
+		return f, err
+	}
+	f, err = os.OpenFile(name, flags, defaultFilePerms)
+	if err == nil {
+		fs.needDirSync.Store(true)
+	}
+	return f, err
+}
+
+func (fs *fileStore) replaceFileInMsgDir(tmp, name string, buf []byte, sync bool) error {
+	err := writeAtomicallyWithTemp(fs.dios, tmp, name, buf, defaultFilePerms, sync)
+	// With sync enabled, writeAtomicallyWithTemp already syncs the parent after the rename.
+	if err == nil && !sync {
+		fs.needDirSync.Store(true)
+	}
+	return err
+}
+
+func (fs *fileStore) removeFileFromMsgDir(name string) error {
+	err := os.Remove(name)
+	if err == nil {
+		fs.needDirSync.Store(true)
+	}
+	return err
+}
+
 // Sync msg and index files as needed. This is called from a timer.
 func (fs *fileStore) syncBlocks() {
 	fs.syncMu.Lock()
@@ -8541,7 +8576,6 @@ func (fs *fileStore) syncBlocks() {
 	var fsDmap *interiorDeletes
 
 	var markDirty bool
-	var needDirSync bool
 	var prevLast uint64
 	for _, mb := range blks {
 		// Do actual sync. Hold lock for consistency.
@@ -8642,7 +8676,6 @@ func (fs *fileStore) syncBlocks() {
 				storeFsWerr(err)
 				continue
 			}
-			needDirSync = needDirSync || needSync || shouldRemove
 
 			// Check if we should remove. This will not be common, so we will re-take fs write lock here vs changing
 			//  it above which we would prefer to be a readlock such that other lookups can occur while compacting this block.
@@ -8683,11 +8716,13 @@ func (fs *fileStore) syncBlocks() {
 			}
 		}
 	}
-	if needDirSync && canFsyncDirectories {
+	// Clear the flag before fsync so a concurrent rename can request another pass.
+	if canFsyncDirectories && fs.needDirSync.Swap(false) {
 		fs.dios.acquire()
 		err := syncDir(filepath.Join(fs.fcfg.StoreDir, msgDir))
 		fs.dios.release()
 		if err != nil {
+			fs.needDirSync.Store(true)
 			storeFsWerr(err)
 		}
 	}
@@ -10651,7 +10686,7 @@ func (mb *msgBlock) readIndexInfo() error {
 	}
 
 	if err := checkNewHeader(buf); err != nil {
-		defer os.Remove(ifn)
+		defer mb.fs.removeFileFromMsgDir(ifn)
 		return fmt.Errorf("bad index file")
 	}
 
@@ -10693,13 +10728,13 @@ func (mb *msgBlock) readIndexInfo() error {
 
 	// Check if this is a short write index file.
 	if bi < 0 || bi+checksumSize > len(buf) {
-		os.Remove(ifn)
+		mb.fs.removeFileFromMsgDir(ifn)
 		return fmt.Errorf("short index file")
 	}
 
 	// Check for consistency if accounting. If something is off bail and we will rebuild.
 	if mb.msgs != (atomic.LoadUint64(&mb.last.seq)-atomic.LoadUint64(&mb.first.seq)+1)-dmapLen {
-		os.Remove(ifn)
+		mb.fs.removeFileFromMsgDir(ifn)
 		return fmt.Errorf("accounting inconsistent")
 	}
 
@@ -11199,6 +11234,7 @@ func (fs *fileStore) purgeLocked(fseq uint64) (purged, bytes uint64, err error) 
 		fs.dios.release()
 		return purged, bytes, err
 	}
+	fs.needDirSync.Store(true)
 	fs.dios.release()
 
 	// Remove the purged messages directory asynchronously.
@@ -11237,6 +11273,7 @@ func (fs *fileStore) recoverPartialPurge() error {
 			if err = os.Rename(ndir, mdir); err != nil {
 				return err
 			}
+			fs.needDirSync.Store(true)
 		} else {
 			// No .blk means the purge did not complete, so clear
 			// any progress made by the partial purge.
@@ -11248,7 +11285,7 @@ func (fs *fileStore) recoverPartialPurge() error {
 				// Found a key file, remove the corresponding .blk, if any.
 				// Recovery may otherwise wrongly conclude that the .blk is
 				// is plaintext, and consider it corrupt when trying to open it.
-				err := os.Remove(filepath.Join(mdir, fmt.Sprintf(blkScan, index)))
+				err := fs.removeFileFromMsgDir(filepath.Join(mdir, fmt.Sprintf(blkScan, index)))
 				if err != nil && !os.IsNotExist(err) {
 					return err
 				}
@@ -11478,7 +11515,7 @@ func (fs *fileStore) compactLocked(seq uint64) (purged, bytes uint64, err error)
 
 			// We will write to a new file and mv/rename it in case of failure.
 			sync := fs.syncAlways.Load() || fs.syncOnFlush.Load()
-			err = writeAtomically(fs.dios, smb.mfn, nbuf, defaultFilePerms, sync)
+			err = fs.replaceFileInMsgDir(smb.mfn+".tmp", smb.mfn, nbuf, sync)
 			if err != nil {
 				smb.mu.Unlock()
 				return purged, bytes, err
@@ -11555,7 +11592,7 @@ SKIP:
 
 	// Any existing state file no longer applicable. We will force write a new one
 	// after we release the lock.
-	os.Remove(filepath.Join(fs.fcfg.StoreDir, msgDir, streamStreamStateFile))
+	fs.removeFileFromMsgDir(filepath.Join(fs.fcfg.StoreDir, msgDir, streamStreamStateFile))
 	fs.dirty++
 
 	return purged, bytes, nil
@@ -11775,7 +11812,7 @@ func (fs *fileStore) Truncate(seq uint64) (rerr error) {
 
 	// Any existing state file will no longer be applicable. We will force write a new one
 	// at the end, after we release the lock.
-	os.Remove(filepath.Join(fs.fcfg.StoreDir, msgDir, streamStreamStateFile))
+	fs.removeFileFromMsgDir(filepath.Join(fs.fcfg.StoreDir, msgDir, streamStreamStateFile))
 
 	var hasLsm bool
 	var lastTime int64
@@ -12215,13 +12252,13 @@ func (mb *msgBlock) dirtyCloseWithRemove(remove bool) error {
 		// Clear any tracking by subject if we are removing.
 		mb.fss = nil
 		if mb.mfn != _EMPTY_ {
-			if err := os.Remove(mb.mfn); err != nil && !os.IsNotExist(err) {
+			if err := mb.fs.removeFileFromMsgDir(mb.mfn); err != nil && !os.IsNotExist(err) {
 				return err
 			}
 			mb.mfn = _EMPTY_
 		}
 		if mb.kfn != _EMPTY_ {
-			if err := os.Remove(mb.kfn); err != nil && !os.IsNotExist(err) {
+			if err := mb.fs.removeFileFromMsgDir(mb.kfn); err != nil && !os.IsNotExist(err) {
 				return err
 			}
 			mb.kfn = _EMPTY_
@@ -12973,7 +13010,13 @@ func (fs *fileStore) _writeFullState(force bool) error {
 	// Write our update index.db
 	// Protect with dios.
 	fs.dios.acquire()
-	err := os.WriteFile(fn, buf, defaultFilePerms)
+	f, err := fs.openFileInMsgDir(fn, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+	if err == nil {
+		_, err = f.Write(buf)
+		if closeErr := f.Close(); err == nil {
+			err = closeErr
+		}
+	}
 	// if file system is not writable isPermissionError is set to true
 	fs.dios.release()
 	if err != nil {
@@ -13010,7 +13053,7 @@ func (fs *fileStore) writeTTLState() error {
 	buf := fs.ttls.Encode(fs.state.LastSeq + 1)
 	fs.mu.RUnlock()
 
-	return fs.writeFileWithOptionalSync(fn, buf, defaultFilePerms)
+	return fs.replaceFileInMsgDir(fn+".tmp", fn, buf, fs.syncAlways.Load() || fs.syncOnFlush.Load())
 }
 
 func (fs *fileStore) writeMsgSchedulingState() error {
@@ -13024,7 +13067,7 @@ func (fs *fileStore) writeMsgSchedulingState() error {
 	buf := fs.scheduling.encode(fs.state.LastSeq + 1)
 	fs.mu.RUnlock()
 
-	return fs.writeFileWithOptionalSync(fn, buf, defaultFilePerms)
+	return fs.replaceFileInMsgDir(fn+".tmp", fn, buf, fs.syncAlways.Load() || fs.syncOnFlush.Load())
 }
 
 const sourcesHeaderLen = 17 // 1 byte magic + 2x uint64s
