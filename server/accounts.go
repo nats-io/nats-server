@@ -3795,8 +3795,6 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 	a.exports = exportMap{}
 
 	// Imports are checked unlocked in processInbound, so we can't change out the struct here. Need to process inline.
-	// Stream imports are kept until the new ones are built, so a concurrent SUB still gets its shadow subscriptions.
-	old.imports.streams = a.imports.streams
 	if a.imports.services != nil {
 		old.imports.services = make(map[string][]*serviceImport, len(a.imports.services))
 		for k, v := range a.imports.services {
@@ -4033,7 +4031,9 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 	}
 	a.cmu.Lock()
 
+	// Compare against the list this update replaces, an overlapping update may have swapped in its own.
 	a.mu.Lock()
+	old.imports.streams = a.imports.streams
 	a.imports.streams = streams
 	a.mu.Unlock()
 
