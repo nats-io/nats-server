@@ -1253,10 +1253,12 @@ func validatePinnedCerts(pinned PinnedCertSet) error {
 }
 
 func validateOptions(o *Options) error {
-	return validateOptionsWithOperatorTimeCheck(o, true)
+	return validateOptionsWithOperatorTimeCheck(o, nil)
 }
 
-func validateOptionsWithOperatorTimeCheck(o *Options, checkOperatorTime bool) error {
+// validateOptionsWithOperatorTimeCheck validates the options like validateOptions,
+// but an operator unchanged from activeOps may be expired or not yet valid.
+func validateOptionsWithOperatorTimeCheck(o *Options, activeOps []*jwt.OperatorClaims) error {
 	if o.LameDuckDuration > 0 && o.LameDuckGracePeriod >= o.LameDuckDuration {
 		return fmt.Errorf("lame duck grace period (%v) should be strictly lower than lame duck duration (%v)",
 			o.LameDuckGracePeriod, o.LameDuckDuration)
@@ -1272,7 +1274,7 @@ func validateOptionsWithOperatorTimeCheck(o *Options, checkOperatorTime bool) er
 		return err
 	}
 	// Check that the trust configuration is correct.
-	if err := validateTrustedOperatorsWithTimeCheck(o, checkOperatorTime); err != nil {
+	if err := validateTrustedOperatorsWithTimeCheck(o, activeOps); err != nil {
 		return err
 	}
 	// Check on leaf nodes which will require a system
@@ -2130,6 +2132,36 @@ func (s *Server) resolveOperatorKeyWithTimeCheckLocked(issuerID string, checkTim
 		}
 	}
 	return _EMPTY_, false
+}
+
+// expiredTrustedOperatorsError returns an error once no trusted operator is valid anymore.
+// Logins and account updates then fail until a renewed operator JWT is reloaded.
+func (s *Server) expiredTrustedOperatorsError() error {
+	ops := s.getOpts().TrustedOperators
+	if len(ops) == 0 {
+		return nil
+	}
+	now := time.Now().Unix()
+	// Report the operator that expired last, or else the one that becomes valid first.
+	var expired, notYetValid *jwt.OperatorClaims
+	for _, op := range ops {
+		switch {
+		case op.Expires > 0 && now >= op.Expires:
+			if expired == nil || op.Expires > expired.Expires {
+				expired = op
+			}
+		case op.NotBefore > now:
+			if notYetValid == nil || op.NotBefore < notYetValid.NotBefore {
+				notYetValid = op
+			}
+		default:
+			return nil
+		}
+	}
+	if expired != nil {
+		return fmt.Errorf("trusted operator %q JWT expired at %s", expired.Subject, time.Unix(expired.Expires, 0).UTC().Format(time.RFC3339))
+	}
+	return fmt.Errorf("trusted operator %q JWT is not valid before %s", notYetValid.Subject, time.Unix(notYetValid.NotBefore, 0).UTC().Format(time.RFC3339))
 }
 
 func (s *Server) resolveOperatorKey(issuerID string) (string, bool) {
