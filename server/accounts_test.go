@@ -1077,6 +1077,55 @@ func TestShadowSubsCleanupOnClientClose(t *testing.T) {
 	})
 }
 
+func TestShadowSubIsClosedOnUnsubscribe(t *testing.T) {
+	s, fooAcc, barAcc := simpleAccountServer(t)
+	defer s.Shutdown()
+
+	if err := fooAcc.AddStreamExport("foo", nil); err != nil {
+		t.Fatalf("Error adding account export to client foo: %v", err)
+	}
+	if err := barAcc.AddStreamImport(fooAcc, "foo", "import"); err != nil {
+		t.Fatalf("Error adding account import to client bar: %v", err)
+	}
+
+	cbar, _, _ := newClientForServer(s)
+	defer cbar.close()
+
+	if err := cbar.registerWithAccount(barAcc); err != nil {
+		t.Fatalf("Error registering client with 'bar' account: %v", err)
+	}
+
+	// Queue subscription on bar creates a shadow queue subscription in fooAcc.
+	if err := cbar.parse([]byte("SUB import.foo wq 1\r\n")); err != nil {
+		t.Fatalf("Error for client 'bar' from server: %v", err)
+	}
+
+	r := fooAcc.sl.Match("foo")
+	if len(r.qsubs) != 1 || len(r.qsubs[0]) != 1 {
+		t.Fatalf("Expected one queue shadow subscription on fooAcc, got %+v", r.qsubs)
+	}
+	shadow := r.qsubs[0][0]
+	if shadow.isClosed() {
+		t.Fatalf("Shadow subscription should not be closed before UNSUB")
+	}
+
+	if err := cbar.parse([]byte("UNSUB 1\r\n")); err != nil {
+		t.Fatalf("Error for client 'bar' from server: %v", err)
+	}
+
+	if slc := fooAcc.sl.Count(); slc != 0 {
+		t.Fatalf("Expected shadow subscription to be removed from fooAcc, got count %d", slc)
+	}
+	// addShadowSub copies the subscription, so sub.close() on the original does
+	// not close this shadow; a message already matched against it (via fooAcc.sl)
+	// concurrently with the removal above would otherwise still pass isClosed()
+	// and be delivered to bar's now-closed queue member instead of going to
+	// another member of the group (#9000).
+	if !shadow.isClosed() {
+		t.Fatalf("Shadow subscription must be marked closed on unsubscribe")
+	}
+}
+
 func TestNoPrefixWildcardMapping(t *testing.T) {
 	s, fooAcc, barAcc := simpleAccountServer(t)
 	defer s.Shutdown()
