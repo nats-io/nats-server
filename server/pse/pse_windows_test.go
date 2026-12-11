@@ -164,3 +164,29 @@ func TestPSEmulationWinCPUAboveOneCore(t *testing.T) {
 		t.Fatalf("Expected CPU above 100%% with %d busy cores, got %f", busy, pcpu)
 	}
 }
+
+func TestPSEmulationWinInitWaitsAfterPriming(t *testing.T) {
+	pcQueryLock.Lock()
+	defer pcQueryLock.Unlock()
+
+	savedHandle, savedInitial := pcHandle, initialSample
+	savedPid, savedCPU, savedRss, savedVss := pidCounter, cpuCounter, rssCounter, vssCounter
+	defer func() {
+		if pcHandle != 0 && pcHandle != savedHandle {
+			pdhCloseQuery(pcHandle)
+		}
+		pcHandle, initialSample = savedHandle, savedInitial
+		pidCounter, cpuCounter, rssCounter, vssCounter = savedPid, savedCPU, savedRss, savedVss
+	}()
+	pcHandle = 0
+
+	// The CPU counter needs two collect calls some time apart, so after
+	// the first collect initCounters must wait before the first sample.
+	start := time.Now()
+	if err := initCounters(getProcessImageName()); err != nil {
+		t.Fatalf("Unexpected error from initCounters: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < 50*time.Millisecond {
+		t.Fatalf("Expected initCounters to wait at least 50ms after priming, took %v", elapsed)
+	}
+}
