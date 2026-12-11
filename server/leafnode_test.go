@@ -15478,3 +15478,173 @@ func (c *failFirstWriteConn) Write(b []byte) (int, error) {
 	}
 	return c.Conn.Write(b)
 }
+
+func TestLeafNodeReceiveAllowedDoesNotAliasReadBuffer(t *testing.T) {
+	checkCacheHealthy := func(t *testing.T, name string, sl *Sublist) {
+		t.Helper()
+		checkFor(t, 2*time.Second, 5*time.Millisecond, func() error {
+			if atomic.LoadInt32(&sl.ccSweep) != 0 {
+				return fmt.Errorf("%s cache sweep still running", name)
+			}
+			return nil
+		})
+		sl.RLock()
+		defer sl.RUnlock()
+		require_True(t, len(sl.cache) <= slCacheMax)
+		for k := range sl.cache {
+			_, ok := sl.cache[k]
+			require_True(t, ok)
+		}
+	}
+
+	t.Run("direct", func(t *testing.T) {
+		allow := NewSublistWithCache()
+		require_NoError(t, allow.Insert(&subscription{subject: []byte(">")}))
+		deny := NewSublistWithCache()
+		require_NoError(t, deny.Insert(&subscription{subject: []byte("blocked.>")}))
+
+		c := &client{
+			kind: LEAF,
+			perms: &permissions{
+				sub: perm{
+					allow: allow,
+					deny:  deny,
+				},
+			},
+		}
+
+		buf := make([]byte, 64)
+		// Single-entry check: mutating buf after leafReceiveAllowed must not mutate cached keys.
+		subj := append(buf[:0], "inbox.original"...)
+		c.mu.RLock()
+		require_True(t, c.leafReceiveAllowed(subj))
+		c.mu.RUnlock()
+		for i := range subj {
+			subj[i] = 'X'
+		}
+		for _, sl := range []*Sublist{allow, deny} {
+			sl.RLock()
+			_, ok := sl.cache["inbox.original"]
+			sl.RUnlock()
+			require_True(t, ok)
+		}
+
+		// Bounded-growth check: reusing the same buffer for many unique subjects must keep caches bounded.
+		total := slCacheMax * 4
+		for i := 0; i < total; i++ {
+			subj = fmt.Appendf(buf[:0], "inbox.%023d", i)
+			c.mu.RLock()
+			allowed := c.leafReceiveAllowed(subj)
+			c.mu.RUnlock()
+			require_True(t, allowed)
+			// Simulate readLoop reusing the parse buffer immediately after processing.
+			for j := range subj {
+				subj[j] = 'Z'
+			}
+		}
+
+		checkCacheHealthy(t, "allow", allow)
+		checkCacheHealthy(t, "deny", deny)
+	})
+
+	t.Run("hub_dial_spoke", func(t *testing.T) {
+		spokeConf := createConfFile(t, []byte(`
+			server_name: "SPOKE"
+			listen: "127.0.0.1:-1"
+			accounts {
+				A {
+					users = [
+						{ user: "a", password: "a" }
+						{
+							user: "leaf"
+							password: "pwd"
+							permissions: {
+								publish: { allow: [">"], deny: ["blocked.>"] }
+								subscribe: { allow: [">"] }
+							}
+						}
+					]
+				}
+			}
+			leafnodes {
+				listen: "127.0.0.1:-1"
+				compression: off
+			}
+		`))
+		spoke, ospoke := RunServerWithConfig(spokeConf)
+		defer spoke.Shutdown()
+
+		hubConf := createConfFile(t, fmt.Appendf(nil, `
+			server_name: "HUB"
+			listen: "127.0.0.1:-1"
+			accounts {
+				A {
+					users = [ { user: "a", password: "a" } ]
+				}
+			}
+			leafnodes {
+				compression: off
+				remotes = [
+					{
+						url: "nats://leaf:pwd@127.0.0.1:%d"
+						account: A
+						compression: off
+						hub: true
+					}
+				]
+			}
+		`, ospoke.LeafNode.Port))
+		hub, _ := RunServerWithConfig(hubConf)
+		defer hub.Shutdown()
+
+		checkLeafNodeConnected(t, hub)
+		checkLeafNodeConnected(t, spoke)
+
+		var spokeLeaf *client
+		spoke.mu.Lock()
+		for _, spokeLeaf = range spoke.leafs {
+			break
+		}
+		spoke.mu.Unlock()
+		require_True(t, spokeLeaf != nil)
+		spokeLeaf.mu.RLock()
+		require_False(t, spokeLeaf.isSolicitedLeafNode())
+		require_True(t, spokeLeaf.isSpokeLeafNode())
+		allow := spokeLeaf.perms.sub.allow
+		deny := spokeLeaf.perms.sub.deny
+		spokeLeaf.mu.RUnlock()
+		require_True(t, allow != nil && allow.cache != nil && deny != nil && deny.cache != nil)
+
+		ncSpoke := natsConnect(t, spoke.ClientURL(), nats.UserInfo("a", "a"))
+		defer ncSpoke.Close()
+		ncHub := natsConnect(t, hub.ClientURL(), nats.UserInfo("a", "a"))
+		defer ncHub.Close()
+
+		total := slCacheMax * 4
+		var received atomic.Int64
+		done := make(chan struct{})
+		sub, err := ncSpoke.Subscribe("inbox.>", func(_ *nats.Msg) {
+			if received.Add(1) == int64(total) {
+				close(done)
+			}
+		})
+		require_NoError(t, err)
+		defer sub.Unsubscribe()
+		natsFlush(t, ncSpoke)
+		checkSubInterest(t, hub, "A", "inbox.>", 2*time.Second)
+
+		for i := 0; i < total; i++ {
+			require_NoError(t, ncHub.Publish(fmt.Sprintf("inbox.%023d", i), nil))
+		}
+		natsFlush(t, ncHub)
+
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			require_Equal(t, received.Load(), int64(total))
+		}
+
+		checkCacheHealthy(t, "allow", allow)
+		checkCacheHealthy(t, "deny", deny)
+	})
+}
