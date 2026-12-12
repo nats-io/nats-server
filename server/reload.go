@@ -2993,7 +2993,7 @@ func (s *Server) reloadAuthorization(closeCallouts bool) {
 		if err := s.configureResolverWithReload(true); err != nil {
 			s.accResolver = prevResolver
 			s.Errorf("Reloaded: failed to configure account resolver: %v", err)
-		} else if _, ok := s.accResolver.(*MemAccResolver); ok {
+		} else if memResolver, ok := s.accResolver.(*MemAccResolver); ok {
 			// Check preloads so we can issue warnings etc if needed.
 			s.checkResolvePreloads()
 			// With a memory resolver we want to do something similar to configured accounts.
@@ -3023,7 +3023,25 @@ func (s *Server) reloadAuthorization(closeCallouts bool) {
 					accClaims, verifiedJWT, _ := s.verifyAccountClaims(claimJWT)
 					if accClaims != nil && accClaims.Subject == accName {
 						if err := s.updateAccountWithClaimJWT(acc, verifiedJWT); err != nil {
-							s.Noticef("Reloaded: deleting account [bad claims]: %q", accName)
+							if errors.Is(err, errJWTOlderThanStored) {
+								acc.mu.RLock()
+								latestJWT := acc.claimJWT
+								acc.mu.RUnlock()
+								_ = memResolver.Store(accName, latestJWT)
+								s.Noticef("Reloaded: keeping newer claims for account %q; preload in config is stale", accName)
+							} else {
+								s.Noticef("Reloaded: deleting account [bad claims]: %q", accName)
+								s.accounts.Delete(k)
+							}
+						}
+					} else if preloadAC, verr := s.verifyAccountClaimsForStore(claimJWT); verr == nil && preloadAC != nil && preloadAC.Subject == accName && curJWT != _EMPTY_ {
+						// Preload failed time checks (e.g. expired) while the live account may hold
+						// a newer valid renewal pushed in memory; keep the newer valid claims.
+						if curAC, _, cerr := s.verifyAccountClaims(curJWT); cerr == nil && curAC != nil && curAC.Subject == accName && curAC.IssuedAt > preloadAC.IssuedAt {
+							_ = memResolver.Store(accName, curJWT)
+							s.Noticef("Reloaded: keeping newer claims for account %q; preload in config is stale", accName)
+						} else {
+							s.Noticef("Reloaded: deleting account [removed]: %q", accName)
 							s.accounts.Delete(k)
 						}
 					} else {
