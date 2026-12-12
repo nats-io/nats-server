@@ -2488,15 +2488,28 @@ func (s *Server) SetSystemAccount(accName string) error {
 	if err != nil {
 		return err
 	}
-	acc := s.buildInternalAccount(ac, jwt)
+	acc, built := s.buildInternalAccount(ac, jwt)
 	// Due to race, we need to make sure that we are not
 	// registering twice.
 	if racc := s.registerAccount(acc); racc != nil {
-		return nil
+		if err := s.updateAccountWithClaimJWT(racc, jwt); err != nil && !errors.Is(err, errJWTOlderThanStored) {
+			return err
+		}
+		return s.setSystemAccount(racc)
 	}
+	acc.cmu.Lock()
 	acc.mu.Lock()
-	acc.claimJWT = jwt
+	raced := !built || (acc.claimJWT != _EMPTY_ && acc.claimJWT != jwt)
+	if built && acc.claimJWT == _EMPTY_ {
+		acc.claimJWT = jwt
+	}
 	acc.mu.Unlock()
+	acc.cmu.Unlock()
+	if raced {
+		if err := s.updateAccountWithClaimJWT(acc, jwt); err != nil && !errors.Is(err, errJWTOlderThanStored) {
+			return err
+		}
+	}
 	return s.setSystemAccount(acc)
 }
 
@@ -2955,13 +2968,19 @@ func (s *Server) fetchAccount(name string) (*Account, error) {
 	if accClaims == nil {
 		return nil, err
 	}
-	acc := s.buildInternalAccount(accClaims, claimJWT)
+	acc, built := s.buildInternalAccount(accClaims, claimJWT)
 	// Due to possible race, if registerAccount() returns a non
 	// nil account, it means the same account was already
 	// registered and we should use this one.
 	if racc := s.registerAccount(acc); racc != nil {
 		// Update with the new claims in case they are new.
 		if err = s.updateAccountWithClaimJWT(racc, claimJWT); err != nil {
+			if errors.Is(err, errJWTOlderThanStored) {
+				if racc.IsExpired() {
+					return nil, ErrAccountExpired
+				}
+				return racc, nil
+			}
 			return nil, err
 		}
 		return racc, nil
@@ -2970,8 +2989,12 @@ func (s *Server) fetchAccount(name string) (*Account, error) {
 	// subscriptions properly setup. Do that here.
 	var needImportSubs bool
 
+	acc.cmu.Lock()
 	acc.mu.Lock()
-	acc.claimJWT = claimJWT
+	raced := !built || (acc.claimJWT != _EMPTY_ && acc.claimJWT != claimJWT)
+	if built && acc.claimJWT == _EMPTY_ {
+		acc.claimJWT = claimJWT
+	}
 	if len(acc.imports.services) > 0 {
 		if acc.ic == nil {
 			acc.ic = s.createInternalAccountClient()
@@ -2981,9 +3004,23 @@ func (s *Server) fetchAccount(name string) (*Account, error) {
 	}
 	acc.mu.Unlock()
 
-	// Do these outside the lock.
+	// Install subscriptions under acc.cmu (with acc.mu released) so a concurrent
+	// claims update cannot detach an import before its subscription is registered.
 	if needImportSubs {
 		acc.addAllServiceImportSubs()
+	}
+	acc.cmu.Unlock()
+
+	if raced {
+		if err := s.updateAccountWithClaimJWT(acc, claimJWT); err != nil {
+			if errors.Is(err, errJWTOlderThanStored) {
+				if acc.IsExpired() {
+					return nil, ErrAccountExpired
+				}
+				return acc, nil
+			}
+			return nil, err
+		}
 	}
 
 	return acc, nil
@@ -3157,6 +3194,10 @@ func (s *Server) Start() {
 							if claimJWT, err := fetchAccount(ar, opts.SystemAccount); err != nil {
 								continue
 							} else if err = s.updateAccountWithClaimJWT(sacc, claimJWT); err != nil {
+								if errors.Is(err, errJWTOlderThanStored) {
+									s.Noticef("System account already updated with newer claims")
+									return
+								}
 								continue
 							}
 							s.Noticef("System account fetched and updated")
