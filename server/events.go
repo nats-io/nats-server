@@ -2836,8 +2836,8 @@ func (s *Server) sendAuthErrorEvent(c *client, reason string) {
 		},
 		Sent: DataStats{
 			MsgBytes: MsgBytes{
-				Msgs:  c.inMsgs,
-				Bytes: c.inBytes,
+				Msgs:  atomic.LoadInt64(&c.inMsgs),
+				Bytes: atomic.LoadInt64(&c.inBytes),
 			},
 		},
 		Received: DataStats{
@@ -2898,8 +2898,8 @@ func (s *Server) sendAccountAuthErrorEvent(c *client, acc *Account, reason strin
 		},
 		Sent: DataStats{
 			MsgBytes: MsgBytes{
-				Msgs:  c.inMsgs,
-				Bytes: c.inBytes,
+				Msgs:  atomic.LoadInt64(&c.inMsgs),
+				Bytes: atomic.LoadInt64(&c.inBytes),
 			},
 		},
 		Received: DataStats{
