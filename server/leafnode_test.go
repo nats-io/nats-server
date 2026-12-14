@@ -29,6 +29,7 @@ import (
 	"net/url"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15477,4 +15478,200 @@ func (c *failFirstWriteConn) Write(b []byte) (int, error) {
 		return 0, fmt.Errorf("broken pipe")
 	}
 	return c.Conn.Write(b)
+}
+
+func TestLeafNodeRemoteDrainOnReload(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		disabled bool
+	}{
+		{"removed", false},
+		{"disabled", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			hubTmpl := `
+				server_name: "%s"
+				listen: "127.0.0.1:-1"
+				leafnodes { listen: "127.0.0.1:-1" }
+				cluster {
+					name: "HUB"
+					listen: "127.0.0.1:-1"
+					%s
+				}
+			`
+			hub1Conf := createConfFile(t, fmt.Appendf(nil, hubTmpl, "HUB1", _EMPTY_))
+			hub1, ohub1 := RunServerWithConfig(hub1Conf)
+			defer hub1.Shutdown()
+			hub2Conf := createConfFile(t, fmt.Appendf(nil, hubTmpl, "HUB2",
+				fmt.Sprintf("routes: [\"nats://127.0.0.1:%d\"]", ohub1.Cluster.Port)))
+			hub2, ohub2 := RunServerWithConfig(hub2Conf)
+			defer hub2.Shutdown()
+			checkClusterFormed(t, hub1, hub2)
+
+			leafTmpl := `
+				server_name: "LEAF"
+				listen: "127.0.0.1:-1"
+				leafnodes {
+					reconnect_interval: "50ms"
+					remotes: [ %s ]
+				}
+			`
+			remote1 := fmt.Sprintf(`{ url: "nats://127.0.0.1:%d" }`, ohub1.LeafNode.Port)
+			remote1Off := fmt.Sprintf(`{ url: "nats://127.0.0.1:%d", disabled: true }`, ohub1.LeafNode.Port)
+			remote2 := fmt.Sprintf(`{ url: "nats://127.0.0.1:%d" }`, ohub2.LeafNode.Port)
+			leafConf := createConfFile(t, fmt.Appendf(nil, leafTmpl, remote1))
+			leaf, _ := RunServerWithConfig(leafConf)
+			defer leaf.Shutdown()
+			checkLeafNodeConnected(t, hub1)
+
+			// Every sequence number each subscriber got, and how often.
+			type counts struct {
+				sync.Mutex
+				got map[int]int
+			}
+			receiver := func() (*counts, nats.MsgHandler) {
+				c := &counts{got: map[int]int{}}
+				return c, func(m *nats.Msg) {
+					n, err := strconv.Atoi(string(m.Data))
+					if err != nil {
+						t.Errorf("Unexpected payload %q", m.Data)
+						return
+					}
+					c.Lock()
+					c.got[n]++
+					c.Unlock()
+				}
+			}
+			ncLeaf := natsConnect(t, leaf.ClientURL())
+			defer ncLeaf.Close()
+			ncHub1 := natsConnect(t, hub1.ClientURL())
+			defer ncHub1.Close()
+
+			// Messages from the hub that loses the leafnode to subscribers on the leaf, and the other way.
+			inPlain, cb := receiver()
+			natsSub(t, ncLeaf, "in", cb)
+			inQueue, cb := receiver()
+			natsQueueSub(t, ncLeaf, "in", "q", cb)
+			natsFlush(t, ncLeaf)
+			outPlain, cb := receiver()
+			natsSub(t, ncHub1, "out", cb)
+			outQueue, cb := receiver()
+			natsQueueSub(t, ncHub1, "out", "q", cb)
+			natsFlush(t, ncHub1)
+			checkSubInterest(t, hub1, globalAccountName, "in", time.Second)
+			checkSubInterest(t, leaf, globalAccountName, "out", time.Second)
+
+			var sentIn, sentOut atomic.Int64
+			stop := make(chan struct{})
+			var wg sync.WaitGroup
+			publish := func(nc *nats.Conn, subject string, sent *atomic.Int64) {
+				defer wg.Done()
+				for n := 1; ; n++ {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					if err := nc.Publish(subject, []byte(strconv.Itoa(n))); err != nil {
+						t.Errorf("Error on publish: %v", err)
+						return
+					}
+					sent.Store(int64(n))
+					time.Sleep(50 * time.Microsecond)
+				}
+			}
+			ncPubHub1 := natsConnect(t, hub1.ClientURL())
+			defer ncPubHub1.Close()
+			ncPubLeaf := natsConnect(t, leaf.ClientURL())
+			defer ncPubLeaf.Close()
+			wg.Add(2)
+			go publish(ncPubHub1, "in", &sentIn)
+			go publish(ncPubLeaf, "out", &sentOut)
+
+			// Make before break: the second remote, and the leaf's interest through HUB2 known to HUB1.
+			reloadUpdateConfig(t, leaf, leafConf, fmt.Sprintf(leafTmpl, remote1+", "+remote2))
+			checkLeafNodeConnectedCount(t, leaf, 2)
+			checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+				rz, err := hub1.Routez(&RoutezOptions{SubscriptionsDetail: true})
+				if err != nil {
+					return err
+				}
+				var plain, queue bool
+				for _, r := range rz.Routes {
+					for _, sub := range r.SubsDetail {
+						plain = plain || (sub.Subject == "in" && sub.Queue == _EMPTY_)
+						queue = queue || (sub.Subject == "in" && sub.Queue == "q")
+					}
+				}
+				if !plain || !queue {
+					return fmt.Errorf("HUB1 has no route interest in the leaf's subscriptions yet")
+				}
+				return nil
+			})
+			checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+				lz, err := leaf.Leafz(nil)
+				if err != nil {
+					return err
+				}
+				for _, l := range lz.Leafs {
+					if l.Name == "HUB2" && l.NumSubs > 0 {
+						return nil
+					}
+				}
+				return fmt.Errorf("no interest from HUB2 yet")
+			})
+			time.Sleep(50 * time.Millisecond)
+
+			if test.disabled {
+				reloadUpdateConfig(t, leaf, leafConf, fmt.Sprintf(leafTmpl, remote1Off+", "+remote2))
+			} else {
+				reloadUpdateConfig(t, leaf, leafConf, fmt.Sprintf(leafTmpl, remote2))
+			}
+			checkLeafNodeConnectedCount(t, leaf, 1)
+			checkLeafNodeConnectedCount(t, hub1, 0)
+			time.Sleep(50 * time.Millisecond)
+			close(stop)
+			wg.Wait()
+			natsFlush(t, ncPubHub1)
+			natsFlush(t, ncPubLeaf)
+
+			check := func(name string, c *counts, sent *atomic.Int64, lossless, exactlyOnce bool) {
+				t.Helper()
+				last := int(sent.Load())
+				checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+					c.Lock()
+					defer c.Unlock()
+					if !lossless {
+						return nil
+					}
+					var lost []int
+					for n := 1; n <= last; n++ {
+						if c.got[n] == 0 {
+							lost = append(lost, n)
+						}
+					}
+					if len(lost) > 0 {
+						return fmt.Errorf("%s lost %d of %d messages, first %v", name, len(lost), last, lost[:min(len(lost), 10)])
+					}
+					return nil
+				})
+				if !exactlyOnce {
+					return
+				}
+				c.Lock()
+				defer c.Unlock()
+				for n, times := range c.got {
+					if times > 1 {
+						t.Fatalf("%s got message %d %d times", name, n, times)
+					}
+				}
+			}
+			check("in plain", inPlain, &sentIn, true, false)
+			// HUB1 drops a queue message it matched to the leafnode's queue subscription just before it processed the
+			// LS- for it, as for any queue subscriber that leaves: only duplicates are checked in that direction.
+			check("in queue", inQueue, &sentIn, false, true)
+			check("out plain", outPlain, &sentOut, true, false)
+			check("out queue", outQueue, &sentOut, true, true)
+		})
+	}
 }

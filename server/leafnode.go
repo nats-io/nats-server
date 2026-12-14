@@ -102,6 +102,11 @@ type leaf struct {
 	compression string
 	// This is for GW map replies.
 	gwSub *subscription
+	// Set when the connection of a removed or disabled remote drains: interest from either side is no longer taken.
+	draining bool
+	// PINGs sent and not answered yet. PONGs answer them in order, so once a drain has sent its own PING, the drain
+	// is over when this count is back to zero.
+	pingsOut int
 }
 
 // Used for remote (solicited) leafnodes.
@@ -3177,6 +3182,12 @@ func (c *client) processLeafSub(argo []byte) (err error) {
 		return nil
 	}
 
+	// A draining connection no longer takes interest from the other side.
+	if c.leaf.draining {
+		c.mu.Unlock()
+		return nil
+	}
+
 	acc := c.acc
 	// Guard against LS+ arriving before CONNECT has been processed, which
 	// can happen when compression is enabled.
@@ -3279,6 +3290,56 @@ func (c *client) processLeafSub(argo []byte) (err error) {
 	acc.updateLeafNodes(sub, delta)
 
 	return nil
+}
+
+// drainLeafNode stops the connection of a remote that a configuration reload removed or disabled, without losing
+// the messages that are in flight on it. Another connection of this server, to the same hub cluster, is expected to
+// carry the same interest. The connection:
+//   - stops matching the remote's interest, so this server no longer sends new messages on it;
+//   - sends LS- for every subscription it advertised, queue subscriptions included, after what is already queued;
+//   - sends a PING, keeps reading, and closes on the PONG that answers it. The remote processes its input in
+//     order, so every message it sent before it processed the LS- arrives before that PONG.
+//
+// The wait is bounded by the leafnode ping settings: the ping timer closes a connection whose PINGs go unanswered.
+// A connection that has not finished its handshake (no interest exchanged yet) is closed at once.
+func (c *client) drainLeafNode() {
+	c.mu.Lock()
+	if c.isClosed() || c.leaf.draining {
+		c.mu.Unlock()
+		return
+	}
+	if c.leaf.smap == nil {
+		c.mu.Unlock()
+		c.closeConnection(ClientClosed)
+		return
+	}
+	c.leaf.draining = true
+	acc := c.acc
+	subs := make([]*subscription, 0, len(c.subs))
+	for _, sub := range c.subs {
+		subs = append(subs, sub)
+	}
+	c.mu.Unlock()
+
+	// Out of the account's sublist only: a sender that matched one of them just before still delivers to it, and
+	// that message goes out ahead of the PING. The close cleans up the rest (clearAccountSubs).
+	acc.sl.RemoveBatch(subs)
+
+	c.mu.Lock()
+	if c.isClosed() {
+		c.mu.Unlock()
+		return
+	}
+	var b bytes.Buffer
+	for key := range c.leaf.smap {
+		c.writeLeafSub(&b, key.Value(), 0)
+	}
+	// With no smap, updateSmap sends no more interest on this connection.
+	c.leaf.smap = nil
+	c.enqueueProto(b.Bytes())
+	c.sendPing()
+	c.Noticef("Draining leafnode connection: closing it on the PONG of its last PING")
+	c.mu.Unlock()
 }
 
 // If the leafnode is a solicited, set the connect delay based on default
