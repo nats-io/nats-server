@@ -6361,7 +6361,7 @@ func (o *consumer) checkPending() {
 			}
 			// This will be the index for the next backoff, will set to last element if needed.
 			nbi := dc + 1
-			if dc+1 >= len(o.cfg.BackOff) {
+			if dc >= len(o.cfg.BackOff)-1 {
 				dc = len(o.cfg.BackOff) - 1
 				nbi = dc
 			}
