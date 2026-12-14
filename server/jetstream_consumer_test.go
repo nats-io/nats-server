@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"net/url"
 	os "os"
@@ -991,6 +992,18 @@ func TestJetStreamConsumerIsFilterSubsetOf(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestJetStreamConsumerCheckPendingNoPanicOnRedeliveryCountOverflow(t *testing.T) {
+	o := &consumer{
+		mset:    &stream{store: &memStore{}},
+		cfg:     ConsumerConfig{AckWait: time.Second, BackOff: []time.Duration{time.Second, time.Hour}},
+		pending: map[uint64]*Pending{1: {Sequence: 1, Timestamp: time.Now().Add(-time.Minute).UnixNano()}},
+		rdc:     map[uint64]uint64{1: math.MaxInt},
+		ptmr:    time.NewTimer(time.Hour),
+	}
+	defer o.ptmr.Stop()
+	o.checkPending()
 }
 
 func TestJetStreamConsumerBackOff(t *testing.T) {
