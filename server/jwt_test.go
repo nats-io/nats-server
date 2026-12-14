@@ -9445,11 +9445,17 @@ func TestJWTAccountNATSResolverSyncKeepsDeletedAccount(t *testing.T) {
 	accKp, accPub := createKey(t)
 	accJwt := encodeClaim(t, jwt.NewAccountClaims(accPub), accPub)
 	accCreds := newUser(t, accKp)
+	_, oldPub := createKey(t)
+	oldJwt := encodeClaim(t, jwt.NewAccountClaims(oldPub), oldPub)
 
 	dirs := []string{t.TempDir(), t.TempDir(), t.TempDir()}
 	for _, dir := range dirs {
 		writeJWT(t, dir, syspub, sysJwt)
 		writeJWT(t, dir, accPub, accJwt)
+	}
+	// An older version deleted this account on S1 and S2 by renaming its JWT, which isn't a delete proof.
+	for _, dir := range dirs[:2] {
+		require_NoError(t, os.WriteFile(filepath.Join(dir, oldPub+fileExtension+deletedSuffix), []byte(oldJwt), 0600))
 	}
 	conf := func(name, dir, routes string) string {
 		return createConfFile(t, []byte(fmt.Sprintf(`
@@ -9509,6 +9515,8 @@ func TestJWTAccountNATSResolverSyncKeepsDeletedAccount(t *testing.T) {
 	// S3 comes back with the deleted account still on disk.
 	s3, _ = RunServerWithConfig(conf3)
 	defer s3.Shutdown()
+	l := &captureErrorLogger{errCh: make(chan string, 100)}
+	s3.SetLogger(l, false, false)
 	checkClusterFormed(t, s1, s2, s3)
 
 	// Sync must apply the delete on S3, and not bring the account back on S1 and S2.
@@ -9523,6 +9531,12 @@ func TestJWTAccountNATSResolverSyncKeepsDeletedAccount(t *testing.T) {
 	for _, s := range []*Server{s1, s2, s3} {
 		_, err = nats.Connect(s.ClientURL(), nats.UserCredentials(accCreds), nats.NoReconnect())
 		require_Error(t, err)
+	}
+	// The sync that applied the delete didn't send the older version's tombstone, which S3 would refuse.
+	for len(l.errCh) > 0 {
+		if e := <-l.errCh; strings.Contains(e, "Merging resulted in error") {
+			t.Fatalf("Unexpected error: %s", e)
+		}
 	}
 }
 func TestApplyAccountLimitsDoesNotDisconnectAtExactSubsLimit(t *testing.T) {
