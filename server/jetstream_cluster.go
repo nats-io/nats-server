@@ -6061,7 +6061,25 @@ func (js *jetStream) applyStreamEntries(mset *stream, n RaftNode, ce *CommittedE
 					} else if sp.Request.Keep == 0 {
 						sp.Request.Sequence = purgeSeq
 					} else if isRecovering {
-						continue
+						// A purge that keeps the newest messages can't be replayed as proposed: messages
+						// stored since then would count towards the kept ones. Keep those as well, so the
+						// replay removes exactly what the purge removed, and nothing if that already
+						// reached the store. Skipping the replay loses the purge on a server whose store
+						// had not persisted it when the server stopped.
+						subj := sp.Request.Subject
+						if subj == _EMPTY_ {
+							subj = fwcs
+						}
+						mset.mu.RLock()
+						store := mset.store
+						mset.mu.RUnlock()
+						newer, err := store.FilteredState(sp.LastSeq+1, subj)
+						if err != nil {
+							return 0, err
+						}
+						req := *sp.Request
+						req.Keep += newer.Msgs
+						sp.Request = &req
 					}
 				}
 
