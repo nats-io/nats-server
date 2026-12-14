@@ -798,7 +798,8 @@ func (s *Server) enforceAllowedAlgorithmsAfterReload() {
 					acc.mu.RLock()
 					unchanged := acc.claimJWT == claimJWT
 					acc.mu.RUnlock()
-					if unchanged {
+					// An account the resolver deleted stays expired.
+					if unchanged && !acc.removed.Load() {
 						acc.checkExpiration(&ac.ClaimsData)
 					}
 					acc.cmu.Unlock()
