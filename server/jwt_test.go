@@ -12152,11 +12152,15 @@ func TestJWTOverlappingClaimsUpdatesKeepNewestClaims(t *testing.T) {
 		reload         bool
 		gateSvcExp     bool // block directly on the service exporter lookup to hit the cmu generation gate
 		svcBeforeBlock bool // install svc.old before blocking on missingAcc to verify retirement of detached subs
+		olderEndsFirst bool // release the overtaken older update before the newer one
 	}{
-		{"update arrives during reload reapply", true, false, false},
-		{"second update ends before the first", false, false, false},
-		{"service exporter fetch blocked hits cmu generation gate", false, true, false},
-		{"fast service import before slow stream import retires old subs", false, false, true},
+		{"update arrives during reload reapply", true, false, false, false},
+		{"second update ends before the first", false, false, false, false},
+		{"service exporter fetch blocked hits cmu generation gate", false, true, false, false},
+		{"fast service import before slow stream import retires old subs", false, false, true, false},
+		{"update arrives during reload reapply, reload ends first", true, false, false, true},
+		{"second update ends after the first", false, false, false, true},
+		{"fast service import before slow stream import, older ends first", false, false, true, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			_, missingAcc, _ := NewJwtAccountClaim("missing")
@@ -12281,6 +12285,11 @@ func TestJWTOverlappingClaimsUpdatesKeepNewestClaims(t *testing.T) {
 				<-resolver.blocked
 				// Revocation and DisallowBearer must already be enforced before Phase 3 finishes!
 				require_True(t, acc.checkUserRevoked(userPub, issuedAt))
+				if test.olderEndsFirst {
+					// Overtaken, the older update must leave svc.old and its claims to the newer one.
+					resolver.release(0)
+					require_NoError(t, <-older)
+				}
 				resolver.release(1)
 				require_NoError(t, <-newer)
 			}
@@ -12302,8 +12311,10 @@ func TestJWTOverlappingClaimsUpdatesKeepNewestClaims(t *testing.T) {
 			}
 
 			// Now release older and confirm nothing regresses or leaks.
-			resolver.release(0)
-			require_NoError(t, <-older)
+			if !test.olderEndsFirst {
+				resolver.release(0)
+				require_NoError(t, <-older)
+			}
 
 			acc.mu.RLock()
 			claimJWT := acc.claimJWT
