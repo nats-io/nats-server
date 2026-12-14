@@ -206,13 +206,18 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 			return nil, _EMPTY_, errors.New("auth callout violation: auth callout response is not for server")
 		}
 
-		// Always verify outer response issuer authorization (even when encrypted),
-		// enforcing the unified 2-step rule in operator mode.
+		// Always verify outer response issuer authorization (even when encrypted).
 		if isOperatorMode {
-			if (cr.IssuerAccount == _EMPTY_ && cr.Issuer != account) ||
-				(cr.IssuerAccount != _EMPTY_ && cr.IssuerAccount != account) {
+			// A key other than the account must name the account as issuer account.
+			// Ed25519 signing keys may leave it unset, as callout services did before PQ support.
+			if cr.IssuerAccount == _EMPTY_ {
+				if cr.Issuer != account && nkeys.Algorithm(cr.Issuer) != nkeys.AlgEd25519 {
+					return nil, _EMPTY_, fmt.Errorf("auth callout response signed by %q must set issuer_account to the callout account %q", cr.Issuer, account)
+				}
+			} else if cr.IssuerAccount != account {
 				return nil, _EMPTY_, fmt.Errorf("auth callout response issuer account %q is not the callout account", cr.IssuerAccount)
 			}
+			// The signer must be the callout account or one of its unscoped signing keys.
 			if scope, ok, gen := acc.hasIssuerWithGen(cr.Issuer); !ok || scope != nil {
 				return nil, _EMPTY_, errors.New("auth callout signing key is unknown")
 			} else {
