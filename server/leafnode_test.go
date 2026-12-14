@@ -15524,22 +15524,18 @@ func TestLeafNodeRemoteDrainOnReload(t *testing.T) {
 			defer leaf.Shutdown()
 			checkLeafNodeConnected(t, hub1)
 
-			// Every sequence number each subscriber got, and how often.
-			type counts struct {
-				sync.Mutex
-				got map[int]int
-			}
-			receiver := func() (*counts, nats.MsgHandler) {
-				c := &counts{got: map[int]int{}}
-				return c, func(m *nats.Msg) {
+			// Every sequence number each subscriber got, and how often: sequence number -> *atomic.Int64.
+			var badPayloads atomic.Int64
+			receiver := func() (*sync.Map, nats.MsgHandler) {
+				got := &sync.Map{}
+				return got, func(m *nats.Msg) {
 					n, err := strconv.Atoi(string(m.Data))
 					if err != nil {
-						t.Errorf("Unexpected payload %q", m.Data)
+						badPayloads.Add(1)
 						return
 					}
-					c.Lock()
-					c.got[n]++
-					c.Unlock()
+					times, _ := got.LoadOrStore(n, &atomic.Int64{})
+					times.(*atomic.Int64).Add(1)
 				}
 			}
 			ncLeaf := natsConnect(t, leaf.ClientURL())
@@ -15563,6 +15559,7 @@ func TestLeafNodeRemoteDrainOnReload(t *testing.T) {
 
 			var sentIn, sentOut atomic.Int64
 			stop := make(chan struct{})
+			publishErrors := make(chan error, 2)
 			var wg sync.WaitGroup
 			publish := func(nc *nats.Conn, subject string, sent *atomic.Int64) {
 				defer wg.Done()
@@ -15573,7 +15570,7 @@ func TestLeafNodeRemoteDrainOnReload(t *testing.T) {
 					default:
 					}
 					if err := nc.Publish(subject, []byte(strconv.Itoa(n))); err != nil {
-						t.Errorf("Error on publish: %v", err)
+						publishErrors <- err
 						return
 					}
 					sent.Store(int64(n))
@@ -15632,39 +15629,44 @@ func TestLeafNodeRemoteDrainOnReload(t *testing.T) {
 			time.Sleep(50 * time.Millisecond)
 			close(stop)
 			wg.Wait()
+			close(publishErrors)
+			for err := range publishErrors {
+				require_NoError(t, err)
+			}
 			natsFlush(t, ncPubHub1)
 			natsFlush(t, ncPubLeaf)
 
-			check := func(name string, c *counts, sent *atomic.Int64, lossless, exactlyOnce bool) {
+			check := func(name string, got *sync.Map, sent *atomic.Int64, lossless, exactlyOnce bool) {
 				t.Helper()
 				last := int(sent.Load())
-				checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
-					c.Lock()
-					defer c.Unlock()
-					if !lossless {
-						return nil
-					}
-					var lost []int
-					for n := 1; n <= last; n++ {
-						if c.got[n] == 0 {
-							lost = append(lost, n)
+				if lossless {
+					checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+						var lost []int
+						for n := 1; n <= last; n++ {
+							if _, ok := got.Load(n); !ok {
+								lost = append(lost, n)
+							}
 						}
-					}
-					if len(lost) > 0 {
-						return fmt.Errorf("%s lost %d of %d messages, first %v", name, len(lost), last, lost[:min(len(lost), 10)])
-					}
-					return nil
-				})
+						if len(lost) > 0 {
+							return fmt.Errorf("%s lost %d of %d messages, first %v", name, len(lost), last, lost[:min(len(lost), 10)])
+						}
+						return nil
+					})
+				}
 				if !exactlyOnce {
 					return
 				}
-				c.Lock()
-				defer c.Unlock()
-				for n, times := range c.got {
-					if times > 1 {
-						t.Fatalf("%s got message %d %d times", name, n, times)
+				var duplicates []int
+				got.Range(func(n, times any) bool {
+					if times.(*atomic.Int64).Load() > 1 {
+						duplicates = append(duplicates, n.(int))
 					}
+					return true
+				})
+				if len(duplicates) > 0 {
+					t.Logf("%s got these messages more than once: %v", name, duplicates[:min(len(duplicates), 10)])
 				}
+				require_Len(t, len(duplicates), 0)
 			}
 			check("in plain", inPlain, &sentIn, true, false)
 			// HUB1 drops a queue message it matched to the leafnode's queue subscription just before it processed the
@@ -15672,6 +15674,7 @@ func TestLeafNodeRemoteDrainOnReload(t *testing.T) {
 			check("in queue", inQueue, &sentIn, false, true)
 			check("out plain", outPlain, &sentOut, true, false)
 			check("out queue", outQueue, &sentOut, true, true)
+			require_Equal(t, badPayloads.Load(), 0)
 		})
 	}
 }

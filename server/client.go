@@ -2918,12 +2918,13 @@ func (c *client) processPong() {
 	c.mu.Lock()
 	c.ping.out = 0
 	var drained bool
-	if c.kind == LEAF {
-		// A PONG no PING asked for does not count.
-		if c.leaf.pingsOut > 0 {
-			c.leaf.pingsOut--
+	// A PONG no PING asked for does not count.
+	if c.kind == LEAF && c.leaf.pingsOut > 0 {
+		c.leaf.pingsOut--
+		if c.leaf.drainPongs > 0 {
+			c.leaf.drainPongs--
+			drained = c.leaf.drainPongs == 0
 		}
-		drained = c.leaf.draining && c.leaf.pingsOut == 0
 	}
 	c.rtt = computeRTT(c.rttStart)
 	srv := c.srv

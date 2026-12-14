@@ -104,9 +104,11 @@ type leaf struct {
 	gwSub *subscription
 	// Set when the connection of a removed or disabled remote drains: interest from either side is no longer taken.
 	draining bool
-	// PINGs sent and not answered yet. PONGs answer them in order, so once a drain has sent its own PING, the drain
-	// is over when this count is back to zero.
+	// PINGs sent and not answered yet.
 	pingsOut int
+	// PONGs still owed up to and including the one that answers the drain's PING. PONGs answer PINGs in order, so
+	// the drain is over when this count is back to zero; PINGs sent after the drain's do not delay it.
+	drainPongs int
 }
 
 // Used for remote (solicited) leafnodes.
@@ -3338,6 +3340,7 @@ func (c *client) drainLeafNode() {
 	c.leaf.smap = nil
 	c.enqueueProto(b.Bytes())
 	c.sendPing()
+	c.leaf.drainPongs = c.leaf.pingsOut
 	c.Noticef("Draining leafnode connection: closing it on the PONG of its last PING")
 	c.mu.Unlock()
 }
