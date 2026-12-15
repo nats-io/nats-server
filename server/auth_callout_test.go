@@ -4289,10 +4289,12 @@ func TestAuthCalloutOperatorModeResponseIssuerAccountRequiresKnownSigner(t *test
 	`, ojwt, spub, apub, authJwt, spub, sysJwt)
 
 	const (
-		accountToken      = "--ACCOUNT--"
-		signingKeyToken   = "--SK--"
-		forgedToken       = "--FORGED--"
-		wrongAccountToken = "--WRONG-ACCOUNT--"
+		accountToken                   = "--ACCOUNT--"
+		signingKeyToken                = "--SK--"
+		signingKeyNoIssuerAccountToken = "--SK-NO-ISSUER-ACCOUNT--"
+		forgedToken                    = "--FORGED--"
+		forgedNoIssuerAccountToken     = "--FORGED-NO-ISSUER-ACCOUNT--"
+		wrongAccountToken              = "--WRONG-ACCOUNT--"
 	)
 
 	// A key that is neither the AUTH account nor one of its signing keys.
@@ -4311,9 +4313,14 @@ func TestAuthCalloutOperatorModeResponseIssuerAccountRequiresKnownSigner(t *test
 		case signingKeyToken:
 			cr.IssuerAccount = apub
 			signer = skKp
+		case signingKeyNoIssuerAccountToken:
+			// Services built before PQ support sign with a signing key without setting the issuer account.
+			signer = skKp
 		case forgedToken:
 			// Asserts the AUTH account as issuer but is signed by an unknown key.
 			cr.IssuerAccount = apub
+			signer = forgedKp
+		case forgedNoIssuerAccountToken:
 			signer = forgedKp
 		case wrongAccountToken:
 			// Signed by the AUTH account but asserts another account as issuer.
@@ -4330,9 +4337,10 @@ func TestAuthCalloutOperatorModeResponseIssuerAccountRequiresKnownSigner(t *test
 	ucreds := createBasicAccountUser(t, akp)
 	defer removeFile(t, ucreds)
 
-	// Responses signed by the account or its signing key are accepted.
+	// Responses signed by the account or its signing key are accepted, with or without the issuer account.
 	ac.Connect(nats.UserCredentials(ucreds), nats.Token(accountToken)).Close()
 	ac.Connect(nats.UserCredentials(ucreds), nats.Token(signingKeyToken)).Close()
+	ac.Connect(nats.UserCredentials(ucreds), nats.Token(signingKeyNoIssuerAccountToken)).Close()
 
 	l := &captureWarnLogger{warn: make(chan string, 10)}
 	ac.srv.SetLogger(l, false, false)
@@ -4342,6 +4350,7 @@ func TestAuthCalloutOperatorModeResponseIssuerAccountRequiresKnownSigner(t *test
 	}{
 		// A response signed by an unknown key must be rejected, even if it asserts the AUTH account.
 		{forgedToken, "signing key is unknown"},
+		{forgedNoIssuerAccountToken, "signing key is unknown"},
 		// A response asserting another account as issuer must be rejected.
 		{wrongAccountToken, fmt.Sprintf("issuer account %q is not the callout account", otherPub)},
 	} {
@@ -5528,16 +5537,26 @@ func TestAuthCalloutPQDualXKeyAndCutover(t *testing.T) {
 	require_NoError(t, err)
 	nc2.Close()
 
-	// Outer response signed by P1 without IssuerAccount = A_old must be rejected.
+	// Outer response signed by P1 without IssuerAccount = A_old must be rejected, saying what to set.
 	mu.Lock()
 	respSigner = accP1
 	respIssAccount = ""
 	mu.Unlock()
+	l := &captureWarnLogger{warn: make(chan string, 10)}
+	s.SetLogger(l, false, false)
 	ncBad, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
 	if ncBad != nil {
 		ncBad.Close()
 	}
 	require_Error(t, err)
+	accP1ID, err := accP1.ID()
+	require_NoError(t, err)
+	select {
+	case w := <-l.warn:
+		require_Contains(t, w, fmt.Sprintf("signed by %q must set issuer_account to the callout account %q", accP1ID, accOldPub))
+	case <-time.After(time.Second):
+		t.Fatal("Expected a warning for the missing issuer account")
+	}
 
 	// Outer response signed by a scoped UserScope signing key must be rejected.
 	mu.Lock()

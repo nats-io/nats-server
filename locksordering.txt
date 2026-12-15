@@ -76,9 +76,14 @@ holding eventIdsMu.
 
 The "cmu" lock in the Account serializes claim updates for that account so that
 rebuilding its exports/imports cannot overlap with another update's validity checks.
-It must be acquired before the account lock, and must not be held while updating
-another account (which would take that account's locks in unknown order).
+It must be acquired before jetStream, Server, accountLeafList, Account, and client
+locks, must never be nested inside another account's cmu (cross-account Account.mu
+writes are serialized via Server), and must not be held across lookupAccount. It is
+re-acquired around each service import addition after lookupAccount returns.
 
+    cmu -> jetStream
+    cmu -> Server
+    cmu -> accountLeafList
     cmu -> Account
     cmu -> client
 
