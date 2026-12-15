@@ -2131,6 +2131,18 @@ func (c *client) markConnAsClosed(reason ClosedState) {
 		return
 	}
 	c.flags.set(connMarkedClosed)
+	// An in-process connection is a net.Pipe, which has no buffer: a write
+	// returns only when the peer reads it. A client that is still writing,
+	// such as nats.go sending PING right after CONNECT, does not read until
+	// that write is done, so the final flush of an -ERR (by the writeLoop or
+	// in place) would block until the write deadline. Keep reading and
+	// discarding what the client sends until the connection is closed.
+	if srv, nc := c.srv, c.nc; !skipFlush && c.iproc && srv != nil && nc != nil {
+		srv.startGoRoutine(func() {
+			defer srv.grWG.Done()
+			io.Copy(io.Discard, nc)
+		})
+	}
 	// For a websocket client, unless we are told not to flush, enqueue
 	// a websocket CloseMessage based on the reason.
 	if !skipFlush && c.isWebsocket() && !c.ws.closeSent {
