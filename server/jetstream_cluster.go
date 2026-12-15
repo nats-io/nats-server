@@ -6078,7 +6078,13 @@ func (js *jetStream) applyStreamEntries(mset *stream, n RaftNode, ce *CommittedE
 							return 0, err
 						}
 						req := *sp.Request
-						req.Keep += newer.Msgs
+						// Saturate: a keep that already covers every message must stay a no-op,
+						// not wrap around to zero and purge the whole stream.
+						if newer.Msgs > math.MaxUint64-req.Keep {
+							req.Keep = math.MaxUint64
+						} else {
+							req.Keep += newer.Msgs
+						}
 						sp.Request = &req
 					}
 				}

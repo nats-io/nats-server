@@ -16393,4 +16393,10 @@ func TestJetStreamClusterPurgeExKeepReplayWhileRecovering(t *testing.T) {
 	require_Equal(t, ss.Msgs, 4)
 	require_Equal(t, ss.First, 115)
 	check(99, 11)
+
+	// A keep that already covers every message stays a no-op on replay: adding the messages
+	// stored since the purge must not wrap the keep count around to a full purge.
+	_, err = sjs.applyStreamEntries(mset, mset.raftNode(), purge(110, &JSApiStreamPurgeRequest{Keep: math.MaxUint64}), true, batch)
+	require_NoError(t, err)
+	check(99, 11)
 }
