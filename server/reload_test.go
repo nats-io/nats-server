@@ -8617,6 +8617,107 @@ func TestConfigReloadPQAllowedAlgorithmsParentChainAndProxyKey(t *testing.T) {
 	}
 }
 
+// A reload of the operator or of allowed_algorithms must not bring back an account the resolver deleted.
+func TestConfigReloadKeepsResolverDeletedAccountDeleted(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		operator bool   // re-sign the operator JWT
+		reload   string // config added on reload
+	}{
+		// Reloading the operator reapplies the claims of the loaded accounts.
+		{name: "operator", operator: true},
+		// Reloading allowed_algorithms rechecks the expiration of expired accounts.
+		{name: "allowed_algorithms", reload: `allowed_algorithms: ["ed25519", "ML-DSA-44"]`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			opKP, err := nkeys.CreateOperator()
+			require_NoError(t, err)
+			opPub, err := opKP.PublicKey()
+			require_NoError(t, err)
+			sysKP, err := nkeys.CreateAccount()
+			require_NoError(t, err)
+			sysPub, err := sysKP.PublicKey()
+			require_NoError(t, err)
+			accKP, err := nkeys.CreateAccount()
+			require_NoError(t, err)
+			accPub, err := accKP.PublicKey()
+			require_NoError(t, err)
+
+			dir := t.TempDir()
+			opFile := filepath.Join(dir, "op.jwt")
+			writeOperator := func(name string) {
+				oc := jwt.NewOperatorClaims(opPub)
+				oc.Name = name
+				oc.SystemAccount = sysPub
+				opJWT, err := oc.Encode(opKP)
+				require_NoError(t, err)
+				require_NoError(t, os.WriteFile(opFile, []byte(opJWT), 0600))
+			}
+			writeOperator("O")
+			sysJWT, err := jwt.NewAccountClaims(sysPub).Encode(opKP)
+			require_NoError(t, err)
+			jwtDir := filepath.Join(dir, "jwt")
+			require_NoError(t, os.MkdirAll(jwtDir, 0700))
+			writeJWT(t, jwtDir, sysPub, sysJWT)
+			conf := func(extra string) []byte {
+				return []byte(fmt.Sprintf(`
+					listen: 127.0.0.1:-1
+					operator: %q
+					system_account: %s
+					resolver: { type: full, dir: %q, allow_delete: true }
+					%s
+				`, opFile, sysPub, jwtDir, extra))
+			}
+			confFile := createConfFile(t, conf(_EMPTY_))
+			s, _ := RunServerWithConfig(confFile)
+			defer s.Shutdown()
+
+			sysCreds := newUser(t, sysKP)
+			accCreds := newUser(t, accKP)
+			accJWT, err := jwt.NewAccountClaims(accPub).Encode(opKP)
+			require_NoError(t, err)
+			require_Equal(t, updateJwt(t, s.ClientURL(), sysCreds, accJWT, 1), 1)
+			connect := func() error {
+				nc, err := nats.Connect(s.ClientURL(), nats.UserCredentials(accCreds), nats.NoReconnect())
+				if err == nil {
+					nc.Close()
+				}
+				return err
+			}
+			// Connecting loads the account.
+			require_NoError(t, connect())
+
+			nc := natsConnect(t, s.ClientURL(), nats.UserCredentials(sysCreds))
+			defer nc.Close()
+			delClaim := jwt.NewGenericClaims(opPub)
+			delClaim.Data["accounts"] = []string{accPub}
+			delJWT, err := delClaim.Encode(opKP)
+			require_NoError(t, err)
+			resp, err := nc.Request(accDeleteReqSubj, []byte(delJWT), time.Second)
+			require_NoError(t, err)
+			require_Contains(t, string(resp.Data), "deleted 1 accounts")
+			require_Error(t, connect())
+
+			if test.operator {
+				writeOperator("O2")
+			}
+			changeCurrentConfigContentWithNewContent(t, confFile, conf(test.reload))
+			require_NoError(t, s.Reload())
+			require_Error(t, connect())
+			v, ok := s.accounts.Load(accPub)
+			require_True(t, ok)
+			require_True(t, v.(*Account).IsExpired())
+
+			// A JWT issued after the delete brings the account back.
+			time.Sleep(time.Until(time.Unix(delClaim.IssuedAt+1, 0)))
+			accJWT, err = jwt.NewAccountClaims(accPub).Encode(opKP)
+			require_NoError(t, err)
+			require_Equal(t, updateJwt(t, s.ClientURL(), sysCreds, accJWT, 1), 1)
+			require_NoError(t, connect())
+		})
+	}
+}
+
 func TestConfigReloadPQOperatorSameSubjectAndRejectSubjectChange(t *testing.T) {
 	// Classical O_old -> PQ O_new (ML-DSA-44) subject change requires a restart,
 	// while same-subject operator updates (adding/removing signing keys) succeed live on SIGHUP.

@@ -1854,7 +1854,6 @@ func (s *Server) updateVarzConfigReloadableFields(v *Varz) {
 	v.TrustedOperatorsClaim = opts.TrustedOperators
 	v.AllowedAlgorithms = nil
 	// Shown as accepted, with "ed25519" expanded to also include "ed25519-nkey".
-	// Read from the policy, since a reload sorts opts.AllowedAlgorithms in place to compare it.
 	var expandedAlgs []string
 	if p := s.allowedPolicy.Load(); p != nil {
 		expandedAlgs = p.algs

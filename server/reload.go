@@ -798,7 +798,8 @@ func (s *Server) enforceAllowedAlgorithmsAfterReload() {
 					acc.mu.RLock()
 					unchanged := acc.claimJWT == claimJWT
 					acc.mu.RUnlock()
-					if unchanged {
+					// An account the resolver deleted stays expired.
+					if unchanged && !acc.removed.Load() {
 						acc.checkExpiration(&ac.ClaimsData)
 					}
 					acc.cmu.Unlock()
@@ -2286,6 +2287,11 @@ func diffOptions(s *Server, oldOpts, newOpts *Options) ([]option, error) {
 			oldValue = oldConfig.Field(i).Interface()
 			newValue = newConfig.Field(i).Interface()
 		)
+		// Compared sorted, but kept in the configured order, which varz shows.
+		if optName == "allowedalgorithms" {
+			oldValue = slices.Clone(oldValue.([]string))
+			newValue = slices.Clone(newValue.([]string))
+		}
 		if err := imposeOrder(oldValue); err != nil {
 			return nil, err
 		}
@@ -2423,7 +2429,7 @@ func diffOptions(s *Server, oldOpts, newOpts *Options) ([]option, error) {
 			}
 			diffOpts = append(diffOpts, &trustedOperatorsOption{})
 		case "allowedalgorithms":
-			diffOpts = append(diffOpts, &allowedAlgorithmsOption{newValue: newValue.([]string)})
+			diffOpts = append(diffOpts, &allowedAlgorithmsOption{newValue: newOpts.AllowedAlgorithms})
 		case "maxpayload":
 			diffOpts = append(diffOpts, &maxPayloadOption{newValue: newValue.(int32)})
 		case "pinginterval":

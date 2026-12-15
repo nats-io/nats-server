@@ -394,13 +394,14 @@ func TestMonitorVarzAlgorithms(t *testing.T) {
 
 		changeCurrentConfigContentWithNewContent(t, conf, []byte(`
 			listen: 127.0.0.1:-1
-			allowed_algorithms: ["ML-DSA-65", "ed25519-nkey"]
+			allowed_algorithms: ["ed25519-nkey", "ML-DSA-65"]
 		`))
 		require_NoError(t, s.Reload())
 		v, err = s.Varz(nil)
 		require_NoError(t, err)
-		// A reload sorts list options to compare them.
-		require_Equal(t, strings.Join(v.AllowedAlgorithms, ","), "ML-DSA-65,ed25519-nkey")
+		// Shown in the configured order, though a reload sorts list options to compare them.
+		require_Equal(t, strings.Join(v.AllowedAlgorithms, ","), "ed25519-nkey,ML-DSA-65")
+		require_Equal(t, strings.Join(s.getOpts().AllowedAlgorithms, ","), "ed25519-nkey,ML-DSA-65")
 		// The server's own key is kept through a reload.
 		require_Equal(t, strings.Join(v.KeyAlgorithms, ","), "ed25519")
 	})

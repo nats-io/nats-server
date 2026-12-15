@@ -296,6 +296,7 @@ func (store *DirJWTStore) packWalk(maxJWTs int, tombstones bool, cb func(partial
 	store.Lock()
 	dir := store.directory
 	exp := store.expiration
+	verifyDelete := store.verifyDelete
 	store.Unlock()
 	add := func(line string) {
 		packMsg = append(packMsg, line)
@@ -338,6 +339,12 @@ func (store *DirJWTStore) packWalk(maxJWTs int, tombstones bool, cb func(partial
 				return err
 			}
 			pubKey := strings.TrimSuffix(filepath.Base(path), fileExtension+deletedSuffix)
+			// Peers refuse a tombstone that isn't a valid delete proof, like the deleted JWT older versions kept.
+			if verifyDelete != nil {
+				if _, err := verifyDelete(pubKey, string(jwtBytes)); err != nil {
+					return nil
+				}
+			}
 			add(fmt.Sprintf("%s%s|%s", packTombstonePrefix, pubKey, string(jwtBytes)))
 		}
 		return nil
