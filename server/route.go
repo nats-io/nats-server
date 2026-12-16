@@ -231,7 +231,7 @@ func (c *client) processRoutedOriginClusterMsgArgs(arg []byte) error {
 		c.pa.szb = args[5]
 		c.pa.size = parseSize(args[5])
 	default:
-		// args[2] is our reply indicator. Should be + or | normally.
+		// args[3] is our reply indicator. Should be + or | normally.
 		if len(args[3]) != 1 {
 			return fmt.Errorf("processRoutedOriginClusterMsgArgs Bad or Missing Reply Indicator: '%s'", args[3])
 		}
@@ -240,6 +240,10 @@ func (c *client) processRoutedOriginClusterMsgArgs(arg []byte) error {
 			c.pa.reply = args[4]
 		case '|':
 			c.pa.reply = nil
+		case '-':
+			c.pa.reply, c.pa.skipPS = args[4], true
+		case '/':
+			c.pa.reply, c.pa.skipPS = nil, true
 		default:
 			return fmt.Errorf("processRoutedOriginClusterMsgArgs Bad or Missing Reply Indicator: '%s'", args[3])
 		}
@@ -339,6 +343,10 @@ func (c *client) processRoutedHeaderMsgArgs(arg []byte) error {
 			c.pa.reply = args[3]
 		case '|':
 			c.pa.reply = nil
+		case '-':
+			c.pa.reply, c.pa.skipPS = args[3], true
+		case '/':
+			c.pa.reply, c.pa.skipPS = nil, true
 		default:
 			return fmt.Errorf("processRoutedHeaderMsgArgs Bad or Missing Reply Indicator: '%s'", args[2])
 		}
@@ -433,6 +441,10 @@ func (c *client) processRoutedMsgArgs(arg []byte) error {
 			c.pa.reply = args[3]
 		case '|':
 			c.pa.reply = nil
+		case '-':
+			c.pa.reply, c.pa.skipPS = args[3], true
+		case '/':
+			c.pa.reply, c.pa.skipPS = nil, true
 		default:
 			return fmt.Errorf("processRoutedMsgArgs Bad or Missing Reply Indicator: '%s'", args[2])
 		}

@@ -8174,3 +8174,231 @@ func TestGatewayNoAccountUnsubWhileSwitchingToInterestOnlyMode(t *testing.T) {
 	require_NotNil(t, e)
 	checkGWInterestOnlyMode(t, sb, "A", globalAccountName)
 }
+
+func TestGatewaySvcImportResponseNotDroppedDueToRouteToRoutePlainSubSuppression(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		s1IsOld bool
+		s2IsOld bool
+	}{
+		{"all new", false, false},
+		{"s1 is old", true, false},
+		{"s2 is old", false, true},
+		{"all old", true, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			gwconf := createConfFile(t, []byte(`
+				server_name: GW
+				listen: 127.0.0.1:-1
+				accounts: {
+					SERVICE {
+						users [{user: "svc", password: "pwd"}]
+						exports = [
+							{service: "req.*"}
+						]
+					}
+					REQUESTOR {
+						users [{user: "req", password: "pwd"}]
+						imports = [
+							{service: {account: "SERVICE", subject: "req.echo"}, to: "request"}
+						]
+					}
+				}
+				gateway {
+					listen: 127.0.0.1:-1
+					name: "GW"
+				}
+			`))
+			gw, gwo := RunServerWithConfig(gwconf)
+			defer gw.Shutdown()
+
+			tmpl := `
+				server_name: %s
+				listen: 127.0.0.1:-1
+				cluster {
+					name: LOCAL
+					listen: 127.0.0.1:-1
+					%s
+				}
+				accounts: {
+					SERVICE {
+						users [{user: "svc", password: "pwd"}]
+						exports = [
+							{service: "req.*"}
+						]
+					}
+					REQUESTOR {
+						users [{user: "req", password: "pwd"}]
+						imports = [
+							{service: {account: "SERVICE", subject: "req.echo"}, to: "request"}
+						]
+					}
+				}
+				gateway {
+					name: "LOCAL"
+					listen: 127.0.0.1:-1
+					gateways: [
+						{ name: GW, url: nats://svc:pwd@127.0.0.1:%d }
+					]
+				}
+			`
+			conf := createConfFile(t, fmt.Appendf(nil, tmpl, "S1", _EMPTY_, gwo.Gateway.Port))
+			o1 := LoadConfig(conf)
+			if test.s1IsOld {
+				o1.overrideProto = setServerProtoForTest(RouteProtoSkipPlainSubs - 1)
+			}
+			s1 := RunServer(o1)
+			defer s1.Shutdown()
+
+			waitForInboundGateways(t, s1, 1, time.Second)
+			waitForOutboundGateways(t, s1, 1, time.Second)
+			waitForInboundGateways(t, gw, 1, time.Second)
+			waitForOutboundGateways(t, gw, 1, time.Second)
+
+			routes := fmt.Sprintf("routes: [nats://127.0.0.1:%d]", o1.Cluster.Port)
+			conf = createConfFile(t, fmt.Appendf(nil, tmpl, "S2", routes, gwo.Gateway.Port))
+			o2 := LoadConfig(conf)
+			if test.s2IsOld {
+				o2.overrideProto = setServerProtoForTest(RouteProtoSkipPlainSubs - 1)
+			}
+			s2 := RunServer(o2)
+			defer s2.Shutdown()
+			checkClusterFormed(t, s1, s2)
+			waitForInboundGateways(t, gw, 2, time.Second)
+			waitForOutboundGateways(t, s2, 1, time.Second)
+
+			responder := natsConnect(t, gw.ClientURL(), nats.UserInfo("svc", "pwd"))
+			defer responder.Close()
+			natsSub(t, responder, "req.echo", func(m *nats.Msg) { m.Respond(m.Data) })
+			natsFlush(t, responder)
+
+			checkGWInterestOnlyModeInterestOn(t, s1, "GW", "SERVICE", "req.echo")
+			checkGWInterestOnlyModeInterestOn(t, s2, "GW", "SERVICE", "req.echo")
+
+			reqOnS1 := natsConnect(t, s1.ClientURL(), nats.UserInfo("req", "pwd"))
+			defer reqOnS1.Close()
+			qsub := natsQueueSubSync(t, reqOnS1, "my.replies", "queue")
+			sub := natsSubSync(t, reqOnS1, "my.replies")
+			natsFlush(t, reqOnS1)
+			checkSubInterest(t, s2, "REQUESTOR", "my.replies", time.Second)
+
+			requestor := natsConnect(t, s2.ClientURL(), nats.UserInfo("req", "pwd"))
+			defer requestor.Close()
+			rsub := natsSubSync(t, requestor, "my.replies")
+			// Do not flush, do not check interest. We want the case where the
+			// reply is mapped because the subscription is recent.
+
+			natsPubReq(t, requestor, "request", "my.replies", []byte("hello"))
+
+			for i, sub := range []*nats.Subscription{rsub, sub, qsub} {
+				resp, err := sub.NextMsg(time.Second)
+				if err != nil {
+					t.Logf("Failed to get message for sub[%d]", i)
+				}
+				require_NoError(t, err)
+				require_Equal(t, "hello", string(resp.Data))
+			}
+		})
+	}
+}
+
+func TestGatewayResponseNotDroppedDueToRouteToRoutePlainSubSuppression(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		s1IsOld bool
+		s2IsOld bool
+	}{
+		{"all new", false, false},
+		{"s1 is old", true, false},
+		{"s2 is old", false, true},
+		{"all old", true, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			gwconf := createConfFile(t, []byte(`
+				server_name: GW
+				listen: 127.0.0.1:-1
+				gateway {
+					listen: 127.0.0.1:-1
+					name: "GW"
+				}
+			`))
+			gw, gwo := RunServerWithConfig(gwconf)
+			defer gw.Shutdown()
+
+			tmpl := `
+				server_name: %s
+				listen: 127.0.0.1:-1
+				cluster {
+					name: LOCAL
+					listen: 127.0.0.1:-1
+					%s
+				}
+				gateway {
+					name: "LOCAL"
+					listen: 127.0.0.1:-1
+					gateways: [
+						{ name: GW, url: nats://127.0.0.1:%d }
+					]
+				}
+			`
+			conf := createConfFile(t, fmt.Appendf(nil, tmpl, "S1", _EMPTY_, gwo.Gateway.Port))
+			o1 := LoadConfig(conf)
+			if test.s1IsOld {
+				o1.overrideProto = setServerProtoForTest(RouteProtoSkipPlainSubs - 1)
+			}
+			o1.gatewaysSolicitDelay = 15 * time.Millisecond
+			s1 := RunServer(o1)
+			defer s1.Shutdown()
+
+			waitForInboundGateways(t, s1, 1, time.Second)
+			waitForOutboundGateways(t, s1, 1, time.Second)
+			waitForInboundGateways(t, gw, 1, time.Second)
+			waitForOutboundGateways(t, gw, 1, time.Second)
+
+			routes := fmt.Sprintf("routes: [nats://127.0.0.1:%d]", o1.Cluster.Port)
+			conf = createConfFile(t, fmt.Appendf(nil, tmpl, "S2", routes, gwo.Gateway.Port))
+			o2 := LoadConfig(conf)
+			if test.s2IsOld {
+				o2.overrideProto = setServerProtoForTest(RouteProtoSkipPlainSubs - 1)
+			}
+			o2.gatewaysSolicitDelay = 15 * time.Millisecond
+			s2 := RunServer(o2)
+			defer s2.Shutdown()
+			checkClusterFormed(t, s1, s2)
+			waitForInboundGateways(t, gw, 2, time.Second)
+			waitForOutboundGateways(t, s2, 1, time.Second)
+
+			responder := natsConnect(t, gw.ClientURL())
+			defer responder.Close()
+			natsSub(t, responder, "req.echo", func(m *nats.Msg) { m.Respond(m.Data) })
+			natsFlush(t, responder)
+
+			checkGWInterestOnlyModeInterestOn(t, s1, "GW", globalAccountName, "req.echo")
+			checkGWInterestOnlyModeInterestOn(t, s2, "GW", globalAccountName, "req.echo")
+
+			reqOnS1 := natsConnect(t, s1.ClientURL())
+			defer reqOnS1.Close()
+			qsub := natsQueueSubSync(t, reqOnS1, "my.replies", "queue")
+			sub := natsSubSync(t, reqOnS1, "my.replies")
+			natsFlush(t, reqOnS1)
+			checkSubInterest(t, s2, globalAccountName, "my.replies", time.Second)
+
+			requestor := natsConnect(t, s2.ClientURL())
+			defer requestor.Close()
+			rsub := natsSubSync(t, requestor, "my.replies")
+			// Do not flush, do not check interest. We want the case where the
+			// reply is mapped because the subscription is recent.
+
+			natsPubReq(t, requestor, "req.echo", "my.replies", []byte("hello"))
+
+			for i, sub := range []*nats.Subscription{rsub, sub, qsub} {
+				resp, err := sub.NextMsg(time.Second)
+				if err != nil {
+					t.Logf("Failed to get message for sub[%d]", i)
+				}
+				require_NoError(t, err)
+				require_Equal(t, "hello", string(resp.Data))
+			}
+		})
+	}
+}

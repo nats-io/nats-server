@@ -4066,3 +4066,172 @@ func TestNoRaceNoDroppedMsgOnSubCloseForRouteOrLeafDelivery(t *testing.T) {
 	check(&qs2Count)
 	check(&qs3Count)
 }
+
+func TestNoRaceNoDuplicateForPlainSubDueToFailedRoutedDeliveryToQSub(t *testing.T) {
+	tmpl := `
+		listen: "127.0.0.1:-1"
+		server_name: "%s"
+		cluster {
+			name: "local"
+			listen: "127.0.0.1:-1"
+			%s
+		}
+	`
+	for _, test := range []struct {
+		name      string
+		oldServer bool
+	}{
+		{"same protocol", false},
+		{"different protocol", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			for _, msgsType := range []struct {
+				name    string
+				headers bool
+			}{
+				{"no headers", false},
+				{"with headers", true},
+			} {
+				t.Run(msgsType.name, func(t *testing.T) {
+					conf1 := createConfFile(t, fmt.Appendf(nil, tmpl, "A", _EMPTY_))
+					o1 := LoadConfig(conf1)
+					if test.oldServer {
+						o1.overrideProto = setServerProtoForTest(RouteProtoSkipPlainSubs - 1)
+					}
+					s1 := RunServer(o1)
+					defer s1.Shutdown()
+
+					conf2 := createConfFile(t, fmt.Appendf(nil, tmpl, "B",
+						fmt.Sprintf(`routes: ["nats://127.0.0.1:%d"]`, o1.Cluster.Port)))
+					s2, _ := RunServerWithConfig(conf2)
+					defer s2.Shutdown()
+
+					checkClusterFormed(t, s1, s2)
+					nc2 := natsConnect(t, s2.ClientURL())
+					defer nc2.Close()
+
+					var recvdLast atomic.Int32
+					keepTab := func(m *nats.Msg, count *atomic.Int64) {
+						if m.Subject == "foo.last" {
+							recvdLast.Add(1)
+						} else {
+							count.Add(1)
+						}
+					}
+
+					var q2SubCount atomic.Int64
+					qs2 := natsQueueSub(t, nc2, "foo.>", "queue2", func(m *nats.Msg) {
+						keepTab(m, &q2SubCount)
+					})
+					qs2.SetPendingLimits(-1, -1)
+					natsSubSync(t, nc2, "s2.interest.check")
+					natsFlush(t, nc2)
+
+					checkSubInterest(t, s1, globalAccountName, "s2.interest.check", time.Second)
+
+					nc1 := natsConnect(t, s1.ClientURL())
+					defer nc1.Close()
+
+					var q1SubCount atomic.Int64
+					qs1 := natsQueueSub(t, nc1, "foo.>", "queue1", func(m *nats.Msg) {
+						keepTab(m, &q1SubCount)
+					})
+					qs1.SetPendingLimits(-1, -1)
+					var q3SubCount atomic.Int64
+					qs3 := natsQueueSub(t, nc1, "foo.>", "queue3", func(m *nats.Msg) {
+						keepTab(m, &q3SubCount)
+					})
+					qs3.SetPendingLimits(-1, -1)
+					var plainSubCount atomic.Int64
+					ps := natsSub(t, nc1, "foo.>", func(m *nats.Msg) {
+						keepTab(m, &plainSubCount)
+					})
+					ps.SetPendingLimits(-1, -1)
+					natsSubSync(t, nc1, "s1.interest.check")
+					natsFlush(t, nc1)
+
+					checkSubInterest(t, s2, globalAccountName, "s1.interest.check", time.Second)
+
+					wg := sync.WaitGroup{}
+					wg.Add(1)
+					done := make(chan struct{})
+					go func() {
+						defer wg.Done()
+						for {
+							select {
+							case <-done:
+								nc2.Flush()
+								return
+							default:
+								qs := natsQueueSub(t, nc2, "foo.>", "queue1", func(_ *nats.Msg) {
+									q1SubCount.Add(1)
+								})
+								qs.Drain()
+							}
+						}
+					}()
+
+					var payload = []byte("hello")
+					var total = 10000
+
+					for i := 1; i <= total; i++ {
+						msg := nats.NewMsg(fmt.Sprintf("foo.%d", i))
+						msg.Data = payload
+						if msgsType.headers {
+							msg.Header.Set("SomeHeader", "SomeValue")
+						}
+						err := nc1.PublishMsg(msg)
+						require_NoError(t, err)
+						natsFlush(t, nc1)
+						// Message count received by plain sub should never be greater than "i"
+						if n := int(plainSubCount.Load()); n > i {
+							total = i
+							break
+						}
+					}
+
+					// Stop creation of queue subs on server B.
+					close(done)
+					wg.Wait()
+
+					// We want to make sure that the remote queue subscriber is fully
+					// unregistered from S1 before checking the counts.
+					acc := s1.globalAccount()
+					checkFor(t, time.Second, 15*time.Millisecond, func() error {
+						r := acc.sl.Match("foo.1")
+						for _, qsubs := range r.qsubs {
+							if string(qsubs[0].queue) == "queue1" && len(qsubs) > 1 {
+								return errors.New("remote queue still registered")
+							}
+						}
+						return nil
+					})
+
+					natsPub(t, nc1, "foo.last", []byte("last"))
+					checkFor(t, time.Second, 15*time.Millisecond, func() error {
+						if n := int(recvdLast.Load()); n != 4 {
+							return fmt.Errorf("Only %v out of 4 subscriptions have received the last message", n)
+						}
+						return nil
+					})
+
+					checkCount := func(count *atomic.Int64) {
+						t.Helper()
+						require_Equal(t, int(count.Load()), total)
+					}
+					checkCount(&plainSubCount)
+					checkCount(&q2SubCount)
+					checkCount(&q3SubCount)
+					// For q1SubCount, it is possible that we don't get the exact total
+					// because when a message was assigned to the queue sub on server B
+					// our test may have called Drain() after the server "picked" the
+					// queue subscription but before it was enqueued to the connection.
+					// So just make sure that we get at least 1/2 of the total and that
+					// it is not MORE than the total.
+					n := int(q1SubCount.Load())
+					require_True(t, n >= total/2 && n <= total)
+				})
+			}
+		})
+	}
+}
