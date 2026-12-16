@@ -77,6 +77,10 @@ const (
 	RouteProtoV2
 	// MsgTraceProto indicates that this server understands distributed message tracing.
 	MsgTraceProto
+	// RouteProtoSkipPlainSubs signals that the (route) connection knows how to
+	// handle an incoming message protocol with marker indicating that the server
+	// must skip processing of the plain subscribers.
+	RouteProtoSkipPlainSubs
 )
 
 // Will return the latest server-to-server protocol versions, unless the
@@ -84,7 +88,7 @@ const (
 func (s *Server) getServerProto() int {
 	opts := s.getOpts()
 	// Initialize with the latest protocol version.
-	proto := MsgTraceProto
+	proto := RouteProtoSkipPlainSubs
 	// For tests, we want to be able to make this server behave
 	// as an older server so check this option to see if we should override.
 	if opts.overrideProto < 0 {

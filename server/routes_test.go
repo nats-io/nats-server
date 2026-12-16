@@ -3596,16 +3596,21 @@ func TestRouteParseOriginClusterMsgArgs(t *testing.T) {
 		pacache string
 		reply   string
 		queues  [][]byte
+		skipPS  bool
 	}{
-		{true, "ORIGIN foo 12 345\r\n", "MY_ACCOUNT foo", _EMPTY_, nil},
-		{true, "ORIGIN foo bar 12 345\r\n", "MY_ACCOUNT foo", "bar", nil},
-		{true, "ORIGIN foo + bar queue1 queue2 12 345\r\n", "MY_ACCOUNT foo", "bar", [][]byte{[]byte("queue1"), []byte("queue2")}},
-		{true, "ORIGIN foo | queue1 queue2 12 345\r\n", "MY_ACCOUNT foo", _EMPTY_, [][]byte{[]byte("queue1"), []byte("queue2")}},
+		{true, "ORIGIN foo 12 345\r\n", "MY_ACCOUNT foo", _EMPTY_, nil, false},
+		{true, "ORIGIN foo bar 12 345\r\n", "MY_ACCOUNT foo", "bar", nil, false},
+		{true, "ORIGIN foo + bar queue1 queue2 12 345\r\n", "MY_ACCOUNT foo", "bar", [][]byte{[]byte("queue1"), []byte("queue2")}, false},
+		{true, "ORIGIN foo - bar queue1 queue2 12 345\r\n", "MY_ACCOUNT foo", "bar", [][]byte{[]byte("queue1"), []byte("queue2")}, true},
+		{true, "ORIGIN foo | queue1 queue2 12 345\r\n", "MY_ACCOUNT foo", _EMPTY_, [][]byte{[]byte("queue1"), []byte("queue2")}, false},
+		{true, "ORIGIN foo / queue1 queue2 12 345\r\n", "MY_ACCOUNT foo", _EMPTY_, [][]byte{[]byte("queue1"), []byte("queue2")}, true},
 
-		{false, "ORIGIN MY_ACCOUNT foo 12 345\r\n", "MY_ACCOUNT foo", _EMPTY_, nil},
-		{false, "ORIGIN MY_ACCOUNT foo bar 12 345\r\n", "MY_ACCOUNT foo", "bar", nil},
-		{false, "ORIGIN MY_ACCOUNT foo + bar queue1 queue2 12 345\r\n", "MY_ACCOUNT foo", "bar", [][]byte{[]byte("queue1"), []byte("queue2")}},
-		{false, "ORIGIN MY_ACCOUNT foo | queue1 queue2 12 345\r\n", "MY_ACCOUNT foo", _EMPTY_, [][]byte{[]byte("queue1"), []byte("queue2")}},
+		{false, "ORIGIN MY_ACCOUNT foo 12 345\r\n", "MY_ACCOUNT foo", _EMPTY_, nil, false},
+		{false, "ORIGIN MY_ACCOUNT foo bar 12 345\r\n", "MY_ACCOUNT foo", "bar", nil, false},
+		{false, "ORIGIN MY_ACCOUNT foo + bar queue1 queue2 12 345\r\n", "MY_ACCOUNT foo", "bar", [][]byte{[]byte("queue1"), []byte("queue2")}, false},
+		{false, "ORIGIN MY_ACCOUNT foo - bar queue1 queue2 12 345\r\n", "MY_ACCOUNT foo", "bar", [][]byte{[]byte("queue1"), []byte("queue2")}, true},
+		{false, "ORIGIN MY_ACCOUNT foo | queue1 queue2 12 345\r\n", "MY_ACCOUNT foo", _EMPTY_, [][]byte{[]byte("queue1"), []byte("queue2")}, false},
+		{false, "ORIGIN MY_ACCOUNT foo / queue1 queue2 12 345\r\n", "MY_ACCOUNT foo", _EMPTY_, [][]byte{[]byte("queue1"), []byte("queue2")}, true},
 	} {
 		t.Run(test.args, func(t *testing.T) {
 			c := &client{kind: ROUTER, route: &route{}}
@@ -3615,27 +3620,16 @@ func TestRouteParseOriginClusterMsgArgs(t *testing.T) {
 			if err := c.processRoutedOriginClusterMsgArgs([]byte(test.args)); err != nil {
 				t.Fatalf("Error processing: %v", err)
 			}
-			if string(c.pa.origin) != "ORIGIN" {
-				t.Fatalf("Invalid origin: %q", c.pa.origin)
-			}
-			if string(c.pa.account) != "MY_ACCOUNT" {
-				t.Fatalf("Invalid account: %q", c.pa.account)
-			}
-			if string(c.pa.subject) != "foo" {
-				t.Fatalf("Invalid subject: %q", c.pa.subject)
-			}
-			if string(c.pa.reply) != test.reply {
-				t.Fatalf("Invalid reply: %q", c.pa.reply)
-			}
+			require_Equal(t, string(c.pa.origin), "ORIGIN")
+			require_Equal(t, string(c.pa.account), "MY_ACCOUNT")
+			require_Equal(t, string(c.pa.subject), "foo")
+			require_Equal(t, string(c.pa.reply), test.reply)
 			if !reflect.DeepEqual(c.pa.queues, test.queues) {
 				t.Fatalf("Invalid queues: %v", c.pa.queues)
 			}
-			if c.pa.hdr != 12 {
-				t.Fatalf("Invalid header size: %v", c.pa.hdr)
-			}
-			if c.pa.size != 345 {
-				t.Fatalf("Invalid size: %v", c.pa.size)
-			}
+			require_Equal(t, c.pa.hdr, 12)
+			require_Equal(t, c.pa.size, 345)
+			require_Equal(t, c.pa.skipPS, test.skipPS)
 		})
 	}
 }
@@ -6080,6 +6074,93 @@ func TestRouteCompressionReconnectAfterWriteError(t *testing.T) {
 
 			// The first connection failed, so this requires a reconnect.
 			checkClusterFormed(t, s1, s2)
+		})
+	}
+}
+
+func TestRouteSvcImportResponseNotDroppedDueToRouteToRoutePlainSubSuppression(t *testing.T) {
+	tmpl := `
+		server_name: %s
+		listen: 127.0.0.1:-1
+		cluster {
+			name: local
+			listen: 127.0.0.1:-1
+			%s
+		}
+		accounts: {
+			SERVICE {
+				users [{user: "svc", password: "pwd"}]
+				exports = [
+					{service: "req.*"}
+				]
+			}
+			REQUESTOR {
+				users [{user: "req", password: "pwd"}]
+				imports = [
+					{service: {account: "SERVICE", subject: "req.echo"}, to: "request"}
+				]
+			}
+		}
+	`
+	for _, test := range []struct {
+		name    string
+		s1IsOld bool
+		s2IsOld bool
+	}{
+		{"all new", false, false},
+		{"s1 is old", true, false},
+		{"s2 is old", false, true},
+		{"all old", true, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			conf := createConfFile(t, fmt.Appendf(nil, tmpl, "S1", _EMPTY_))
+			o1 := LoadConfig(conf)
+			if test.s1IsOld {
+				o1.overrideProto = setServerProtoForTest(RouteProtoSkipPlainSubs - 1)
+			}
+			s1 := RunServer(o1)
+			defer s1.Shutdown()
+
+			routes := fmt.Sprintf("routes: [nats://127.0.0.1:%d]", o1.Cluster.Port)
+			conf = createConfFile(t, fmt.Appendf(nil, tmpl, "S2", routes))
+			o2 := LoadConfig(conf)
+			if test.s2IsOld {
+				o2.overrideProto = setServerProtoForTest(RouteProtoSkipPlainSubs - 1)
+			}
+			s2 := RunServer(o2)
+			defer s2.Shutdown()
+			checkClusterFormed(t, s1, s2)
+
+			responder := natsConnect(t, s2.ClientURL(), nats.UserInfo("svc", "pwd"))
+			defer responder.Close()
+			natsSub(t, responder, "req.echo", func(m *nats.Msg) { m.Respond(m.Data) })
+			natsFlush(t, responder)
+
+			checkSubInterest(t, s1, "SERVICE", "req.echo", time.Second)
+
+			reqOnS2 := natsConnect(t, s2.ClientURL(), nats.UserInfo("req", "pwd"))
+			defer reqOnS2.Close()
+			qsub := natsQueueSubSync(t, reqOnS2, "my.replies", "queue")
+			sub := natsSubSync(t, reqOnS2, "my.replies")
+			natsFlush(t, reqOnS2)
+			checkSubInterest(t, s1, "REQUESTOR", "my.replies", time.Second)
+
+			requestor := natsConnect(t, s1.ClientURL(), nats.UserInfo("req", "pwd"))
+			defer requestor.Close()
+			rsub := natsSubSync(t, requestor, "my.replies")
+			natsFlush(t, requestor)
+			checkSubInterest(t, s2, "REQUESTOR", "my.replies", time.Second)
+
+			natsPubReq(t, requestor, "request", "my.replies", []byte("hello"))
+
+			for i, sub := range []*nats.Subscription{rsub, sub, qsub} {
+				resp, err := sub.NextMsg(time.Second)
+				if err != nil {
+					t.Logf("Failed to get message for sub[%d]", i)
+				}
+				require_NoError(t, err)
+				require_Equal(t, "hello", string(resp.Data))
+			}
 		})
 	}
 }

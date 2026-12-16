@@ -3734,7 +3734,7 @@ func (s *subscription) importTargetSubject(subj []byte) []byte {
 }
 
 // Create a message header for routes or leafnodes. Header and origin cluster aware.
-func (c *client) msgHeaderForRouteOrLeaf(subj, reply []byte, rt *routeTarget, acc *Account, noOrigin bool) []byte {
+func (c *client) msgHeaderForRouteOrLeaf(subj, reply []byte, rt *routeTarget, acc *Account, noOrigin, allowSendFromRouteToRoute bool) []byte {
 	hasHeader := c.pa.hdr > 0
 	subclient := rt.sub.client
 	canReceiveHeader := subclient.headers
@@ -3782,12 +3782,32 @@ func (c *client) msgHeaderForRouteOrLeaf(subj, reply []byte, rt *routeTarget, ac
 	mh = append(mh, ' ')
 
 	if len(rt.qs) > 0 {
+		// Unless allowSendFromRouteToRoute is true, if we come from a route and are
+		// sending to another route, it means that we are re-routing a failed delivery
+		// to queue subscribers. Therefore we need to make sure that the remote will
+		// skip processing of plain subscribers (otherwise it would result in duplicate
+		// deliveries) using a special marker.
+		// Connections that do not know about these markers should have been already
+		// excluded by the caller, but just make sure by checking the remote's
+		// protocol version.
+		skipPS := !allowSendFromRouteToRoute && c.kind == ROUTER && kind == ROUTER &&
+			subclient.opts.Protocol >= RouteProtoSkipPlainSubs
 		if len(reply) > 0 {
-			mh = append(mh, "+ "...) // Signal that there is a reply.
+			// Signal that there is a reply.
+			if skipPS {
+				mh = append(mh, "- "...)
+			} else {
+				mh = append(mh, "+ "...)
+			}
 			mh = append(mh, reply...)
 			mh = append(mh, ' ')
 		} else {
-			mh = append(mh, "| "...) // Only queues
+			// Only queues names, no reply.
+			if skipPS {
+				mh = append(mh, "/ "...)
+			} else {
+				mh = append(mh, "| "...)
+			}
 		}
 		mh = append(mh, rt.qs...)
 	} else if len(reply) > 0 {
@@ -5648,14 +5668,19 @@ func (c *client) processMsgResults(acc *Account, r *SublistResult, msg, deliver,
 
 	mt, traceOnly := c.isMsgTraceEnabled()
 	importedFromService := flags&pmrMsgImportedFromService != 0
+	allowSendFromRouteToRoute := flags&pmrAllowSendFromRouteToRoute != 0
 
+	// If we are told to skip processing of plain subscribers, jump to queues.
+	if c.pa.skipPS {
+		goto processQueues
+	}
 	// Loop over all normal subscriptions that match.
 	for _, sub := range r.psubs {
 		// Check if this is a send to a ROUTER. We now process
 		// these after everything else.
 		switch sub.client.kind {
 		case ROUTER:
-			if (c.kind != ROUTER && !c.isSpokeLeafNode()) || (flags&pmrAllowSendFromRouteToRoute != 0) {
+			if (c.kind != ROUTER && !c.isSpokeLeafNode()) || allowSendFromRouteToRoute {
 				c.addSubToRouteTargets(sub)
 			}
 			continue
@@ -5750,6 +5775,7 @@ func (c *client) processMsgResults(acc *Account, r *SublistResult, msg, deliver,
 		}
 	}
 
+processQueues:
 	// Set these up to optionally filter based on the queue lists.
 	// This is for messages received from routes which will have directed
 	// guidance on which queue groups we should deliver to.
@@ -5800,7 +5826,7 @@ func (c *client) processMsgResults(acc *Account, r *SublistResult, msg, deliver,
 		}
 
 	selectQSub:
-		// We will hold onto remote or lead qsubs when we are coming from
+		// We will hold onto route or leaf qsubs when we are coming from
 		// a route or a leaf node just in case we can no longer do local delivery.
 		var rsub, sub *subscription
 		var _ql [32]*subscription
@@ -5822,6 +5848,13 @@ func (c *client) processMsgResults(acc *Account, r *SublistResult, msg, deliver,
 			for i := 0; i < len(qsubs); i++ {
 				sub = qsubs[i]
 				if dst := sub.client.kind; dst == LEAF || dst == ROUTER {
+					// Unless we are explicitly instructed to allow a send from a route to
+					// route, if we come from a route and about to select a route, make sure
+					// that the selected route understands the protocol that knows how to skip
+					// processing of plain subscribers.
+					if !allowSendFromRouteToRoute && dst == ROUTER && sub.client.opts.Protocol < RouteProtoSkipPlainSubs {
+						continue
+					}
 					if dst == LEAF && c.isIsolatedLeafDelivery(sub, leafOrigin, importedFromService) {
 						continue
 					}
@@ -5874,7 +5907,7 @@ func (c *client) processMsgResults(acc *Account, r *SublistResult, msg, deliver,
 
 			// If we are a spoke leaf node make sure to not forward across routes.
 			// This mimics same behavior for normal subs above.
-			if c.kind == LEAF && c.isSpokeLeafNode() && sub.client.kind == ROUTER {
+			if src == LEAF && c.isSpokeLeafNode() && sub.client.kind == ROUTER {
 				continue
 			}
 
@@ -5959,7 +5992,7 @@ func (c *client) processMsgResults(acc *Account, r *SublistResult, msg, deliver,
 				}
 
 				// Make sure deliver is set if inbound from a route.
-				if remapped && (c.kind == GATEWAY || c.kind == ROUTER || c.kind == LEAF) {
+				if remapped && (src == GATEWAY || src == ROUTER || src == LEAF) {
 					deliver = subj
 				}
 				// If we are mapping for a deliver subject we will reverse roles.
@@ -6070,7 +6103,7 @@ sendToRoutesOrLeafs:
 			hset = true
 		}
 
-		mh := c.msgHeaderForRouteOrLeaf(subject, reply, rt, acc, importedFromService)
+		mh := c.msgHeaderForRouteOrLeaf(subject, reply, rt, acc, importedFromService, allowSendFromRouteToRoute)
 		if c.deliverMsg(prodIsMQTT, rt.sub, acc, subject, reply, mh, dmsg, false, dontCheckSubClose) {
 			if flags&pmrCollectQueueNames != 0 {
 				for _, qsub := range rt.qsubs {
