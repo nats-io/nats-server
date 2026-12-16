@@ -16310,3 +16310,93 @@ func TestJetStreamClusterScaleUpPeerNodeCreation(t *testing.T) {
 		})
 	}
 }
+
+func TestJetStreamClusterPurgeExKeepReplayWhileRecovering(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:     "TEST",
+		Subjects: []string{"foo.*"},
+		Replicas: 3,
+	})
+	require_NoError(t, err)
+
+	sl := c.streamLeader(globalAccountName, "TEST")
+	mset, err := sl.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	sjs := sl.getJetStream()
+	batch := &batchApply{}
+
+	purge := func(lastSeq uint64, req *JSApiStreamPurgeRequest) *CommittedEntry {
+		return newCommittedEntry(1, []*Entry{newEntry(EntryNormal, encodeStreamPurge(&streamPurge{
+			Client:  &ClientInfo{Account: globalAccountName},
+			Stream:  "TEST",
+			LastSeq: lastSeq,
+			Request: req,
+		}))})
+	}
+	check := func(firstSeq, msgs uint64) {
+		t.Helper()
+		var state StreamState
+		mset.store.FastState(&state)
+		require_Equal(t, state.FirstSeq, firstSeq)
+		require_Equal(t, state.Msgs, msgs)
+	}
+
+	// The store still holds every message, as on a server that stopped before the purge
+	// reached its store. The purge was proposed when the stream ended at 100, and messages
+	// 101-105 were stored after it, so they must not count towards the 2 it keeps.
+	for i := 0; i < 105; i++ {
+		_, err = js.Publish("foo.0", nil)
+		require_NoError(t, err)
+	}
+	checkFor(t, 2*time.Second, 100*time.Millisecond, func() error {
+		if seq := mset.lastSeq(); seq != 105 {
+			return fmt.Errorf("expected last sequence 105, got %d", seq)
+		}
+		return nil
+	})
+	_, err = sjs.applyStreamEntries(mset, mset.raftNode(), purge(100, &JSApiStreamPurgeRequest{Keep: 2}), true, batch)
+	require_NoError(t, err)
+	check(99, 7)
+
+	// Replaying it again changes nothing, as on a server whose store had the purge.
+	_, err = sjs.applyStreamEntries(mset, mset.raftNode(), purge(100, &JSApiStreamPurgeRequest{Keep: 2}), true, batch)
+	require_NoError(t, err)
+	check(99, 7)
+
+	// The same for a purge filtered on a subject: 10 messages on foo.1 up to sequence 115,
+	// a purge keeping 1 of them, then 3 more on foo.1 stored after it.
+	for i := 0; i < 10; i++ {
+		_, err = js.Publish("foo.1", nil)
+		require_NoError(t, err)
+	}
+	for i := 0; i < 3; i++ {
+		_, err = js.Publish("foo.1", nil)
+		require_NoError(t, err)
+	}
+	checkFor(t, 2*time.Second, 100*time.Millisecond, func() error {
+		if seq := mset.lastSeq(); seq != 118 {
+			return fmt.Errorf("expected last sequence 118, got %d", seq)
+		}
+		return nil
+	})
+	req := &JSApiStreamPurgeRequest{Subject: "foo.1", Keep: 1}
+	_, err = sjs.applyStreamEntries(mset, mset.raftNode(), purge(115, req), true, batch)
+	require_NoError(t, err)
+	ss, err := mset.store.FilteredState(1, "foo.1")
+	require_NoError(t, err)
+	require_Equal(t, ss.Msgs, 4)
+	require_Equal(t, ss.First, 115)
+	check(99, 11)
+
+	// A keep that already covers every message stays a no-op on replay: adding the messages
+	// stored since the purge must not wrap the keep count around to a full purge.
+	_, err = sjs.applyStreamEntries(mset, mset.raftNode(), purge(110, &JSApiStreamPurgeRequest{Keep: math.MaxUint64}), true, batch)
+	require_NoError(t, err)
+	check(99, 11)
+}
