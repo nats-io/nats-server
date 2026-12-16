@@ -15678,3 +15678,81 @@ func TestLeafNodeRemoteDrainOnReload(t *testing.T) {
 		})
 	}
 }
+
+func TestLeafNodeDrainHeartbeatPongBeforeDrainPing(t *testing.T) {
+	hubConf := createConfFile(t, []byte(`
+		listen: "127.0.0.1:-1"
+		leafnodes { listen: "127.0.0.1:-1" }
+	`))
+	hub, ohub := RunServerWithConfig(hubConf)
+	defer hub.Shutdown()
+	leafConf := createConfFile(t, fmt.Appendf(nil, `
+		listen: "127.0.0.1:-1"
+		leafnodes { remotes: [ { url: "nats://127.0.0.1:%d" } ] }
+	`, ohub.LeafNode.Port))
+	leaf, _ := RunServerWithConfig(leafConf)
+	defer leaf.Shutdown()
+	checkLeafNodeConnected(t, leaf)
+
+	// Hub interest, so that drainLeafNode has subscriptions to remove and RemoveBatch takes the sublist lock.
+	nc := natsConnect(t, hub.ClientURL())
+	defer nc.Close()
+	natsSubSync(t, nc, "foo")
+	natsFlush(t, nc)
+	checkSubInterest(t, leaf, globalAccountName, "foo", 2*time.Second)
+
+	var c *client
+	leaf.mu.Lock()
+	for _, l := range leaf.leafs {
+		c = l
+	}
+	leaf.mu.Unlock()
+	c.mu.Lock()
+	acc := c.acc
+	c.mu.Unlock()
+
+	// Holding the sublist lock parks drainLeafNode in RemoveBatch: draining is set, the drain PING is not sent yet.
+	acc.sl.Lock()
+	done := make(chan struct{})
+	go func() {
+		c.drainLeafNode()
+		close(done)
+	}()
+	waitErr := checkForErr(2*time.Second, time.Millisecond, func() error {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if !c.leaf.draining {
+			return fmt.Errorf("drain not started")
+		}
+		return nil
+	})
+	if waitErr == nil {
+		c.mu.Lock()
+		c.sendPing()
+		c.mu.Unlock()
+		waitErr = checkForErr(2*time.Second, time.Millisecond, func() error {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if c.leaf.pingsOut != 0 && !c.isClosed() {
+				return fmt.Errorf("heartbeat PONG not processed yet")
+			}
+			return nil
+		})
+	}
+	c.mu.Lock()
+	closedEarly := c.isClosed()
+	c.mu.Unlock()
+	acc.sl.Unlock()
+	<-done
+	require_NoError(t, waitErr)
+	require_False(t, closedEarly)
+
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if !c.isClosed() {
+			return fmt.Errorf("drain did not close the connection")
+		}
+		return nil
+	})
+}
