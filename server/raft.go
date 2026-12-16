@@ -500,6 +500,7 @@ func (s *Server) initRaftNode(accName string, cfg *RaftConfig, labels pprofLabel
 	s.mu.RLock()
 	if s.sys == nil {
 		s.mu.RUnlock()
+		cfg.Log.Stop()
 		return nil, ErrNoSysAccount
 	}
 	hash := s.sys.shash
