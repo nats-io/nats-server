@@ -1883,6 +1883,18 @@ func (ms *memStore) SubjectForSeq(seq uint64) (string, error) {
 	return _EMPTY_, ErrStoreMsgNotFound
 }
 
+func (ms *memStore) Exists(seq uint64) (bool, error) {
+	ms.mu.RLock()
+	defer ms.mu.RUnlock()
+	if ms.msgs == nil {
+		return false, ErrStoreClosed
+	}
+	if seq > ms.state.LastSeq {
+		return false, ErrStoreEOF
+	}
+	return ms.msgs[seq] != nil, nil
+}
+
 // LoadMsg will lookup the message by sequence number and return it if found.
 func (ms *memStore) LoadMsg(seq uint64, smp *StoreMsg) (*StoreMsg, error) {
 	return ms.loadMsgLocked(seq, smp, true)

@@ -726,6 +726,40 @@ func TestStoreTruncateCleansUpDmap(t *testing.T) {
 	}
 }
 
+func TestStoreExists(t *testing.T) {
+	cfg := StreamConfig{Name: "TEST", Subjects: []string{"foo", "bar"}}
+	testAllStoreAllPermutations(t, false, cfg, func(t *testing.T, store StreamStore) {
+		for _, subj := range []string{"foo", "bar", "foo", "bar", "foo"} {
+			_, _, err := store.StoreMsg(subj, nil, nil, 0)
+			require_NoError(t, err)
+		}
+		n, err := store.PurgeEx("foo", 0, 0)
+		require_NoError(t, err)
+		require_Equal(t, n, 3)
+		check := func(seq uint64, want bool, wantErr error) {
+			t.Helper()
+			exists, err := store.Exists(seq)
+			require_Equal(t, err, wantErr)
+			require_Equal(t, exists, want)
+		}
+		check(0, false, nil)
+		check(1, false, nil)
+		check(2, true, nil)
+		check(3, false, nil)
+		check(4, true, nil)
+		check(5, false, nil)
+		check(6, false, ErrStoreEOF)
+
+		_, err = store.Purge()
+		require_NoError(t, err)
+		check(4, false, nil)
+		check(6, false, ErrStoreEOF)
+
+		require_NoError(t, store.Stop())
+		check(4, false, ErrStoreClosed)
+	})
+}
+
 // https://github.com/nats-io/nats-server/issues/6709
 func TestStorePurgeExZero(t *testing.T) {
 	testAllStoreAllPermutations(

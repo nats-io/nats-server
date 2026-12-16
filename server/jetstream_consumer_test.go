@@ -8021,6 +8021,40 @@ func TestJetStreamConsumerRollupMultiFilterDoesNotSkip(t *testing.T) {
 	require_Equal(t, string(rollupMsg.Data), "periodic")
 }
 
+func TestJetStreamConsumerFilteredPurgeBeyondLastSeq(t *testing.T) {
+	ms, err := newMemStore(&StreamConfig{Name: "TEST", Storage: MemoryStorage})
+	require_NoError(t, err)
+	defer ms.Stop()
+
+	for _, subj := range []string{"msg.keep", "msg.remove", "msg.keep"} {
+		_, _, err := ms.StoreMsg(subj, nil, nil, 0)
+		require_NoError(t, err)
+	}
+
+	// The consumer has replicated delivery of sequence 4 ahead of the local stream.
+	o := &consumer{
+		mset:    &stream{store: ms},
+		pending: make(map[uint64]*Pending),
+		sseq:    5,
+		dseq:    5,
+	}
+	for seq := uint64(1); seq <= 4; seq++ {
+		o.pending[seq] = &Pending{Sequence: seq}
+	}
+	o.leader.Store(true)
+
+	purged, err := ms.PurgeEx("msg.remove", 0, 0)
+	require_NoError(t, err)
+	require_Equal(t, purged, 1)
+	state := ms.State()
+	o.purge(state.FirstSeq, state.LastSeq, true)
+	require_True(t, o.pending[1] != nil)
+	require_True(t, o.pending[2] == nil)
+	require_True(t, o.pending[3] != nil)
+	require_True(t, o.pending[4] != nil)
+	require_Equal(t, o.asflr, 0)
+}
+
 func TestJetStreamConsumerFilteredPurgeMultiFilterDoesNotSkip(t *testing.T) {
 	s := RunBasicJetStreamServer(t)
 	defer s.Shutdown()
