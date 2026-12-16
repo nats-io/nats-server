@@ -80,23 +80,39 @@ func FetchOCSPResponse(link *ChainLink, opts *OCSPPeerConfig, log *Log) ([]byte,
 		return nil, errors.New(ErrNoAvailOCSPServers)
 	}
 
+	isUsableOCSPResponse := func(raw []byte) error {
+		if len(raw) == 0 {
+			return errors.New("empty OCSP response")
+		}
+		if _, err := ocsp.ParseResponseForCert(raw, link.Leaf, link.Issuer); err != nil {
+			return fmt.Errorf("invalid OCSP response: %w", err)
+		}
+		return nil
+	}
+
 	var raw []byte
 	hc := &http.Client{
 		Timeout: timeout,
 	}
 	for _, u := range responders {
-		responderURL := u.String()
-		log.Debugf(DbgMakingCARequest, responderURL)
-		responderURL = strings.TrimSuffix(responderURL, "/")
+		postURL := u.String()
+		log.Debugf(DbgMakingCARequest, postURL)
+		getURL := strings.TrimSuffix(postURL, "/")
 
-		raw, err = postRequestBytes(responderURL, reqDER, hc)
+		raw, err = postRequestBytes(postURL, reqDER, hc)
 		if err == nil {
-			break
+			err = isUsableOCSPResponse(raw)
+			if err == nil {
+				break
+			}
 		}
 
-		raw, err = getRequestBytes(fmt.Sprintf("%s/%s", responderURL, reqEnc), hc)
+		raw, err = getRequestBytes(fmt.Sprintf("%s/%s", getURL, reqEnc), hc)
 		if err == nil {
-			break
+			err = isUsableOCSPResponse(raw)
+			if err == nil {
+				break
+			}
 		}
 	}
 	if err != nil {
