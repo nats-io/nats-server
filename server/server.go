@@ -5395,8 +5395,15 @@ func (s *Server) runLameDuckMode(expected int) {
 		t.Stop()
 		return
 	}
+	var drains []<-chan struct{}
 	for i, client := range clients {
-		client.closeConnection(ServerShutdown)
+		if client.kind == LEAF {
+			if done := client.drainLeafNode(ServerShutdown); done != nil {
+				drains = append(drains, done)
+			}
+		} else {
+			client.closeConnection(ServerShutdown)
+		}
 		if i == len(clients)-1 {
 			break
 		}
@@ -5413,6 +5420,20 @@ func (s *Server) runLameDuckMode(expected int) {
 			}
 		}
 	}
+	// Wait for the leafnode connections to drain, for a second at most. Shutdown closes the rest.
+	t.Reset(time.Second)
+waitForDrains:
+	for _, done := range drains {
+		select {
+		case <-done:
+		case <-t.C:
+			break waitForDrains
+		case <-s.quitCh:
+			t.Stop()
+			return
+		}
+	}
+	t.Stop()
 	s.Shutdown()
 	s.WaitForShutdown()
 }

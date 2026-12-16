@@ -2918,12 +2918,13 @@ func (c *client) processPong() {
 	c.mu.Lock()
 	c.ping.out = 0
 	var drained bool
+	var drainReason ClosedState
 	// A PONG no PING asked for does not count.
 	if c.kind == LEAF && c.leaf.pingsOut > 0 {
 		c.leaf.pingsOut--
 		if c.leaf.drainPongs > 0 {
 			c.leaf.drainPongs--
-			drained = c.leaf.drainPongs == 0
+			drained, drainReason = c.leaf.drainPongs == 0, c.leaf.drainReason
 		}
 	}
 	c.rtt = computeRTT(c.rttStart)
@@ -2951,7 +2952,7 @@ func (c *client) processPong() {
 	}
 	c.mu.Unlock()
 	if drained {
-		c.closeConnection(ClientClosed)
+		c.closeConnection(drainReason)
 		return
 	}
 	if reorderGWs {

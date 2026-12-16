@@ -102,8 +102,12 @@ type leaf struct {
 	compression string
 	// This is for GW map replies.
 	gwSub *subscription
-	// Set when the connection of a removed or disabled remote drains: interest from either side is no longer taken.
+	// Set when the connection drains before a planned close: interest from either side is no longer taken.
 	draining bool
+	// The reason the connection is closed with at the end of its drain.
+	drainReason ClosedState
+	// Closed once a draining connection is closed.
+	drainDone chan struct{}
 	// PINGs sent and not answered yet.
 	pingsOut int
 	// PONGs still owed up to and including the one that answers the drain's PING. PONGs answer PINGs in order, so
@@ -2306,6 +2310,10 @@ func (s *Server) removeLeafNodeConnection(c *client) {
 			// We need to set this to nil for GC to release the connection
 			c.leaf.gwSub = nil
 		}
+		if c.leaf.drainDone != nil {
+			close(c.leaf.drainDone)
+			c.leaf.drainDone = nil
+		}
 		if remote := c.leaf.remote; remote != nil {
 			// If "noReconnect" is true, then we won't attempt to reconnect, so
 			// we will clear the "connect-in-progress" flag. However, if we can
@@ -3294,43 +3302,65 @@ func (c *client) processLeafSub(argo []byte) (err error) {
 	return nil
 }
 
-// drainLeafNode stops the connection of a remote that a configuration reload removed or disabled, without losing
-// the messages that are in flight on it. Another connection of this server, to the same hub cluster, is expected to
-// carry the same interest. The connection:
-//   - stops matching the remote's interest, so this server no longer sends new messages on it;
+// drainLeafNode closes the connection for a planned close, such as a remote removed or disabled by a configuration
+// reload, or lame duck mode, without losing the messages that are in flight on it. Another connection, of this
+// server or of the other side's cluster, is expected to carry the same interest. Either side of the connection can
+// drain it. The connection:
+//   - removes the other side's subscriptions, and the interest they gave routes, gateways and other leafnode
+//     connections, so this server no longer sends new messages on it;
 //   - sends LS- for every subscription it advertised, queue subscriptions included, after what is already queued;
-//   - sends a PING, keeps reading, and closes on the PONG that answers it. The remote processes its input in
-//     order, so every message it sent before it processed the LS- arrives before that PONG.
+//   - sends a PING, keeps reading, and is closed with the given reason on the PONG that answers it. The other side
+//     processes its input in order, so every message it sent before it processed the LS- arrives before that PONG.
+//     A message that the other side matched just before it processed the LS-, but wrote after that PONG, is lost
+//     on this connection, as for any subscription that goes away.
 //
-// The wait is bounded by the leafnode ping settings: the ping timer closes a connection whose PINGs go unanswered.
+// A solicited connection does not reconnect after it drains. The wait is bounded by the ping settings of both
+// sides: a connection whose PINGs go unanswered is closed as stale. A shutdown closes a draining connection at once.
 // A connection that has not finished its handshake (no interest exchanged yet) is closed at once.
-func (c *client) drainLeafNode() {
+//
+// Returns a channel that is closed once the connection is closed, or nil if it is already closed.
+func (c *client) drainLeafNode(reason ClosedState) <-chan struct{} {
 	c.mu.Lock()
-	if c.isClosed() || c.leaf.draining {
+	if c.isClosed() {
 		c.mu.Unlock()
-		return
+		return nil
 	}
+	if c.leaf.draining {
+		c.leaf.drainReason = reason
+		done := c.leaf.drainDone
+		c.mu.Unlock()
+		return done
+	}
+	c.flags.set(noReconnect)
 	if c.leaf.smap == nil {
 		c.mu.Unlock()
-		c.closeConnection(ClientClosed)
-		return
+		c.closeConnection(reason)
+		return nil
 	}
 	c.leaf.draining = true
-	acc := c.acc
+	c.leaf.drainReason = reason
+	c.leaf.drainDone = make(chan struct{})
+	done := c.leaf.drainDone
+	acc, spoke := c.acc, c.isSpokeLeafNode()
 	subs := make([]*subscription, 0, len(c.subs))
-	for _, sub := range c.subs {
+	for sid, sub := range c.subs {
 		subs = append(subs, sub)
+		delete(c.subs, sid)
 	}
 	c.mu.Unlock()
 
-	// Out of the account's sublist only: a sender that matched one of them just before still delivers to it, and
-	// that message goes out ahead of the PING. The close cleans up the rest (clearAccountSubs).
+	// As if the other side had sent LS- for each of them. A sender that matched one of them just before still
+	// delivers to it: leafnode deliveries do not check whether the subscription is closed.
 	acc.sl.RemoveBatch(subs)
+	for _, sub := range subs {
+		c.unsubscribe(acc, sub, true, false)
+		c.removeLeafSubInterest(acc, sub, spoke)
+	}
 
 	c.mu.Lock()
 	if c.isClosed() {
 		c.mu.Unlock()
-		return
+		return done
 	}
 	var b bytes.Buffer
 	for key := range c.leaf.smap {
@@ -3343,6 +3373,7 @@ func (c *client) drainLeafNode() {
 	c.leaf.drainPongs = c.leaf.pingsOut
 	c.Noticef("Draining leafnode connection: closing it on the PONG of its last PING")
 	c.mu.Unlock()
+	return done
 }
 
 // If the leafnode is a solicited, set the connect delay based on default
@@ -3366,8 +3397,6 @@ func (c *client) handleLeafNodeLoop(sendErr bool) {
 func (c *client) processLeafUnsub(arg []byte) error {
 	// Indicate any activity, so pub and sub or unsubs.
 	c.in.subs++
-
-	srv := c.srv
 
 	c.mu.Lock()
 	if c.isClosed() {
@@ -3393,24 +3422,33 @@ func (c *client) processLeafUnsub(arg []byte) error {
 		c.mu.Unlock()
 		return nil
 	}
+	// Removed under the lock so that a drain does not remove it a second time.
+	delete(c.subs, string(arg))
+	c.mu.Unlock()
+
+	c.unsubscribe(acc, sub, true, true)
+	c.removeLeafSubInterest(acc, sub, spoke)
+	return nil
+}
+
+// removeLeafSubInterest removes the interest that a subscription of the other side, already removed from c.subs,
+// gave routes, gateways and other leafnode connections.
+// Client lock MUST NOT be held on entry.
+func (c *client) removeLeafSubInterest(acc *Account, sub *subscription, spoke bool) {
 	delta := int32(1)
 	if len(sub.queue) > 0 {
 		delta = sub.qw
 	}
-	c.mu.Unlock()
-
-	c.unsubscribe(acc, sub, true, true)
 	if !spoke {
 		// If we are routing subtract from the route map for the associated account.
-		srv.updateRouteSubscriptionMap(acc, sub, -delta)
+		c.srv.updateRouteSubscriptionMap(acc, sub, -delta)
 		// Gateways
-		if srv.gateway.enabled {
-			srv.gatewayUpdateSubInterest(acc.Name, sub, -delta)
+		if c.srv.gateway.enabled {
+			c.srv.gatewayUpdateSubInterest(acc.Name, sub, -delta)
 		}
 	}
 	// Now check on leafnode updates for other leaf nodes.
 	acc.updateLeafNodes(sub, -delta)
-	return nil
 }
 
 func (c *client) processLeafHeaderMsgArgs(arg []byte) error {

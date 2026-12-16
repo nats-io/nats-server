@@ -1762,7 +1762,7 @@ func (l *leafNodeOption) Apply(s *Server) {
 	}
 	// Drain the connections of the remotes that have been disabled or removed.
 	for _, c := range drain {
-		c.drainLeafNode()
+		c.drainLeafNode(ClientClosed)
 	}
 	// Start the ones that have been enabled.
 	for _, r := range enable {
