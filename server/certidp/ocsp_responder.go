@@ -14,6 +14,7 @@
 package certidp
 
 import (
+	"bytes"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -48,6 +49,18 @@ func FetchOCSPResponse(link *ChainLink, opts *OCSPPeerConfig, log *Log) ([]byte,
 		return io.ReadAll(resp.Body)
 	}
 
+	postRequestBytes := func(u string, reqDER []byte, hc *http.Client) ([]byte, error) {
+		resp, err := hc.Post(u, "application/ocsp-request", bytes.NewReader(reqDER))
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf(ErrBadResponderHTTPStatus, resp.StatusCode)
+		}
+		return io.ReadAll(resp.Body)
+	}
+
 	// Request documentation:
 	// https://tools.ietf.org/html/rfc6960#appendix-A.1
 
@@ -58,10 +71,23 @@ func FetchOCSPResponse(link *ChainLink, opts *OCSPPeerConfig, log *Log) ([]byte,
 
 	reqEnc := encodeOCSPRequest(reqDER)
 
+	if link.OCSPWebEndpoints == nil {
+		return nil, errors.New(ErrNoAvailOCSPServers)
+	}
 	responders := *link.OCSPWebEndpoints
 
 	if len(responders) == 0 {
 		return nil, errors.New(ErrNoAvailOCSPServers)
+	}
+
+	isUsableOCSPResponse := func(raw []byte) error {
+		if len(raw) == 0 {
+			return errors.New("empty OCSP response")
+		}
+		if _, err := ocsp.ParseResponseForCert(raw, link.Leaf, link.Issuer); err != nil {
+			return fmt.Errorf("invalid OCSP response: %w", err)
+		}
+		return nil
 	}
 
 	var raw []byte
@@ -69,12 +95,24 @@ func FetchOCSPResponse(link *ChainLink, opts *OCSPPeerConfig, log *Log) ([]byte,
 		Timeout: timeout,
 	}
 	for _, u := range responders {
-		responderURL := u.String()
-		log.Debugf(DbgMakingCARequest, responderURL)
-		responderURL = strings.TrimSuffix(responderURL, "/")
-		raw, err = getRequestBytes(fmt.Sprintf("%s/%s", responderURL, reqEnc), hc)
+		postURL := u.String()
+		log.Debugf(DbgMakingCARequest, postURL)
+		getURL := strings.TrimSuffix(postURL, "/")
+
+		raw, err = postRequestBytes(postURL, reqDER, hc)
 		if err == nil {
-			break
+			err = isUsableOCSPResponse(raw)
+			if err == nil {
+				break
+			}
+		}
+
+		raw, err = getRequestBytes(fmt.Sprintf("%s/%s", getURL, reqEnc), hc)
+		if err == nil {
+			err = isUsableOCSPResponse(raw)
+			if err == nil {
+				break
+			}
 		}
 	}
 	if err != nil {
