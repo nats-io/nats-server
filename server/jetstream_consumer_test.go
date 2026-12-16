@@ -15775,3 +15775,131 @@ func TestJetStreamConsumerNakDelayWithBackOff(t *testing.T) {
 	require_NoError(t, err)
 	require_LessThan(t, time.Since(start), 300*time.Millisecond)
 }
+
+func TestJetStreamConsumerPushDidNotDeliverRedeliversOnInterest(t *testing.T) {
+	test := func(t *testing.T, disconnect bool) {
+		s := RunBasicJetStreamServer(t)
+		defer s.Shutdown()
+
+		nc, js := jsClientConnect(t, s)
+		defer nc.Close()
+
+		mset, err := s.globalAccount().addStream(&StreamConfig{Name: "TEST", Subjects: []string{"foo"}})
+		require_NoError(t, err)
+
+		sl := s.globalAccount().sl
+		var ssub *subscription
+		if disconnect {
+			sub := natsSubSync(t, nc, "deliver")
+			defer sub.Unsubscribe()
+			natsFlush(t, nc)
+			r := sl.Match("deliver")
+			require_Len(t, len(r.psubs), 1)
+			ssub = r.psubs[0]
+		}
+
+		// Paused, so redeliveries are only sent once resumed.
+		pauseUntil := time.Now().Add(time.Hour)
+		o, err := mset.addConsumer(&ConsumerConfig{
+			Durable:        "CONSUMER",
+			DeliverSubject: "deliver",
+			AckPolicy:      AckExplicit,
+			AckWait:        time.Minute,
+			PauseUntil:     &pauseUntil,
+		})
+		require_NoError(t, err)
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+
+		// Simulate the message being delivered right as the last subscriber leaves.
+		o.mu.Lock()
+		o.sseq, o.dseq = 2, 2
+		o.trackPending(1, 1)
+		o.mu.Unlock()
+		if disconnect {
+			// On disconnect the subscription is closed before it's removed from the sublist.
+			ssub.close()
+		}
+		o.didNotDeliver(1, "deliver")
+		o.mu.RLock()
+		requeued := o.onRedeliverQueue(1)
+		o.mu.RUnlock()
+		require_True(t, requeued)
+		if disconnect {
+			require_NoError(t, sl.Remove(ssub))
+		}
+
+		// Should be redelivered when interest returns, not only after AckWait.
+		nc2 := natsConnect(t, s.ClientURL())
+		defer nc2.Close()
+		sub := natsSubSync(t, nc2, "deliver")
+		natsFlush(t, nc2)
+		o.mu.Lock()
+		o.cfg.PauseUntil = nil
+		o.signalNewMessages()
+		o.mu.Unlock()
+		msg, err := sub.NextMsg(2 * time.Second)
+		require_NoError(t, err)
+		meta, err := msg.Metadata()
+		require_NoError(t, err)
+		require_Equal(t, meta.Sequence.Stream, 1)
+	}
+
+	t.Run("NoInterest", func(t *testing.T) { test(t, false) })
+	t.Run("Disconnect", func(t *testing.T) { test(t, true) })
+}
+
+func TestJetStreamConsumerPushDidNotDeliverNoRequeue(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc := natsConnect(t, s.ClientURL())
+	defer nc.Close()
+
+	mset, err := s.globalAccount().addStream(&StreamConfig{Name: "TEST", Subjects: []string{"foo"}})
+	require_NoError(t, err)
+	natsPub(t, nc, "foo", nil)
+
+	requireNotRequeued := func(o *consumer) {
+		t.Helper()
+		o.didNotDeliver(1, o.cfg.DeliverSubject)
+		o.mu.RLock()
+		requeued := o.onRedeliverQueue(1)
+		o.mu.RUnlock()
+		require_False(t, requeued)
+	}
+
+	// With interest the delivery failed for another reason, must not be retried in a loop.
+	sub := natsSubSync(t, nc, "deliver.explicit")
+	defer sub.Unsubscribe()
+	natsFlush(t, nc)
+	o, err := mset.addConsumer(&ConsumerConfig{Durable: "EXPLICIT", DeliverSubject: "deliver.explicit", AckPolicy: AckExplicit, AckWait: time.Minute})
+	require_NoError(t, err)
+	_, err = sub.NextMsg(2 * time.Second)
+	require_NoError(t, err)
+	requireNotRequeued(o)
+	_, err = sub.NextMsg(250 * time.Millisecond)
+	require_Error(t, err, nats.ErrTimeout)
+
+	// Can't be redelivered after reaching MaxDeliver, that's left to AckWait.
+	sub = natsSubSync(t, nc, "deliver.max")
+	natsFlush(t, nc)
+	o, err = mset.addConsumer(&ConsumerConfig{Durable: "MAX", DeliverSubject: "deliver.max", AckPolicy: AckExplicit, AckWait: time.Minute, MaxDeliver: 1})
+	require_NoError(t, err)
+	_, err = sub.NextMsg(2 * time.Second)
+	require_NoError(t, err)
+	require_NoError(t, sub.Unsubscribe())
+	natsFlush(t, nc)
+	requireNotRequeued(o)
+
+	// AckNone has nothing pending to redeliver.
+	sub = natsSubSync(t, nc, "deliver.none")
+	natsFlush(t, nc)
+	o, err = mset.addConsumer(&ConsumerConfig{Durable: "NONE", DeliverSubject: "deliver.none", AckPolicy: AckNone})
+	require_NoError(t, err)
+	_, err = sub.NextMsg(2 * time.Second)
+	require_NoError(t, err)
+	require_NoError(t, sub.Unsubscribe())
+	natsFlush(t, nc)
+	requireNotRequeued(o)
+}
