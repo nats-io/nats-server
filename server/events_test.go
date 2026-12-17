@@ -4365,11 +4365,8 @@ func benchConnectClose(b *testing.B, s *Server, accounts int) {
 	}
 }
 
-// accConnsUpdate takes no server lock, so it can run while Shutdown clears the
-// eventing state it reads. This hammers it, and connects and closes clients,
-// while the server shuts down: the race detector must stay quiet, nothing may
-// panic, and no account may be left with its connection heartbeat timer armed,
-// since a timer that nothing stops keeps the account, and the server, reachable.
+// Hammers accConnsUpdate while the server shuts down: no races, no panics, and
+// no account left with its heartbeat timer armed.
 func TestSystemAccountAccConnsUpdateDuringShutdown(t *testing.T) {
 	const accounts = 4
 	for i := 0; i < 20; i++ {
@@ -4430,9 +4427,7 @@ func TestSystemAccountAccConnsUpdateDuringShutdown(t *testing.T) {
 	}
 }
 
-// A leafnode connection is counted in its account like a client, and its
-// removal during shutdown calls accConnsUpdate too. Same checks as above, with
-// leafnodes connected to the hub that is shutting down.
+// Same as above, but with leafnode connections to a hub that is shutting down.
 func TestSystemAccountAccConnsUpdateLeafNodeShutdown(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		t.Run(fmt.Sprintf("iteration=%d", i), func(t *testing.T) {
@@ -4513,10 +4508,8 @@ func TestSystemAccountAccConnsUpdateLeafNodeShutdown(t *testing.T) {
 	}
 }
 
-// A call that loaded the system send queue before shutdown can reach the account
-// after clearEventing. That empties a.clients but not a.sysclients, so an account
-// with internal clients, such as the system account, would count below zero and
-// arm its connections timer with nothing left to clear it.
+// A stale queue reaching the system account after clearEventing must not arm
+// its connections timer with nothing left to clear it.
 func TestSystemAccountAccConnsUpdateStaleQueueAfterShutdown(t *testing.T) {
 	s := runServerWithAccounts(t, 2)
 	defer s.Shutdown()
