@@ -20061,3 +20061,58 @@ func TestFileStoreLogBackedFollowsWriteMode(t *testing.T) {
 		})
 	})
 }
+
+func TestFileStoreFlushStreamStateLoopPermissionErrorNoDeadlock(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("Requires POSIX directory permission checks")
+	}
+
+	orig := flushStreamStateInterval
+	flushStreamStateInterval = 10 * time.Millisecond
+	defer func() { flushStreamStateInterval = orig }()
+
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:     "TEST",
+		Subjects: []string{"foo"},
+		Storage:  nats.FileStorage,
+	})
+	require_NoError(t, err)
+	_, err = js.Publish("foo", []byte("hello"))
+	require_NoError(t, err)
+
+	mset, err := s.GlobalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	fs := mset.store.(*fileStore)
+	mdir := filepath.Join(fs.fcfg.StoreDir, msgDir)
+	indexPath := filepath.Join(mdir, streamStreamStateFile)
+	defer func() {
+		os.Chmod(mdir, defaultDirPerms)
+		os.Chmod(indexPath, defaultFilePerms)
+	}()
+
+	fs.mu.RLock()
+	done := fs.fsld
+	fs.mu.RUnlock()
+
+	require_NoError(t, os.Chmod(mdir, 0o555))
+	if err := os.Chmod(indexPath, 0o444); err != nil && !os.IsNotExist(err) {
+		require_NoError(t, err)
+	}
+	fs.mu.Lock()
+	fs.dirty++
+	fs.mu.Unlock()
+
+	require_ChanRead(t, done, 5*time.Second)
+	checkFor(t, 5*time.Second, 20*time.Millisecond, func() error {
+		if s.JetStreamEnabled() {
+			return errors.New("JetStream still enabled")
+		}
+		return nil
+	})
+}

@@ -12703,16 +12703,18 @@ const (
 	fullStateVersion    = uint8(5) // What is the current version written out to index.db?
 )
 
+// Make sure we do not try to write full stream state out too fast.
+var flushStreamStateInterval = 2 * time.Minute
+
 // This go routine periodically writes out our full stream state index.
 func (fs *fileStore) flushStreamStateLoop(qch, done chan struct{}) {
 	// Signal we are done on exit.
 	defer close(done)
 
-	// Make sure we do not try to write these out too fast.
 	// Spread these out for large numbers on a server restart.
-	const writeThreshold = 2 * time.Minute
-	writeJitter := time.Duration(mrand.Int64N(int64(30 * time.Second)))
-	t := time.NewTicker(writeThreshold + writeJitter)
+	interval := flushStreamStateInterval
+	writeJitter := time.Duration(mrand.Int64N(int64(max(interval/4, time.Nanosecond))))
+	t := time.NewTicker(interval + writeJitter)
 	defer t.Stop()
 
 	for {
@@ -12723,7 +12725,7 @@ func (fs *fileStore) flushStreamStateLoop(qch, done chan struct{}) {
 				fs.warn("File system permission denied when flushing stream state, disabling JetStream: %v", err)
 				// messages in block cache could be lost in the worst case.
 				// In the clustered mode it is very highly unlikely as a result of replication.
-				fs.srv.ShutdownJetStream()
+				go fs.srv.ShutdownJetStream()
 				return
 			}
 
