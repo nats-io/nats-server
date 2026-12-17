@@ -2792,6 +2792,9 @@ func (c *client) sendRTTPingLocked() bool {
 func (c *client) sendPing() {
 	c.rttStart = time.Now().UTC()
 	c.ping.out++
+	if c.kind == LEAF {
+		c.leaf.pingsOut++
+	}
 	if c.trace {
 		c.traceOutOp("PING", nil)
 	}
@@ -2914,6 +2917,16 @@ func (c *client) processPing() {
 func (c *client) processPong() {
 	c.mu.Lock()
 	c.ping.out = 0
+	var drained bool
+	var drainReason ClosedState
+	// A PONG no PING asked for does not count.
+	if c.kind == LEAF && c.leaf.pingsOut > 0 {
+		c.leaf.pingsOut--
+		if c.leaf.drainPongs > 0 {
+			c.leaf.drainPongs--
+			drained, drainReason = c.leaf.drainPongs == 0, c.leaf.drainReason
+		}
+	}
 	c.rtt = computeRTT(c.rttStart)
 	srv := c.srv
 	reorderGWs := c.kind == GATEWAY && c.gw.outbound
@@ -2938,6 +2951,10 @@ func (c *client) processPong() {
 		c.updateS2AutoCompressionLevel(co, &c.leaf.compression)
 	}
 	c.mu.Unlock()
+	if drained {
+		c.closeConnection(drainReason)
+		return
+	}
 	if reorderGWs {
 		srv.gateway.orderOutboundConnections()
 	}

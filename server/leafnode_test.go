@@ -29,6 +29,8 @@ import (
 	"net/url"
 	"os"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15554,4 +15556,566 @@ func (c *failFirstWriteConn) Write(b []byte) (int, error) {
 		return 0, fmt.Errorf("broken pipe")
 	}
 	return c.Conn.Write(b)
+}
+
+// leafDrainCounter counts how many times a subscriber got each sequence number sent by a leafDrainPublisher.
+type leafDrainCounter struct {
+	got sync.Map // sequence number -> *atomic.Int64
+	bad atomic.Int64
+}
+
+func (lc *leafDrainCounter) handler(m *nats.Msg) {
+	n, err := strconv.Atoi(string(m.Data))
+	if err != nil {
+		lc.bad.Add(1)
+		return
+	}
+	times, _ := lc.got.LoadOrStore(n, &atomic.Int64{})
+	times.(*atomic.Int64).Add(1)
+}
+
+// Waits until every sequence number up to last has arrived if lossless, and fails on one that arrived more than
+// once if exactlyOnce.
+func (lc *leafDrainCounter) check(t *testing.T, name string, last int, lossless, exactlyOnce bool) {
+	t.Helper()
+	require_Equal(t, lc.bad.Load(), 0)
+	if lossless {
+		checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+			var lost []int
+			for n := 1; n <= last; n++ {
+				if _, ok := lc.got.Load(n); !ok {
+					lost = append(lost, n)
+				}
+			}
+			if len(lost) > 0 {
+				return fmt.Errorf("%s lost %d of %d messages, first %v", name, len(lost), last, lost[:min(len(lost), 10)])
+			}
+			return nil
+		})
+	}
+	if !exactlyOnce {
+		return
+	}
+	var duplicates []int
+	lc.got.Range(func(n, times any) bool {
+		if times.(*atomic.Int64).Load() > 1 {
+			duplicates = append(duplicates, n.(int))
+		}
+		return true
+	})
+	if len(duplicates) > 0 {
+		t.Logf("%s got these messages more than once: %v", name, duplicates[:min(len(duplicates), 10)])
+	}
+	require_Len(t, len(duplicates), 0)
+}
+
+// leafDrainPublisher publishes increasing sequence numbers on a subject until it is stopped.
+type leafDrainPublisher struct {
+	nc   *nats.Conn
+	sent atomic.Int64
+	quit chan struct{}
+	done chan error
+}
+
+func startLeafDrainPublisher(t *testing.T, url, subject string) *leafDrainPublisher {
+	t.Helper()
+	p := &leafDrainPublisher{nc: natsConnect(t, url), quit: make(chan struct{}), done: make(chan error, 1)}
+	t.Cleanup(p.nc.Close)
+	go func() {
+		for n := 1; ; n++ {
+			select {
+			case <-p.quit:
+				p.done <- nil
+				return
+			default:
+			}
+			if err := p.nc.Publish(subject, []byte(strconv.Itoa(n))); err != nil {
+				p.done <- err
+				return
+			}
+			p.sent.Store(int64(n))
+			time.Sleep(50 * time.Microsecond)
+		}
+	}()
+	return p
+}
+
+// Stops publishing and returns the last sequence number sent, once the server has it.
+func (p *leafDrainPublisher) stop(t *testing.T) int {
+	t.Helper()
+	close(p.quit)
+	require_NoError(t, <-p.done)
+	natsFlush(t, p.nc)
+	return int(p.sent.Load())
+}
+
+// The hubs do not advertise their leafnode URLs, so that a remote reconnects only to the hub it was configured with.
+const leafDrainHubTmpl = `
+	server_name: "%s"
+	listen: "127.0.0.1:-1"
+	leafnodes { listen: "127.0.0.1:-1", no_advertise: true }
+	cluster {
+		name: "HUB"
+		listen: "127.0.0.1:-1"
+		%s
+	}
+`
+
+func TestLeafNodeRemoteDrainOnReload(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		disabled bool
+	}{
+		{"removed", false},
+		{"disabled", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			hub1Conf := createConfFile(t, fmt.Appendf(nil, leafDrainHubTmpl, "HUB1", _EMPTY_))
+			hub1, ohub1 := RunServerWithConfig(hub1Conf)
+			defer hub1.Shutdown()
+			hub2Conf := createConfFile(t, fmt.Appendf(nil, leafDrainHubTmpl, "HUB2",
+				fmt.Sprintf("routes: [\"nats://127.0.0.1:%d\"]", ohub1.Cluster.Port)))
+			hub2, ohub2 := RunServerWithConfig(hub2Conf)
+			defer hub2.Shutdown()
+			checkClusterFormed(t, hub1, hub2)
+
+			leafTmpl := `
+				server_name: "LEAF"
+				listen: "127.0.0.1:-1"
+				leafnodes {
+					reconnect_interval: "50ms"
+					remotes: [ %s ]
+				}
+			`
+			remote1 := fmt.Sprintf(`{ url: "nats://127.0.0.1:%d" }`, ohub1.LeafNode.Port)
+			remote1Off := fmt.Sprintf(`{ url: "nats://127.0.0.1:%d", disabled: true }`, ohub1.LeafNode.Port)
+			remote2 := fmt.Sprintf(`{ url: "nats://127.0.0.1:%d" }`, ohub2.LeafNode.Port)
+			leafConf := createConfFile(t, fmt.Appendf(nil, leafTmpl, remote1))
+			leaf, _ := RunServerWithConfig(leafConf)
+			defer leaf.Shutdown()
+			checkLeafNodeConnected(t, hub1)
+
+			ncLeaf := natsConnect(t, leaf.ClientURL())
+			defer ncLeaf.Close()
+			ncHub1 := natsConnect(t, hub1.ClientURL())
+			defer ncHub1.Close()
+
+			// Messages from the hub that loses the leafnode to subscribers on the leaf, and the other way.
+			var inPlain, inQueue, outPlain, outQueue leafDrainCounter
+			natsSub(t, ncLeaf, "in", inPlain.handler)
+			natsQueueSub(t, ncLeaf, "in", "q", inQueue.handler)
+			natsFlush(t, ncLeaf)
+			natsSub(t, ncHub1, "out", outPlain.handler)
+			natsQueueSub(t, ncHub1, "out", "q", outQueue.handler)
+			natsFlush(t, ncHub1)
+			checkSubInterest(t, hub1, globalAccountName, "in", time.Second)
+			checkSubInterest(t, leaf, globalAccountName, "out", time.Second)
+
+			pubIn := startLeafDrainPublisher(t, hub1.ClientURL(), "in")
+			pubOut := startLeafDrainPublisher(t, leaf.ClientURL(), "out")
+
+			// Make before break: the second remote, and the leaf's interest through HUB2 known to HUB1.
+			reloadUpdateConfig(t, leaf, leafConf, fmt.Sprintf(leafTmpl, remote1+", "+remote2))
+			checkLeafNodeConnectedCount(t, leaf, 2)
+			checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+				rz, err := hub1.Routez(&RoutezOptions{SubscriptionsDetail: true})
+				if err != nil {
+					return err
+				}
+				var plain, queue bool
+				for _, r := range rz.Routes {
+					for _, sub := range r.SubsDetail {
+						plain = plain || (sub.Subject == "in" && sub.Queue == _EMPTY_)
+						queue = queue || (sub.Subject == "in" && sub.Queue == "q")
+					}
+				}
+				if !plain || !queue {
+					return fmt.Errorf("HUB1 has no route interest in the leaf's subscriptions yet")
+				}
+				return nil
+			})
+			checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+				lz, err := leaf.Leafz(nil)
+				if err != nil {
+					return err
+				}
+				for _, l := range lz.Leafs {
+					if l.Name == "HUB2" && l.NumSubs > 0 {
+						return nil
+					}
+				}
+				return fmt.Errorf("no interest from HUB2 yet")
+			})
+			time.Sleep(50 * time.Millisecond)
+
+			if test.disabled {
+				reloadUpdateConfig(t, leaf, leafConf, fmt.Sprintf(leafTmpl, remote1Off+", "+remote2))
+			} else {
+				reloadUpdateConfig(t, leaf, leafConf, fmt.Sprintf(leafTmpl, remote2))
+			}
+			checkLeafNodeConnectedCount(t, leaf, 1)
+			checkLeafNodeConnectedCount(t, hub1, 0)
+			time.Sleep(50 * time.Millisecond)
+			sentIn, sentOut := pubIn.stop(t), pubOut.stop(t)
+
+			inPlain.check(t, "in plain", sentIn, true, false)
+			// HUB1 drops a queue message it matched to the leafnode's queue subscription just before it processed the
+			// LS- for it, as for any queue subscriber that leaves: only duplicates are checked in that direction.
+			inQueue.check(t, "in queue", sentIn, false, true)
+			outPlain.check(t, "out plain", sentOut, true, false)
+			outQueue.check(t, "out queue", sentOut, true, true)
+		})
+	}
+}
+
+func TestLeafNodeDrainHeartbeatPongBeforeDrainPing(t *testing.T) {
+	hubConf := createConfFile(t, []byte(`
+		listen: "127.0.0.1:-1"
+		leafnodes { listen: "127.0.0.1:-1" }
+	`))
+	hub, ohub := RunServerWithConfig(hubConf)
+	defer hub.Shutdown()
+	leafConf := createConfFile(t, fmt.Appendf(nil, `
+		listen: "127.0.0.1:-1"
+		leafnodes { remotes: [ { url: "nats://127.0.0.1:%d" } ] }
+	`, ohub.LeafNode.Port))
+	leaf, _ := RunServerWithConfig(leafConf)
+	defer leaf.Shutdown()
+	checkLeafNodeConnected(t, leaf)
+
+	// Hub interest, so that drainLeafNode has subscriptions to remove and RemoveBatch takes the sublist lock.
+	nc := natsConnect(t, hub.ClientURL())
+	defer nc.Close()
+	natsSubSync(t, nc, "foo")
+	natsFlush(t, nc)
+	checkSubInterest(t, leaf, globalAccountName, "foo", 2*time.Second)
+
+	var c *client
+	leaf.mu.Lock()
+	for _, l := range leaf.leafs {
+		c = l
+	}
+	leaf.mu.Unlock()
+	c.mu.Lock()
+	acc := c.acc
+	c.mu.Unlock()
+
+	// Holding the sublist lock parks drainLeafNode in RemoveBatch: draining is set, the drain PING is not sent yet.
+	acc.sl.Lock()
+	done := make(chan struct{})
+	go func() {
+		c.drainLeafNode(ClientClosed)
+		close(done)
+	}()
+	waitErr := checkForErr(2*time.Second, time.Millisecond, func() error {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if !c.leaf.draining {
+			return fmt.Errorf("drain not started")
+		}
+		return nil
+	})
+	if waitErr == nil {
+		c.mu.Lock()
+		c.sendPing()
+		c.mu.Unlock()
+		waitErr = checkForErr(2*time.Second, time.Millisecond, func() error {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if c.leaf.pingsOut != 0 && !c.isClosed() {
+				return fmt.Errorf("heartbeat PONG not processed yet")
+			}
+			return nil
+		})
+	}
+	c.mu.Lock()
+	closedEarly := c.isClosed()
+	c.mu.Unlock()
+	acc.sl.Unlock()
+	<-done
+	require_NoError(t, waitErr)
+	require_False(t, closedEarly)
+
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if !c.isClosed() {
+			return fmt.Errorf("drain did not close the connection")
+		}
+		return nil
+	})
+}
+
+func TestLeafNodeDrainOnHubLameDuckMode(t *testing.T) {
+	ohub1 := LoadConfig(createConfFile(t, fmt.Appendf(nil, leafDrainHubTmpl, "HUB1", _EMPTY_)))
+	ohub1.LameDuckDuration = time.Second
+	testSetLDMGracePeriod(ohub1, 50*time.Millisecond)
+	hub1 := RunServer(ohub1)
+	defer hub1.Shutdown()
+	hub2, ohub2 := RunServerWithConfig(createConfFile(t, fmt.Appendf(nil, leafDrainHubTmpl, "HUB2",
+		fmt.Sprintf("routes: [\"nats://127.0.0.1:%d\"]", ohub1.Cluster.Port))))
+	defer hub2.Shutdown()
+	checkClusterFormed(t, hub1, hub2)
+
+	leaf, _ := RunServerWithConfig(createConfFile(t, fmt.Appendf(nil, `
+		server_name: "LEAF"
+		listen: "127.0.0.1:-1"
+		leafnodes {
+			reconnect_interval: "50ms"
+			remotes: [ { url: "nats://127.0.0.1:%d" }, { url: "nats://127.0.0.1:%d" } ]
+		}
+	`, ohub1.LeafNode.Port, ohub2.LeafNode.Port)))
+	defer leaf.Shutdown()
+	checkLeafNodeConnectedCount(t, leaf, 2)
+
+	ncLeaf := natsConnect(t, leaf.ClientURL())
+	defer ncLeaf.Close()
+	ncHub2 := natsConnect(t, hub2.ClientURL())
+	defer ncHub2.Close()
+
+	// Messages from the hub cluster to subscribers on the leaf, and the other way, while HUB1 leaves.
+	var inPlain, inQueue, outPlain, outQueue leafDrainCounter
+	natsSub(t, ncLeaf, "in", inPlain.handler)
+	natsQueueSub(t, ncLeaf, "in", "q", inQueue.handler)
+	natsFlush(t, ncLeaf)
+	natsSub(t, ncHub2, "out", outPlain.handler)
+	natsQueueSub(t, ncHub2, "out", "q", outQueue.handler)
+	natsFlush(t, ncHub2)
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		for s, subject := range map[*Server]string{hub1: "in", hub2: "in", leaf: "out"} {
+			lz, err := s.Leafz(&LeafzOptions{Subscriptions: true})
+			if err != nil {
+				return err
+			}
+			for _, l := range lz.Leafs {
+				if !slices.Contains(l.Subs, subject) {
+					return fmt.Errorf("%s: no interest in %q on the leafnode connection to %s yet", s.Name(), subject, l.Name)
+				}
+			}
+		}
+		return nil
+	})
+
+	pubIn := startLeafDrainPublisher(t, hub2.ClientURL(), "in")
+	pubOut := startLeafDrainPublisher(t, leaf.ClientURL(), "out")
+	time.Sleep(50 * time.Millisecond)
+
+	hub1.lameDuckMode()
+	checkLeafNodeConnectedCount(t, leaf, 1)
+	time.Sleep(50 * time.Millisecond)
+	sentIn, sentOut := pubIn.stop(t), pubOut.stop(t)
+
+	// HUB1 withdrew all of its interest before it closed the connection.
+	checkFor(t, time.Second, 15*time.Millisecond, func() error {
+		cz, err := leaf.Connz(&ConnzOptions{State: ConnClosed})
+		if err != nil {
+			return err
+		}
+		if n := len(cz.Conns); n != 1 {
+			return fmt.Errorf("expected 1 closed connection, got %d", n)
+		}
+		if n := cz.Conns[0].NumSubs; n != 0 {
+			return fmt.Errorf("the connection to HUB1 closed with %d subscriptions", n)
+		}
+		return nil
+	})
+	inPlain.check(t, "in plain", sentIn, true, false)
+	outPlain.check(t, "out plain", sentOut, true, false)
+	// A queue message that a server matched to a member reached through HUB1, just before it processed the
+	// withdrawal of that interest, is dropped as for any queue subscriber that leaves: only duplicates are checked.
+	inQueue.check(t, "in queue", sentIn, false, true)
+	outQueue.check(t, "out queue", sentOut, false, true)
+}
+
+func TestLeafNodeDrainOnLeafLameDuckMode(t *testing.T) {
+	hub1, ohub1 := RunServerWithConfig(createConfFile(t, fmt.Appendf(nil, leafDrainHubTmpl, "HUB1", _EMPTY_)))
+	defer hub1.Shutdown()
+	hub2, ohub2 := RunServerWithConfig(createConfFile(t, fmt.Appendf(nil, leafDrainHubTmpl, "HUB2",
+		fmt.Sprintf("routes: [\"nats://127.0.0.1:%d\"]", ohub1.Cluster.Port))))
+	defer hub2.Shutdown()
+	checkClusterFormed(t, hub1, hub2)
+
+	o := LoadConfig(createConfFile(t, fmt.Appendf(nil, `
+		server_name: "LEAF"
+		listen: "127.0.0.1:-1"
+		leafnodes {
+			reconnect_interval: "1s"
+			remotes: [ { url: "nats://127.0.0.1:%d" }, { url: "nats://127.0.0.1:%d" } ]
+		}
+	`, ohub1.LeafNode.Port, ohub2.LeafNode.Port)))
+	// The second of the 2 leafnode connections is drained about half a second or more after the first.
+	o.LameDuckDuration = 2 * time.Second
+	testSetLDMGracePeriod(o, 50*time.Millisecond)
+	leaf, l := runServerWithNoticeLogger(t, o)
+	defer leaf.Shutdown()
+	checkLeafNodeConnectedCount(t, leaf, 2)
+
+	var conns []*client
+	leaf.mu.RLock()
+	for _, c := range leaf.leafs {
+		conns = append(conns, c)
+	}
+	leaf.mu.RUnlock()
+
+	done := make(chan struct{})
+	go func() {
+		leaf.lameDuckMode()
+		close(done)
+	}()
+	checkLeafNodeConnectedCount(t, leaf, 1)
+	require_True(t, leaf.isLameDuckMode())
+	require_False(t, leaf.isShuttingDown())
+	for _, c := range conns {
+		c.mu.Lock()
+		closed, remote := c.isClosed(), c.leaf.remote
+		c.mu.Unlock()
+		// No reconnect is scheduled for a drained connection.
+		if closed {
+			require_False(t, remote.isConnectInProgress())
+		}
+	}
+	checkLeafNodeConnectedCount(t, hub1, 0)
+	checkLeafNodeConnectedCount(t, hub2, 0)
+	require_ChanRead(t, done, 5*time.Second)
+
+	l.Lock()
+	var drained int
+	for _, n := range l.notices {
+		if strings.Contains(n, "Draining leafnode connection") {
+			drained++
+		}
+	}
+	l.Unlock()
+	require_Equal(t, drained, 2)
+	checkFor(t, time.Second, 15*time.Millisecond, func() error {
+		cz, err := leaf.Connz(&ConnzOptions{State: ConnClosed})
+		if err != nil {
+			return err
+		}
+		if n := len(cz.Conns); n != 2 {
+			return fmt.Errorf("expected 2 closed connections, got %d", n)
+		}
+		for _, c := range cz.Conns {
+			if c.Reason != ServerShutdown.String() {
+				return fmt.Errorf("expected reason %q, got %q", ServerShutdown, c.Reason)
+			}
+		}
+		return nil
+	})
+}
+
+func TestLeafNodeDrainWithoutPong(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		pingInterval time.Duration
+		ldm          bool
+		maxWait      time.Duration
+		reason       ClosedState
+	}{
+		// The ping timer closes the connection once ping_max PINGs, the drain's included, go unanswered.
+		{"ping timer", 100 * time.Millisecond, true, 750 * time.Millisecond, StaleConnection},
+		// Lame duck mode waits for a drain for a second at most.
+		{"lame duck mode", time.Minute, true, 1500 * time.Millisecond, ServerShutdown},
+		{"shutdown", time.Minute, false, 500 * time.Millisecond, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			o := LoadConfig(createConfFile(t, fmt.Appendf(nil, `
+				listen: "127.0.0.1:-1"
+				leafnodes { listen: "127.0.0.1:-1", ping_interval: "%s", ping_max: 2 }
+			`, test.pingInterval)))
+			o.LameDuckDuration = time.Second
+			testSetLDMGracePeriod(o, time.Nanosecond)
+			hub := RunServer(o)
+			defer hub.Shutdown()
+
+			lc, br := createRawLeafConn(t, o.LeafNode.Port, _EMPTY_)
+			checkLeafNodeConnected(t, hub)
+			// The raw leafnode answers PINGs until the drain starts, and none after.
+			var answer atomic.Bool
+			answer.Store(true)
+			lines := make(chan string, 1024)
+			go func() {
+				defer close(lines)
+				for {
+					line, err := br.ReadString('\n')
+					if err != nil {
+						return
+					}
+					if strings.HasPrefix(line, "PING") && answer.Load() {
+						lc.Write([]byte("PONG\r\n"))
+						continue
+					}
+					lines <- line
+				}
+			}()
+			answer.Store(false)
+
+			ldmDone := make(chan struct{})
+			if test.ldm {
+				go func() {
+					hub.lameDuckMode()
+					close(ldmDone)
+				}()
+			} else {
+				var c *client
+				hub.mu.RLock()
+				for _, l := range hub.leafs {
+					c = l
+				}
+				hub.mu.RUnlock()
+				require_NotNil(t, c.drainLeafNode(ClientClosed))
+			}
+			var sawLS bool
+			timeout := time.After(2 * time.Second)
+		waitForDrainPing:
+			for {
+				select {
+				case line := <-lines:
+					sawLS = sawLS || strings.HasPrefix(line, "LS- ")
+					if sawLS && strings.HasPrefix(line, "PING") {
+						break waitForDrainPing
+					}
+				case <-timeout:
+					t.Fatal("No LS- followed by a PING from the draining connection")
+				}
+			}
+			start := time.Now()
+			if !test.ldm {
+				require_NoChanRead(t, lines, 100*time.Millisecond)
+				start = time.Now()
+				hub.Shutdown()
+			}
+
+			closeTimeout := time.After(2 * test.maxWait)
+		waitForClose:
+			for {
+				select {
+				case _, ok := <-lines:
+					if !ok {
+						break waitForClose
+					}
+				case <-closeTimeout:
+					t.Fatal("The draining connection is still open")
+				}
+			}
+			require_LessThan(t, time.Since(start), test.maxWait)
+			if !test.ldm {
+				return
+			}
+			require_ChanRead(t, ldmDone, 2*time.Second)
+			checkFor(t, time.Second, 15*time.Millisecond, func() error {
+				cz, err := hub.Connz(&ConnzOptions{State: ConnClosed})
+				if err != nil {
+					return err
+				}
+				if n := len(cz.Conns); n != 1 {
+					return fmt.Errorf("expected 1 closed connection, got %d", n)
+				}
+				if r := cz.Conns[0].Reason; r != test.reason.String() {
+					return fmt.Errorf("expected reason %q, got %q", test.reason, r)
+				}
+				return nil
+			})
+		})
+	}
 }

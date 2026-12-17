@@ -1675,7 +1675,7 @@ func (l *leafNodeOption) Apply(s *Server) {
 		s.Noticef("Reloaded: LeafNode Compression value is: %v", opts.LeafNode.Compression)
 	}
 
-	var close []*client
+	var close, drain []*client
 	var enable []*leafNodeCfg
 	var removed bool
 
@@ -1736,11 +1736,11 @@ func (l *leafNodeOption) Apply(s *Server) {
 		if r := c.leaf.remote; r != nil {
 			rlo := l.changed[r]
 			// If the config is not in the `changed` map, or the new config says that
-			// the connection is disabled, collect so we can close it after the server
+			// the connection is disabled, collect so we can drain it after the server
 			// lock is released.
 			if rlo == nil || (rlo.disabledChanged && rlo.opts.Disabled) {
 				c.flags.set(noReconnect)
-				close = append(close, c)
+				drain = append(drain, c)
 				c.mu.Unlock()
 				continue
 			}
@@ -1757,10 +1757,13 @@ func (l *leafNodeOption) Apply(s *Server) {
 	}
 	s.mu.Unlock()
 
-	// Close the connections for which negotiation is required, have been disabled
-	// or simply removed.
+	// Close the connections for which negotiation is required.
 	for _, c := range close {
 		c.closeConnection(ClientClosed)
+	}
+	// Drain the connections of the remotes that have been disabled or removed.
+	for _, c := range drain {
+		c.drainLeafNode(ClientClosed)
 	}
 	// Start the ones that have been enabled.
 	for _, r := range enable {
