@@ -78,6 +78,10 @@ type FileStoreConfig struct {
 	Cipher StoreCipher
 	// Compression is the algorithm to use when compressing.
 	Compression StoreCompression
+	// Prealloc marks a Raft WAL store: block files may carry a zero-filled tail (see
+	// filestore_prealloc.go). Zero tails are always trimmed at start; they are only written
+	// when NATS_RAFT_WAL_PREALLOC=true.
+	Prealloc bool
 
 	// Internal reference to our server.
 	srv *Server
@@ -282,6 +286,11 @@ type msgBlock struct {
 
 	// Used to mock write failures.
 	mockWriteErr bool
+
+	// Zero-filled tail (see filestore_prealloc.go). psize is the file size while the file carries a
+	// zero tail after the data, 0 otherwise. pgrow is non-nil while a background zero-fill runs.
+	psize atomic.Int64
+	pgrow chan struct{}
 }
 
 // Write through caching layer that is also used on loading messages.
@@ -521,6 +530,14 @@ func newFileStoreWithCreatedAndMode(fcfg FileStoreConfig, cfg StreamConfig, crea
 	} else if fs.prf != nil && err == nil {
 		// If encryption is configured and the key file exists, recover our keys.
 		if err = fs.recoverAEK(); err != nil {
+			return nil, err
+		}
+	}
+
+	// A Raft WAL block can end in a zero-filled tail (preallocated space). Trim it before anything
+	// reads block files, so the rest of recovery sees ordinary blocks.
+	if (fcfg.Prealloc || preallocAllStores) && fs.prf == nil && fcfg.Compression == NoCompression {
+		if err = normalizePreallocTails(mdir); err != nil {
 			return nil, err
 		}
 	}
@@ -1801,6 +1818,9 @@ func (mb *msgBlock) rebuildStateFromBufLocked(buf []byte, allowTruncate bool) (*
 
 	// There are cases where we're not allowed to truncate, like when converting the block's cipher.
 	truncate := func(index uint32) error {
+		// The file is about to shrink or be replaced: any zero-filled tail is gone afterwards.
+		mb.waitPreallocLocked()
+		mb.resetPreallocLocked()
 		// The index is into the decrypted and decompressed block, so rewrite it with the records before it.
 		// That also restarts the block's keystream at its new end.
 		if mb.cmp != NoCompression || mb.bek != nil {
@@ -2687,7 +2707,8 @@ func (mb *msgBlock) lastChecksum() []byte {
 	defer f.Close()
 
 	var lchk [8]byte
-	if fi, _ := f.Stat(); fi != nil {
+	// With a zero-filled tail the file is longer than the data: keep the tracked data size.
+	if fi, _ := f.Stat(); fi != nil && mb.psize.Load() == 0 {
 		mb.rbytes = uint64(fi.Size())
 	}
 	if mb.rbytes < checksumSize {
@@ -6874,6 +6895,7 @@ func (mb *msgBlock) compactWithFloor(floor uint64, fsDmap *interiorDeletes) erro
 	}
 
 	// Close FDs first.
+	mb.waitPreallocLocked()
 	mb.closeFDsLocked()
 
 	// We will write to a new file and mv/rename it in case of failure.
@@ -6882,6 +6904,8 @@ func (mb *msgBlock) compactWithFloor(floor uint64, fsDmap *interiorDeletes) erro
 	if err := writeAtomicallyWithTemp(mb.fs.dios, mfn, mb.mfn, nbuf, defaultFilePerms, sync); err != nil {
 		return err
 	}
+	// The block file was replaced by one without a zero-filled tail.
+	mb.resetPreallocLocked()
 
 	// Block selection reads last.seq without mb.mu, so publish it only
 	// after the replacement file is installed.
@@ -7217,9 +7241,12 @@ func (mb *msgBlock) truncate(tseq uint64, ts int64) (nmsgs, nbytes uint64, err e
 			return 0, 0, err
 		}
 	} else if mb.mfd != nil {
+		mb.waitPreallocLocked()
 		if err = mb.mfd.Truncate(eof); err != nil {
 			return 0, 0, err
 		}
+		// The file now ends at the data: no zero-filled tail is left.
+		mb.resetPreallocLocked()
 		if err = mb.mfd.Sync(); err != nil {
 			return 0, 0, err
 		}
@@ -8154,6 +8181,8 @@ func (mb *msgBlock) closeFDsLocked() error {
 }
 
 func (mb *msgBlock) closeFDsLockedNoCheck() {
+	// Let a background zero-fill finish: it writes through this descriptor.
+	mb.waitPreallocLocked()
 	if mb.mfd != nil {
 		_ = mb.mfd.Close()
 		mb.mfd = nil
@@ -8326,6 +8355,9 @@ func (mb *msgBlock) atomicOverwriteFile(buf []byte, allowCompress bool) error {
 		mb.closeFDsLockedNoCheck()
 		defer mb.enableForWriting(mb.fs.fip)
 	}
+	// The block file is replaced by one without a zero-filled tail.
+	mb.waitPreallocLocked()
+	mb.resetPreallocLocked()
 
 	origFN := mb.mfn               // The original message block on disk.
 	tmpFN := mb.mfn + blkTmpSuffix // The new block will be written here.
@@ -8462,7 +8494,8 @@ func (mb *msgBlock) encryptOrDecryptIfNeeded(buf []byte) error {
 
 // Lock should be held.
 func (mb *msgBlock) ensureRawBytesLoaded() error {
-	if mb.rbytes > 0 {
+	// With a zero-filled tail the file size is not the data size: rbytes is already tracked.
+	if mb.rbytes > 0 || mb.psize.Load() > 0 {
 		return nil
 	}
 	f, err := mb.openBlock()
@@ -9112,6 +9145,10 @@ func (mb *msgBlock) flushPendingMsgsLocked() (*LostStreamData, error) {
 		buf = dst
 	}
 
+	// With a zero-filled tail the write below only overwrites existing, durable blocks, so a
+	// sync can use fdatasync. If the tail cannot be made ready, fall back to the plain path.
+	prealloc := mb.preallocOnLocked() && mb.ensurePreallocLocked(wp+int64(lob)) == nil
+
 	// Append new data to the message block file.
 	for lbb := lob; lbb > 0; lbb = len(buf) {
 		n, err := mb.writeAt(buf, wp)
@@ -9143,7 +9180,12 @@ func (mb *msgBlock) flushPendingMsgsLocked() (*LostStreamData, error) {
 
 	// Check if we are in sync always mode.
 	if mb.fs.syncAlways.Load() {
-		if err = mb.mfd.Sync(); err != nil {
+		if prealloc {
+			err = fdatasync(mb.mfd)
+		} else {
+			err = mb.mfd.Sync()
+		}
+		if err != nil {
 			mb.werr = err
 			assert.Unreachable("Filestore msg block encountered sync error", map[string]any{
 				"name":     mb.fs.cfg.Name,
@@ -9155,6 +9197,10 @@ func (mb *msgBlock) flushPendingMsgsLocked() (*LostStreamData, error) {
 		}
 	} else {
 		mb.needSync = true
+	}
+	if prealloc {
+		// Keep zero-filled space ahead of the write pointer, filled in the background.
+		mb.growPreallocLocked(wp)
 	}
 
 	// Check for additional writes while we were writing to the disk.
@@ -9272,6 +9318,12 @@ func (mb *msgBlock) loadBlock(buf []byte) ([]byte, error) {
 	mb.fs.dios.acquire()
 	n, err := io.ReadFull(f, buf[:sz])
 	mb.fs.dios.release()
+	// A Raft WAL block can end in a zero-filled tail: the data ends at the first zero record header.
+	if err == nil && (mb.fs.fcfg.Prealloc || preallocAllStores) && mb.fs.prf == nil && mb.fs.fcfg.Compression == NoCompression {
+		if end, ok := zeroTailStart(buf[:n]); ok {
+			n = end
+		}
+	}
 	// On success capture raw bytes size.
 	if err == nil {
 		mb.rbytes = uint64(n)
@@ -12203,6 +12255,7 @@ func (mb *msgBlock) dirtyCloseWithRemove(remove bool) error {
 		close(mb.qch)
 		mb.qch = nil
 	}
+	mb.waitPreallocLocked()
 	if fd := mb.mfd; fd != nil {
 		mb.mfd = nil
 		if err := fd.Close(); err != nil && !os.IsNotExist(err) {
@@ -12587,6 +12640,8 @@ func (mb *msgBlock) close(sync bool) {
 		close(mb.qch)
 		mb.qch = nil
 	}
+	// Let a background zero-fill finish before the descriptor it writes through is closed.
+	mb.waitPreallocLocked()
 	if mb.mfd != nil {
 		if sync {
 			mb.mfd.Sync()

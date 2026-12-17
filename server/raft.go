@@ -339,6 +339,11 @@ const (
 	leaderlessHealthyDefault        = time.Minute
 )
 
+// raftOverlapWALSync lets a Raft leader send an append entry to followers before it
+// writes and syncs its own WAL (the leader still cannot commit until its own write is
+// done, see sendAppendEntryLocked). Off by default. Enable with NATS_RAFT_OVERLAP_WAL_SYNC=true.
+var raftOverlapWALSync = os.Getenv("NATS_RAFT_OVERLAP_WAL_SYNC") == "true"
+
 var (
 	minElectionTimeout   = minElectionTimeoutDefault
 	maxElectionTimeout   = maxElectionTimeoutDefault
@@ -5789,6 +5794,18 @@ func (n *raft) sendAppendEntryLocked(entries []*Entry, checkLeader bool) error {
 
 	// If we have entries store this in our wal.
 	shouldStore := ae.shouldStore()
+
+	// Optional (NATS_RAFT_OVERLAP_WAL_SYNC=true): hand the entry to the followers BEFORE
+	// our own WAL write and sync, so their sync overlaps ours instead of following it.
+	// Safe because the raft mutex stays held until storeToWAL returns: no follower
+	// response can be processed, and nothing can commit, before this entry is persisted
+	// on the leader. If storeToWAL fails the node shuts down (setWriteErrLocked) and
+	// never counts the entry. See Raft paper, section 10.2.1.
+	sent := false
+	if shouldStore && raftOverlapWALSync {
+		n.sendRPC(n.asubj, n.areply, ae.buf)
+		sent = true
+	}
 	if shouldStore {
 		if err := n.storeToWAL(ae); err != nil {
 			return err
@@ -5796,7 +5813,9 @@ func (n *raft) sendAppendEntryLocked(entries []*Entry, checkLeader bool) error {
 		n.active = time.Now()
 		n.cachePendingEntry(ae)
 	}
-	n.sendRPC(n.asubj, n.areply, ae.buf)
+	if !sent {
+		n.sendRPC(n.asubj, n.areply, ae.buf)
+	}
 	if !shouldStore {
 		ae.returnToPool()
 	}
