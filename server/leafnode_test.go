@@ -2815,7 +2815,7 @@ func TestLeafNodeRouteParseLSUnsub(t *testing.T) {
 }
 
 func TestLeafNodeOperatorBadCfg(t *testing.T) {
-	sysAcc, err := nkeys.CreateAccount()
+	sysAcc, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	sysAccPk, err := sysAcc.ID()
 	require_NoError(t, err)
@@ -6784,7 +6784,7 @@ func TestLeafNodeSignatureCB(t *testing.T) {
 	defer s.Shutdown()
 
 	_, akp := createAccount(s)
-	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
+	kp, _ := nkeys.CreatePair(nkeys.PrefixByteUser, akp.Algorithm())
 	pub, _ := kp.PublicKey()
 	nuc := jwt.NewUserClaims(pub)
 	ujwt, err := nuc.Encode(akp)
@@ -10497,7 +10497,7 @@ func TestLeafNodeBannerNoClusterNameIfNoCluster(t *testing.T) {
 
 func TestLeafNodeCredFormatting(t *testing.T) {
 	// create the operator/sys/account tree
-	oKP, err := nkeys.CreateOperator()
+	oKP, err := nkeys.CreateOperator(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	oPK, err := oKP.PublicKey()
 	require_NoError(t, err)
@@ -10507,7 +10507,7 @@ func TestLeafNodeCredFormatting(t *testing.T) {
 	oJWT, err := oc.Encode(oKP)
 	require_NoError(t, err)
 
-	sysKP, err := nkeys.CreateAccount()
+	sysKP, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	sysPK, err := sysKP.PublicKey()
 	require_NoError(t, err)
@@ -10519,7 +10519,7 @@ func TestLeafNodeCredFormatting(t *testing.T) {
 	sysJWT, err := sys.Encode(oKP)
 	require_NoError(t, err)
 
-	aKP, err := nkeys.CreateAccount()
+	aKP, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	aPK, err := aKP.PublicKey()
 	require_NoError(t, err)
@@ -10531,7 +10531,7 @@ func TestLeafNodeCredFormatting(t *testing.T) {
 	aJWT, err := ac.Encode(oKP)
 	require_NoError(t, err)
 
-	uKP, err := nkeys.CreateUser()
+	uKP, err := nkeys.CreateUser(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	uSeed, err := uKP.Seed()
 	require_NoError(t, err)
@@ -10874,7 +10874,7 @@ func TestLeafNodeAccountUpdateKeepsRemoteInterest(t *testing.T) {
 	aCreds := newUser(t, aKp)
 
 	// The leaf user may receive anything, but may not publish "events".
-	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, aKp.Algorithm())
+	ukp, _ := nkeys.CreatePair(nkeys.PrefixByteUser, aKp.Algorithm())
 	seed, _ := ukp.Seed()
 	upub, _ := ukp.PublicKey()
 	uclaim := jwt.NewUserClaims(upub)
@@ -10968,7 +10968,7 @@ func TestLeafNodeAccountDefaultPermsUpdateKeepsLeafPerms(t *testing.T) {
 	aJwt := encodeClaim(t, aClaim, aPub)
 
 	userCreds := func(allowAll bool) string {
-		ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, aKp.Algorithm())
+		ukp, _ := nkeys.CreatePair(nkeys.PrefixByteUser, aKp.Algorithm())
 		seed, _ := ukp.Seed()
 		upub, _ := ukp.PublicKey()
 		uclaim := jwt.NewUserClaims(upub)
@@ -13780,7 +13780,7 @@ func TestLeafNodeNoAccPanicOnLeafSubBeforeConnectOperatorMode(t *testing.T) {
 	okp, _ := nkeys.FromSeed(oSeed)
 	opub, _ := okp.PublicKey()
 
-	sysAcc, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
+	sysAcc, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, okp.Algorithm())
 	sysAccPub, _ := sysAcc.PublicKey()
 
 	// Create operator claim with system account.

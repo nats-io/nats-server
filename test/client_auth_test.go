@@ -191,13 +191,13 @@ func TestProxyKeyVerification(t *testing.T) {
 }
 
 func testProxyKeyVerification(t *testing.T, alg nkeys.Alg) {
-	u1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, alg)
+	u1, _ := nkeys.CreatePair(nkeys.PrefixByteUser, alg)
 	u1Pub, _ := u1.PublicKey()
 
-	u2, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, alg)
+	u2, _ := nkeys.CreatePair(nkeys.PrefixByteUser, alg)
 	u2Pub, _ := u2.PublicKey()
 
-	u3, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, alg)
+	u3, _ := nkeys.CreatePair(nkeys.PrefixByteUser, alg)
 	u3Pub, _ := u3.PublicKey()
 
 	tmpl := `

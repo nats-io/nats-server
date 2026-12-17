@@ -3079,7 +3079,7 @@ func TestClientConnectionName(t *testing.T) {
 }
 
 func TestClientLimits(t *testing.T) {
-	uKp, err := nkeys.CreateUser()
+	uKp, err := nkeys.CreateUser(nkeys.AlgEd25519)
 	if err != nil {
 		t.Fatalf("Error creating user key: %v", err)
 	}
@@ -3135,13 +3135,13 @@ func TestClientLimits(t *testing.T) {
 
 // Must be run with -race.
 func TestClientApplyAccountLimitsSigningKeysRace(t *testing.T) {
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreateAccount(nkeys.AlgEd25519)
 	apub, _ := akp.PublicKey()
-	skp, _ := nkeys.CreateAccount()
+	skp, _ := nkeys.CreateAccount(nkeys.AlgEd25519)
 	spub, _ := skp.PublicKey()
 
 	// Build a user JWT issued by the signing key on behalf of the account.
-	nkp, _ := nkeys.CreateUser()
+	nkp, _ := nkeys.CreateUser(nkeys.AlgEd25519)
 	upub, _ := nkp.PublicKey()
 	nuc := jwt.NewUserClaims(upub)
 	nuc.IssuerAccount = apub // != Issuer (spub) so the signingKeys lookup runs
@@ -3196,14 +3196,14 @@ func TestClientApplyAccountLimitsSigningKeysRace(t *testing.T) {
 
 // Must be run with -race.
 func TestClientApplyAccountLimitsMpayAtomicRace(t *testing.T) {
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreateAccount(nkeys.AlgEd25519)
 	apub, _ := akp.PublicKey()
-	skp, _ := nkeys.CreateAccount()
+	skp, _ := nkeys.CreateAccount(nkeys.AlgEd25519)
 	spub, _ := skp.PublicKey()
 	sid, _ := skp.ID()
 
 	// Build a user JWT issued by the signing key on behalf of the account.
-	nkp, _ := nkeys.CreateUser()
+	nkp, _ := nkeys.CreateUser(nkeys.AlgEd25519)
 	upub, _ := nkp.PublicKey()
 	nuc := jwt.NewUserClaims(upub)
 	nuc.IssuerAccount = apub // != Issuer (sid) so the scoped signingKeys branch runs
@@ -4402,7 +4402,7 @@ func TestInProcessAllowedConnectionType(t *testing.T) {
 
 			buildMemAccResolver(s)
 
-			kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
+			kp, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, oKp.Algorithm())
 			aPub, _ := kp.PublicKey()
 			claim := jwt.NewAccountClaims(aPub)
 			aJwt, err := claim.Encode(oKp)
@@ -4647,7 +4647,7 @@ func TestLogConnectionAuthInfo(t *testing.T) {
 		require_Contains(t, str, `"$G/token"`)
 	})
 	t.Run("nkey", func(t *testing.T) {
-		kp, _ := nkeys.CreateUser()
+		kp, _ := nkeys.CreateUser(nkeys.AlgEd25519)
 		pub, _ := kp.PublicKey()
 		nkey := string(pub)
 
@@ -5390,7 +5390,7 @@ func TestMaxConnectLineDefaults(t *testing.T) {
 	require_Equal(t, oPlain.MaxConnectLine, int32(MAX_CONTROL_LINE_SIZE))
 
 	// 2. Lowered max_control_line is respected (including in operator mode).
-	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	opKP, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	opPub, _ := opKP.PublicKey()
 	oc := jwt.NewOperatorClaims(opPub)
@@ -5410,7 +5410,7 @@ func TestMaxConnectLineDefaults(t *testing.T) {
 	require_Equal(t, oOp.MaxConnectLine, int32(MAX_CONNECT_LINE_SIZE))
 
 	// 4. Static PQ NKey user defaults max_connect_line to 64 KiB.
-	pqUser, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	pqUser, err := nkeys.CreatePair(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	pqPub, _ := pqUser.PublicKey()
 	oPQ := DefaultOptions()
@@ -5420,10 +5420,10 @@ func TestMaxConnectLineDefaults(t *testing.T) {
 
 	// 5. Non-operator config-mode auth_callout with classical Ed25519 issuer/auth_users
 	// still defaults max_connect_line to 64 KiB so ML-DSA clients can connect to callout.
-	edAcc, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	edAcc, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	edAccPub, _ := edAcc.PublicKey()
-	edUser, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	edUser, err := nkeys.CreatePair(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	edUserPub, _ := edUser.PublicKey()
 	oCallout := DefaultOptions()
@@ -5448,7 +5448,7 @@ func TestMaxConnectLineDefaults(t *testing.T) {
 		{nkeys.AlgEd25519, MAX_CONTROL_LINE_SIZE},
 		{nkeys.AlgMLDSA87, MAX_CONNECT_LINE_SIZE},
 	} {
-		proxyKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, tc.alg)
+		proxyKP, err := nkeys.CreatePair(nkeys.PrefixByteUser, tc.alg)
 		require_NoError(t, err)
 		proxyPub, _ := proxyKP.PublicKey()
 		oProxy := DefaultOptions()

@@ -671,7 +671,7 @@ func TestConfigReloadRotateTLSMultiCert(t *testing.T) {
 }
 
 func TestConfigReloadTrustedOperatorAndTrustedKeysUnsupported(t *testing.T) {
-	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
+	kp, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, oKp.Algorithm())
 	aPub, _ := kp.PublicKey()
 	claim := jwt.NewAccountClaims(aPub)
 	aJwt, err := claim.Encode(oKp)
@@ -742,7 +742,7 @@ func TestConfigReloadDefaultSentinel(t *testing.T) {
 	preloadConfig, err := json.MarshalIndent(preload, "", " ")
 	require_NoError(t, err)
 
-	uKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, aKP.Algorithm())
+	uKP, err := nkeys.CreatePair(nkeys.PrefixByteUser, aKP.Algorithm())
 	require_NoError(t, err)
 	uPub, err := uKP.PublicKey()
 	require_NoError(t, err)
@@ -4584,7 +4584,7 @@ func TestConfigReloadAuthDoesNotBreakRouteInterest(t *testing.T) {
 
 func TestConfigReloadAccountResolverTLSConfig(t *testing.T) {
 	kp, _ := nkeys.FromSeed(oSeed)
-	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, kp.Algorithm())
+	akp, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, kp.Algorithm())
 	apub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(apub)
 	ajwt, err := nac.Encode(kp)
@@ -7809,7 +7809,7 @@ func TestConfigReloadDoesNotDisconnectJWTClientSendingNkey(t *testing.T) {
 	preloadConfig, err := json.MarshalIndent(preload, "", " ")
 	require_NoError(t, err)
 
-	uKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, aKP.Algorithm())
+	uKP, err := nkeys.CreatePair(nkeys.PrefixByteUser, aKP.Algorithm())
 	require_NoError(t, err)
 	uPub, err := uKP.PublicKey()
 	require_NoError(t, err)
@@ -7938,7 +7938,7 @@ func TestConfigReloadKeepsJetStreamAPIImportLinkedToSystemExport(t *testing.T) {
 }
 
 func TestConfigReloadNoRaceWithServiceImports(t *testing.T) {
-	kp, err := nkeys.CreateUser()
+	kp, err := nkeys.CreateUser(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	pub, _ := kp.PublicKey()
 
@@ -8359,10 +8359,10 @@ func testConfigReloadAddsAccountServiceImport(t *testing.T, sysLine string) {
 }
 
 func TestConfigReloadPQAllowedAlgorithmsAndMaxConnectLine(t *testing.T) {
-	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opPQ, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	opPQPub, _ := opPQ.PublicKey()
-	opEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	opEd, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	opEdPub, _ := opEd.PublicKey()
 
@@ -8372,11 +8372,11 @@ func TestConfigReloadPQAllowedAlgorithmsAndMaxConnectLine(t *testing.T) {
 	opJWT, err := oc.Encode(opPQ)
 	require_NoError(t, err)
 
-	accPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accPQ, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	accPQPub, _ := accPQ.PublicKey()
 	accPQID, _ := accPQ.ID()
-	accEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	accEd, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	accEdPub, _ := accEd.PublicKey()
 
@@ -8386,24 +8386,24 @@ func TestConfigReloadPQAllowedAlgorithmsAndMaxConnectLine(t *testing.T) {
 	require_NoError(t, err)
 
 	// Separate account signed by Ed25519 operator signing key (to verify cached account is rejected after reload).
-	accOpEd, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	accOpEd, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	accOpEdPub, _ := accOpEd.PublicKey()
 	ajwtOpEd, err := jwt.NewAccountClaims(accOpEdPub).Encode(opEd)
 	require_NoError(t, err)
 
-	uEd, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	uEd, _ := nkeys.CreatePair(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	uEdPub, _ := uEd.PublicKey()
 	uEdC := jwt.NewUserClaims(uEdPub)
 	uEdC.IssuerAccount = accPQID
 	uEdJWT, err := uEdC.Encode(accEd)
 	require_NoError(t, err)
 
-	uOpEd, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	uOpEd, _ := nkeys.CreatePair(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	uOpEdPub, _ := uOpEd.PublicKey()
 	uOpEdJWT, err := jwt.NewUserClaims(uOpEdPub).Encode(accOpEd)
 	require_NoError(t, err)
 
-	uPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	uPQ, _ := nkeys.CreatePair(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
 	uPQPub, _ := uPQ.PublicKey()
 	uPQJWT, err := jwt.NewUserClaims(uPQPub).Encode(accPQ)
 	require_NoError(t, err)
@@ -8477,7 +8477,7 @@ func TestConfigReloadPQAllowedAlgorithmsAndMaxConnectLine(t *testing.T) {
 func TestConfigReloadPQAllowedAlgorithmsParentChainAndProxyKey(t *testing.T) {
 	// 1. Classical Ed25519 operator: tightening allowed_algorithms to ML-DSA-44 only
 	// must fail Reload() because the parent operator JWT/key is Ed25519!
-	opEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	opEd, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	opEdPub, _ := opEd.PublicKey()
 
@@ -8486,7 +8486,7 @@ func TestConfigReloadPQAllowedAlgorithmsParentChainAndProxyKey(t *testing.T) {
 	ojwt, err := oc.Encode(opEd)
 	require_NoError(t, err)
 
-	accEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	accEd, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	accEdPub, _ := accEd.PublicKey()
 	ac := jwt.NewAccountClaims(accEdPub)
@@ -8494,7 +8494,7 @@ func TestConfigReloadPQAllowedAlgorithmsParentChainAndProxyKey(t *testing.T) {
 	ajwt, err := ac.Encode(opEd)
 	require_NoError(t, err)
 
-	uEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	uEd, err := nkeys.CreatePair(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	uEdPub, _ := uEd.PublicKey()
 	uEdJWT, err := jwt.NewUserClaims(uEdPub).Encode(accEd)
@@ -8531,10 +8531,10 @@ func TestConfigReloadPQAllowedAlgorithmsParentChainAndProxyKey(t *testing.T) {
 	// 2. ML-DSA-44 operator with an ML-DSA-65 signing key + Ed25519 proxy key:
 	// - Live ML-DSA-44 user on ML-DSA-44 account signed by ML-DSA-65 operator SK -> evicted on reload!
 	// - Live ML-DSA-44 user on ML-DSA-44 account connected via Ed25519 proxy key -> evicted on reload!
-	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opPQ, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	opPQPub, _ := opPQ.PublicKey()
-	opSK65, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA65)
+	opSK65, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgMLDSA65)
 	require_NoError(t, err)
 	opSK65Pub, _ := opSK65.PublicKey()
 
@@ -8545,30 +8545,30 @@ func TestConfigReloadPQAllowedAlgorithmsParentChainAndProxyKey(t *testing.T) {
 	require_NoError(t, err)
 
 	// Account 1: ML-DSA-44 account signed by ML-DSA-65 operator SK (only parent account JWT alg is disallowed on reload).
-	acc1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	acc1, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	acc1Pub, _ := acc1.PublicKey()
 	acc1ID, _ := acc1.ID()
 	ajwt1, err := jwt.NewAccountClaims(acc1Pub).Encode(opSK65)
 	require_NoError(t, err)
-	u1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	u1, _ := nkeys.CreatePair(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
 	u1Pub, _ := u1.PublicKey()
 	u1JWT, err := jwt.NewUserClaims(u1Pub).Encode(acc1)
 	require_NoError(t, err)
 
 	// Account 2: ML-DSA-44 account signed by ML-DSA-44 operator key, connected via Ed25519 proxyKey.
-	acc2, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	acc2, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	acc2Pub, _ := acc2.PublicKey()
 	acc2ID, _ := acc2.ID()
 	ajwt2, err := jwt.NewAccountClaims(acc2Pub).Encode(opPQ)
 	require_NoError(t, err)
-	u2, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	u2, _ := nkeys.CreatePair(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
 	u2Pub, _ := u2.PublicKey()
 	uc2 := jwt.NewUserClaims(u2Pub)
 	uc2.ProxyRequired = true
 	u2JWT, err := uc2.Encode(acc2)
 	require_NoError(t, err)
 
-	proxyKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	proxyKP, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	proxyPub, _ := proxyKP.PublicKey()
 
@@ -8654,15 +8654,15 @@ func TestConfigReloadKeepsResolverDeletedAccountDeleted(t *testing.T) {
 		{name: "allowed_algorithms", reload: `allowed_algorithms: ["ed25519", "ML-DSA-44"]`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			opKP, err := nkeys.CreateOperator()
+			opKP, err := nkeys.CreateOperator(nkeys.AlgEd25519)
 			require_NoError(t, err)
 			opPub, err := opKP.PublicKey()
 			require_NoError(t, err)
-			sysKP, err := nkeys.CreateAccount()
+			sysKP, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 			require_NoError(t, err)
 			sysPub, err := sysKP.PublicKey()
 			require_NoError(t, err)
-			accKP, err := nkeys.CreateAccount()
+			accKP, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 			require_NoError(t, err)
 			accPub, err := accKP.PublicKey()
 			require_NoError(t, err)
@@ -8745,18 +8745,18 @@ func TestConfigReloadKeepsResolverDeletedAccountDeleted(t *testing.T) {
 func TestConfigReloadPQOperatorSameSubjectAndRejectSubjectChange(t *testing.T) {
 	// Classical O_old -> PQ O_new (ML-DSA-44) subject change requires a restart,
 	// while same-subject operator updates (adding/removing signing keys) succeed live on SIGHUP.
-	opOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	opOld, _ := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	opOldPub, _ := opOld.PublicKey()
-	opOldSK, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	opOldSK, _ := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	opOldSKPub, _ := opOldSK.PublicKey()
-	opNew, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opNew, _ := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	opNewPub, _ := opNew.PublicKey()
 
-	sysKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	sysKP, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	sysPub, _ := sysKP.PublicKey()
-	accKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	accKP, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	accPub, _ := accKP.PublicKey()
-	acc2KP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	acc2KP, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	acc2Pub, _ := acc2KP.PublicKey()
 
 	curOp := jwt.NewOperatorClaims(opOldPub)
@@ -8799,7 +8799,7 @@ func TestConfigReloadPQOperatorSameSubjectAndRejectSubjectChange(t *testing.T) {
 	defer s.Shutdown()
 
 	// Connect a legacy client under O_old.
-	uOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	uOld, _ := nkeys.CreatePair(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	uOldPub, _ := uOld.PublicKey()
 	uOldSeed, _ := uOld.Seed()
 	uOldJWT, err := jwt.NewUserClaims(uOldPub).Encode(accKP)
@@ -8842,7 +8842,7 @@ func TestConfigReloadPQOperatorSameSubjectAndRejectSubjectChange(t *testing.T) {
 	require_NoError(t, s.Reload())
 	require_True(t, ncOld.IsConnected())
 
-	u2, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	u2, _ := nkeys.CreatePair(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	u2Pub, _ := u2.PublicKey()
 	u2Seed, _ := u2.Seed()
 	u2JWT, err := jwt.NewUserClaims(u2Pub).Encode(acc2KP)
@@ -8870,16 +8870,16 @@ func TestConfigReloadPQOperatorSameSubjectAndRejectSubjectChange(t *testing.T) {
 func TestConfigReloadStrictSigningKeysAndPQOnlyAlgorithms(t *testing.T) {
 	// 1. Enabling Operator.StrictSigningKeyUsage on SIGHUP reload recomputes cached
 	//    account signers and immediately evicts live principal-signed clients!
-	opPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opPQ, _ := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	opPQPub, _ := opPQ.PublicKey()
-	opSK, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opSK, _ := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	opSKPub, _ := opSK.PublicKey()
-	accKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accKP, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	accPub, _ := accKP.PublicKey()
 	accID, _ := accKP.ID()
-	accSK, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accSK, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	accSKPub, _ := accSK.PublicKey()
-	sysKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	sysKP, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	sysPub, _ := sysKP.PublicKey()
 	sysID, _ := sysKP.ID()
 
@@ -8900,11 +8900,11 @@ func TestConfigReloadStrictSigningKeysAndPQOnlyAlgorithms(t *testing.T) {
 	ac.SigningKeys.Add(accSKPub)
 
 	// Migrated classical->PQ account to also test MEM resolver reload with PQ principal!
-	accOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	accOld, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	accOldPub, _ := accOld.PublicKey()
-	accP1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accP1, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	accP1Pub, _ := accP1.PublicKey()
-	migSK, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	migSK, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	migSKPub, _ := migSK.PublicKey()
 	migAC := jwt.NewAccountClaims(accOldPub)
 	migAC.Name = "MIG"
@@ -8951,7 +8951,7 @@ func TestConfigReloadStrictSigningKeysAndPQOnlyAlgorithms(t *testing.T) {
 	credIdx := 0
 	makeCreds := func(signer nkeys.KeyPair, signerPub, issAcc string) string {
 		credIdx++
-		ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+		ukp, _ := nkeys.CreatePair(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
 		upub, _ := ukp.PublicKey()
 		useed, _ := ukp.Seed()
 		uc := jwt.NewUserClaims(upub)
@@ -9062,12 +9062,12 @@ func TestConfigReloadPQOperatorRotationKeepsLiveClients(t *testing.T) {
 	// then simultaneously drop O_old + update resolver_preload to O_new-signed account
 	// + tighten allowed_algorithms to ML-DSA-44. Live PQ client + PQ bearer client
 	// + PQ auth-callout client (empty arc.Name) MUST all survive!
-	opOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA65)
+	opOld, _ := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgMLDSA65)
 	opOldPub, _ := opOld.PublicKey()
-	opNew, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opNew, _ := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	opNewPub, _ := opNew.PublicKey()
 
-	sysKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	sysKP, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	sysPub, _ := sysKP.PublicKey()
 	sysID, _ := sysKP.ID()
 
@@ -9087,13 +9087,13 @@ func TestConfigReloadPQOperatorRotationKeepsLiveClients(t *testing.T) {
 	sysJWT, err := jwt.NewAccountClaims(sysPub).Encode(opNew)
 	require_NoError(t, err)
 
-	appKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	appKP, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	appPub, _ := appKP.PublicKey()
 	appID, _ := appKP.ID()
-	appSK, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	appSK, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	appSKPub, _ := appSK.PublicKey()
 
-	svcKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	svcKP, _ := nkeys.CreatePair(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
 	svcPub, _ := svcKP.PublicKey()
 	svcID, _ := svcKP.ID()
 	svcSeed, _ := svcKP.Seed()
@@ -9113,7 +9113,7 @@ func TestConfigReloadPQOperatorRotationKeepsLiveClients(t *testing.T) {
 	appNewSignedJWT := buildApp(opNew)
 
 	// Sentinel user with Ed25519 subject ID (56 chars) but ML-DSA-44 signature & BearerToken=true.
-	sentKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	sentKP, _ := nkeys.CreatePair(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	sentPub, _ := sentKP.PublicKey()
 	sentUC := jwt.NewUserClaims(sentPub)
 	sentUC.IssuerAccount = appID
@@ -9122,7 +9122,7 @@ func TestConfigReloadPQOperatorRotationKeepsLiveClients(t *testing.T) {
 	require_NoError(t, err)
 
 	// Standalone PQ-signed bearer user with classical Ed25519 subject ID (never NKey-verified).
-	bKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	bKP, _ := nkeys.CreatePair(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	bPub, _ := bKP.PublicKey()
 	bUC := jwt.NewUserClaims(bPub)
 	bUC.IssuerAccount = appID
@@ -9146,7 +9146,7 @@ func TestConfigReloadPQOperatorRotationKeepsLiveClients(t *testing.T) {
 	require_NoError(t, os.WriteFile(svcCreds, svcFmt, 0600))
 
 	// Regular PQ user (ML-DSA-44).
-	uPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	uPQ, _ := nkeys.CreatePair(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
 	uPQPub, _ := uPQ.PublicKey()
 	uPQSeed, _ := uPQ.Seed()
 	uPQUC := jwt.NewUserClaims(uPQPub)
@@ -9213,7 +9213,7 @@ func TestConfigReloadPQOperatorRotationKeepsLiveClients(t *testing.T) {
 	require_NoError(t, err)
 	defer ncCallout.Close()
 	// 3. PQ-signed Bearer JWT user with classical Ed25519 subject ID (on a non-callout account).
-	app2KP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	app2KP, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	app2Pub, _ := app2KP.PublicKey()
 	app2ID, _ := app2KP.ID()
 	app2JWT, err := jwt.NewAccountClaims(app2Pub).Encode(opNew)
@@ -9316,15 +9316,15 @@ func TestConfigReloadUntrustedOperatorAndDisallowedAlgsInvalidateImports(t *test
 	// stream and service exports/imports from routing messages.
 	for _, mode := range []string{"drop_operator", "tighten_allowed_algorithms"} {
 		t.Run(mode, func(t *testing.T) {
-			opOld, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+			opOld, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 			require_NoError(t, err)
 			opOldPub, _ := opOld.PublicKey()
 
-			opNew, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+			opNew, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 			require_NoError(t, err)
 			opNewPub, _ := opNew.PublicKey()
 
-			sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+			sysKP, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 			require_NoError(t, err)
 			sysPub, _ := sysKP.PublicKey()
 			sysID, _ := sysKP.ID()
@@ -9348,7 +9348,7 @@ func TestConfigReloadUntrustedOperatorAndDisallowedAlgsInvalidateImports(t *test
 			require_NoError(t, err)
 
 			// Exporter signed by opOld (classical Ed25519) with PUBLIC stream + service exports.
-			expKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+			expKP, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 			require_NoError(t, err)
 			expPub, _ := expKP.PublicKey()
 			expAC := jwt.NewAccountClaims(expPub)
@@ -9359,7 +9359,7 @@ func TestConfigReloadUntrustedOperatorAndDisallowedAlgsInvalidateImports(t *test
 			require_NoError(t, err)
 
 			// Importer signed by opNew (ML-DSA-44) importing both public exports.
-			impKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+			impKP, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 			require_NoError(t, err)
 			impPub, _ := impKP.PublicKey()
 			impID, _ := impKP.ID()
@@ -9370,7 +9370,7 @@ func TestConfigReloadUntrustedOperatorAndDisallowedAlgsInvalidateImports(t *test
 			impJWT, err := impAC.Encode(opNew)
 			require_NoError(t, err)
 
-			expUser, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+			expUser, err := nkeys.CreatePair(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 			require_NoError(t, err)
 			expUserPub, _ := expUser.PublicKey()
 			expUserSeed, _ := expUser.Seed()
@@ -9381,7 +9381,7 @@ func TestConfigReloadUntrustedOperatorAndDisallowedAlgsInvalidateImports(t *test
 			expCredsFile := filepath.Join(t.TempDir(), "exp.creds")
 			require_NoError(t, os.WriteFile(expCredsFile, expCreds, 0600))
 
-			impUser, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+			impUser, err := nkeys.CreatePair(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
 			require_NoError(t, err)
 			impUserPub, _ := impUser.PublicKey()
 			impUserSeed, _ := impUser.Seed()
@@ -9552,14 +9552,14 @@ func TestConfigReloadUntrustedOperatorAndDisallowedAlgsInvalidateImports(t *test
 }
 
 func TestConfigReloadDisallowedExporterStopsJetStreamImport(t *testing.T) {
-	opOld, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	opOld, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	opOldPub, _ := opOld.PublicKey()
-	opNew, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opNew, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	opNewPub, _ := opNew.PublicKey()
 
-	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	sysKP, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	sysPub, _ := sysKP.PublicKey()
 	sysID, _ := sysKP.ID()
@@ -9574,7 +9574,7 @@ func TestConfigReloadDisallowedExporterStopsJetStreamImport(t *testing.T) {
 	require_NoError(t, err)
 
 	// The exporter is signed by the Ed25519 operator signing key, so allowing only ML-DSA-44 disallows it.
-	expKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	expKP, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	expPub, _ := expKP.PublicKey()
 	expAC := jwt.NewAccountClaims(expPub)
@@ -9582,7 +9582,7 @@ func TestConfigReloadDisallowedExporterStopsJetStreamImport(t *testing.T) {
 	expJWT, err := expAC.Encode(opOld)
 	require_NoError(t, err)
 
-	impKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	impKP, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	impPub, _ := impKP.PublicKey()
 	impID, _ := impKP.ID()
@@ -9657,14 +9657,14 @@ func TestConfigReloadDisallowedExporterStopsJetStreamImport(t *testing.T) {
 }
 
 func TestConfigReloadColdSysDoesNotCloseInternalClients(t *testing.T) {
-	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	opKP, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	opPub, _ := opKP.PublicKey()
-	opSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	opSK, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	opSKPub, _ := opSK.PublicKey()
 
-	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	sysKP, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	sysPub, _ := sysKP.PublicKey()
 
@@ -9726,7 +9726,7 @@ func TestConfigReloadColdSysDoesNotCloseInternalClients(t *testing.T) {
 }
 
 func TestConfigReloadTrustedOperatorUpdatesVarzAndAllowsUnrelatedReloadWhenExpired(t *testing.T) {
-	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	opKP, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	opPub, _ := opKP.PublicKey()
 
@@ -9793,13 +9793,13 @@ func TestConfigReloadTrustedOperatorUpdatesVarzAndAllowsUnrelatedReloadWhenExpir
 }
 
 func TestConfigReloadRenewOperatorWhileAnotherIsExpired(t *testing.T) {
-	opA, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	opA, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	opAPub, _ := opA.PublicKey()
-	opB, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opB, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	opBPub, _ := opB.PublicKey()
-	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	sysKP, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	sysPub, _ := sysKP.PublicKey()
 
@@ -9819,12 +9819,12 @@ func TestConfigReloadRenewOperatorWhileAnotherIsExpired(t *testing.T) {
 
 	sysJWT, err := jwt.NewAccountClaims(sysPub).Encode(opA)
 	require_NoError(t, err)
-	accAKP, err := nkeys.CreateAccount()
+	accAKP, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	accAPub, _ := accAKP.PublicKey()
 	accAJWT, err := jwt.NewAccountClaims(accAPub).Encode(opA)
 	require_NoError(t, err)
-	accBKP, err := nkeys.CreateAccount()
+	accBKP, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	accBPub, _ := accBKP.PublicKey()
 	accBJWT, err := jwt.NewAccountClaims(accBPub).Encode(opB)
@@ -9882,10 +9882,10 @@ func TestConfigReloadRenewOperatorWhileAnotherIsExpired(t *testing.T) {
 }
 
 func TestConfigReloadUnrelatedWhileSameSubjectOperatorIsExpired(t *testing.T) {
-	opKP, err := nkeys.CreateOperator()
+	opKP, err := nkeys.CreateOperator(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	opPub, _ := opKP.PublicKey()
-	sysKP, err := nkeys.CreateAccount()
+	sysKP, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	sysPub, _ := sysKP.PublicKey()
 
@@ -9933,12 +9933,12 @@ func TestConfigReloadUnrelatedWhileSameSubjectOperatorIsExpired(t *testing.T) {
 }
 
 func TestConfigReloadUnchangedOperatorNeedNotBeSelfSigned(t *testing.T) {
-	signer, err := nkeys.CreateOperator()
+	signer, err := nkeys.CreateOperator(nkeys.AlgEd25519)
 	require_NoError(t, err)
-	opA, err := nkeys.CreateOperator()
+	opA, err := nkeys.CreateOperator(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	opAPub, _ := opA.PublicKey()
-	opB, err := nkeys.CreateOperator()
+	opB, err := nkeys.CreateOperator(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	opBPub, _ := opB.PublicKey()
 
@@ -9979,10 +9979,10 @@ func TestConfigReloadUnchangedOperatorNeedNotBeSelfSigned(t *testing.T) {
 }
 
 func TestConfigReloadTrustedOperatorExpirationWarning(t *testing.T) {
-	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opKP, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	opPub, _ := opKP.PublicKey()
-	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	sysKP, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	sysPub, _ := sysKP.PublicKey()
 	sysID, _ := sysKP.ID()
@@ -10075,12 +10075,12 @@ func TestConfigReloadTrustedOperatorExpirationWarning(t *testing.T) {
 
 func TestCheckReloadExpiredOperator(t *testing.T) {
 	dir := t.TempDir()
-	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opKP, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	opPub, err := opKP.PublicKey()
 	require_NoError(t, err)
 
-	otherOpKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	otherOpKP, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	otherOpPub, err := otherOpKP.PublicKey()
 	require_NoError(t, err)
@@ -10165,10 +10165,10 @@ func TestCheckReloadExpiredOperator(t *testing.T) {
 }
 
 func TestConfigReloadDirResolverFetchTimeoutRejectedAndProcessConfigFileClosesOnError(t *testing.T) {
-	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	opKP, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	opPub, _ := opKP.PublicKey()
-	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	sysKP, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	sysPub, _ := sysKP.PublicKey()
 	oc := jwt.NewOperatorClaims(opPub)
@@ -10243,10 +10243,10 @@ func TestConfigReloadCheckAndConstructorsCloseResolvers(t *testing.T) {
 	require_Error(t, err)
 	checkNoLeak(t, baseline)
 
-	opKP, err := nkeys.CreateOperator()
+	opKP, err := nkeys.CreateOperator(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	opPub, _ := opKP.PublicKey()
-	sysKP, err := nkeys.CreateAccount()
+	sysKP, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	sysPub, _ := sysKP.PublicKey()
 	oc := jwt.NewOperatorClaims(opPub)
@@ -10288,10 +10288,10 @@ func TestConfigReloadCheckAndConstructorsCloseResolvers(t *testing.T) {
 }
 
 func TestConfigReloadCheckOnCloneThenReloadWithDirResolver(t *testing.T) {
-	opKP, err := nkeys.CreateOperator()
+	opKP, err := nkeys.CreateOperator(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	opPub, _ := opKP.PublicKey()
-	sysKP, err := nkeys.CreateAccount()
+	sysKP, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	sysPub, _ := sysKP.PublicKey()
 	oc := jwt.NewOperatorClaims(opPub)
@@ -10446,13 +10446,13 @@ func TestConfigReloadFeatureFlagsLogging(t *testing.T) {
 }
 
 func TestConfigReloadMultiOperatorUnsortedAfterExpiry(t *testing.T) {
-	opEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	opEd, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	opEdPub, _ := opEd.PublicKey()
-	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opPQ, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	opPQPub, _ := opPQ.PublicKey()
-	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	sysKP, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	sysPub, _ := sysKP.PublicKey()
 
@@ -10513,14 +10513,14 @@ func TestConfigReloadMultiOperatorUnsortedAfterExpiry(t *testing.T) {
 }
 
 func TestConfigReloadPreservesLiveClientsAndPreloadsWhenOperatorExpired(t *testing.T) {
-	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opKP, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	opPub, _ := opKP.PublicKey()
-	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	sysKP, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	sysPub, _ := sysKP.PublicKey()
 	sysID, _ := sysKP.ID()
-	accKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accKP, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	accPub, _ := accKP.PublicKey()
 	accID, _ := accKP.ID()
@@ -10529,7 +10529,7 @@ func TestConfigReloadPreservesLiveClientsAndPreloadsWhenOperatorExpired(t *testi
 	require_NoError(t, err)
 	accJWT, err := jwt.NewAccountClaims(accPub).Encode(opKP)
 	require_NoError(t, err)
-	uPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	uPQ, err := nkeys.CreatePair(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	uPQPub, _ := uPQ.PublicKey()
 	uPQJWT, err := jwt.NewUserClaims(uPQPub).Encode(accKP)
@@ -10608,17 +10608,17 @@ func TestConfigReloadPreservesLiveClientsAndPreloadsWhenOperatorExpired(t *testi
 }
 
 func TestLookupExpiredAccountNotRevivedBySameClaimShortcut(t *testing.T) {
-	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opKP, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	opPub, _ := opKP.PublicKey()
-	opEdSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	opEdSK, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	opEdSKPub, _ := opEdSK.PublicKey()
-	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	sysKP, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	sysPub, _ := sysKP.PublicKey()
 	sysID, _ := sysKP.ID()
-	expAccKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	expAccKP, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	expAccPub, _ := expAccKP.PublicKey()
 

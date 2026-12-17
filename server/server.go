@@ -769,7 +769,7 @@ func NewServer(opts *Options) (*Server, error) {
 	}
 
 	// Create our server's nkey identity matching options and allowed_algorithms.
-	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteServer, serverKeyAlgForOptions(opts))
+	kp, _ := nkeys.CreatePair(nkeys.PrefixByteServer, serverKeyAlgForOptions(opts))
 	pub, _ := kp.ID()
 
 	// Maintain a classical Ed25519 server keypair strictly for backwards-compatible
@@ -777,7 +777,7 @@ func NewServer(opts *Options) (*Server, error) {
 	// server can sign PQ auth-callout requests, e.g. for an ML-DSA config-mode issuer.
 	legacyKP, legacyPub := kp, pub
 	if kp.Algorithm() != nkeys.AlgEd25519 {
-		legacyKP, _ = nkeys.CreatePairWithAlg(nkeys.PrefixByteServer, nkeys.AlgEd25519)
+		legacyKP, _ = nkeys.CreatePair(nkeys.PrefixByteServer, nkeys.AlgEd25519)
 		legacyPub, _ = legacyKP.ID()
 	}
 	var pqKP nkeys.KeyPair
@@ -785,7 +785,7 @@ func NewServer(opts *Options) (*Server, error) {
 	if kp.Algorithm().IsPostQuantum() {
 		pqKP, pqPub = kp, pub
 	} else if pqAlg := preferredPQServerKeyAlg(opts); pqAlg.IsPostQuantum() {
-		pqKP, _ = nkeys.CreatePairWithAlg(nkeys.PrefixByteServer, pqAlg)
+		pqKP, _ = nkeys.CreatePair(nkeys.PrefixByteServer, pqAlg)
 		pqPub, _ = pqKP.ID()
 	}
 
@@ -794,9 +794,9 @@ func NewServer(opts *Options) (*Server, error) {
 	var xkp, pqxkp nkeys.KeyPair
 	var xpub, pqxpub string
 	if !fips140.Enabled() {
-		xkp, _ = nkeys.CreatePairWithAlg(nkeys.PrefixByteCurve, nkeys.AlgX25519)
+		xkp, _ = nkeys.CreatePair(nkeys.PrefixByteCurve, nkeys.AlgX25519)
 		xpub, _ = xkp.PublicKey()
-		pqxkp, _ = nkeys.CreatePairWithAlg(nkeys.PrefixByteCurve, nkeys.AlgXWingMLDSA44)
+		pqxkp, _ = nkeys.CreatePair(nkeys.PrefixByteCurve, nkeys.AlgXWingMLDSA44)
 		pqxpub, _ = pqxkp.PublicKey()
 	}
 
@@ -2096,7 +2096,7 @@ func (s *Server) authCalloutSigner(classical bool) (nkeys.KeyPair, string, error
 	// If allowed_algorithms was reloaded to a different PQ algorithm (e.g. ML-DSA-65),
 	// create an allowed PQ callout signing keypair on demand.
 	if alg := preferredPQServerKeyAlg(s.getOpts()); alg.IsPostQuantum() && s.isKeyAlgorithmAllowed(alg) {
-		newKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteServer, alg)
+		newKP, err := nkeys.CreatePair(nkeys.PrefixByteServer, alg)
 		if err != nil {
 			return nil, _EMPTY_, err
 		}

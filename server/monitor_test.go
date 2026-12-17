@@ -277,11 +277,11 @@ func TestMonitorVarzSubscriptionsResetProperly(t *testing.T) {
 
 func TestMonitorVarzAlgorithms(t *testing.T) {
 	// An ML-DSA-44 operator with an Ed25519 signing key.
-	pqOp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	pqOp, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	pqOpPub, err := pqOp.PublicKey()
 	require_NoError(t, err)
-	sk, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	sk, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	skPub, err := sk.PublicKey()
 	require_NoError(t, err)
@@ -292,7 +292,7 @@ func TestMonitorVarzAlgorithms(t *testing.T) {
 
 	// An Ed25519 operator: a v2 JWT, so its header algorithm is "ed25519-nkey".
 	// The v1 operator JWT in ojwt has the header algorithm "ed25519".
-	edOp, err := nkeys.CreateOperator()
+	edOp, err := nkeys.CreateOperator(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	edOpPub, err := edOp.PublicKey()
 	require_NoError(t, err)
@@ -300,17 +300,17 @@ func TestMonitorVarzAlgorithms(t *testing.T) {
 	require_NoError(t, err)
 
 	// A strict ML-DSA-87 operator with an ML-DSA-44 signing key, listed after an ML-DSA-65 operator.
-	firstOp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA65)
+	firstOp, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgMLDSA65)
 	require_NoError(t, err)
 	firstOpPub, err := firstOp.PublicKey()
 	require_NoError(t, err)
 	firstOpJWT, err := jwt.NewOperatorClaims(firstOpPub).Encode(firstOp)
 	require_NoError(t, err)
-	strictOp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA87)
+	strictOp, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgMLDSA87)
 	require_NoError(t, err)
 	strictOpPub, err := strictOp.PublicKey()
 	require_NoError(t, err)
-	strictSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	strictSK, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	strictSKPub, err := strictSK.PublicKey()
 	require_NoError(t, err)
@@ -4444,7 +4444,7 @@ func TestMonitorLeafz(t *testing.T) {
 	createAcc := func(t *testing.T) (*Account, string) {
 		t.Helper()
 		acc, akp := createAccount(sb)
-		kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
+		kp, _ := nkeys.CreatePair(nkeys.PrefixByteUser, akp.Algorithm())
 		pub, _ := kp.PublicKey()
 		nuc := jwt.NewUserClaims(pub)
 		ujwt, err := nuc.Encode(akp)
@@ -5012,7 +5012,7 @@ func runMonitorServerWithOperator(t *testing.T, sysName, accName string) ([]*Ser
 func createUser(t *testing.T, accKp nkeys.KeyPair) (string, string) {
 	t.Helper()
 
-	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, accKp.Algorithm())
+	ukp, _ := nkeys.CreatePair(nkeys.PrefixByteUser, accKp.Algorithm())
 	seed, _ := ukp.Seed()
 	upub, _ := ukp.PublicKey()
 	uclaim := newJWTTestUserClaims()
@@ -5232,7 +5232,7 @@ func TestMonitorAccountStatzDataStatsOperatorMode(t *testing.T) {
 
 func TestMonitorAccountzAccountIssuerUpdate(t *testing.T) {
 	// create an operator set of keys
-	okp, err := nkeys.CreateOperator()
+	okp, err := nkeys.CreateOperator(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	opk, err := okp.PublicKey()
 	require_NoError(t, err)
@@ -5248,14 +5248,14 @@ func TestMonitorAccountzAccountIssuerUpdate(t *testing.T) {
 	oc := jwt.NewOperatorClaims(opk)
 	oc.Name = "O"
 	// add a signing keys
-	osk1, err := nkeys.CreateOperator()
+	osk1, err := nkeys.CreateOperator(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	opk1, err := osk1.PublicKey()
 	require_NoError(t, err)
 	osk1ID, err := osk1.ID()
 	require_NoError(t, err)
 	// add a second signing key
-	osk2, err := nkeys.CreateOperator()
+	osk2, err := nkeys.CreateOperator(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	opk2, err := osk2.PublicKey()
 	require_NoError(t, err)
@@ -5296,7 +5296,7 @@ func TestMonitorAccountzAccountIssuerUpdate(t *testing.T) {
 	// create an user for account A, or we don't see
 	// the account in accountsz
 	createUser := func() (string, string) {
-		ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
+		ukp, _ := nkeys.CreatePair(nkeys.PrefixByteUser, akp.Algorithm())
 		seed, _ := ukp.Seed()
 		upub, _ := ukp.PublicKey()
 		uclaim := newJWTTestUserClaims()
@@ -5408,7 +5408,7 @@ func TestMonitorAuthorizedUsers(t *testing.T) {
 	s = RunServer(opts)
 	defer s.Shutdown()
 
-	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
+	akp, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, oKp.Algorithm())
 	apub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(apub)
 	ajwt, err := nac.Encode(oKp)
@@ -5416,7 +5416,7 @@ func TestMonitorAuthorizedUsers(t *testing.T) {
 		t.Fatalf("Error generating account JWT: %v", err)
 	}
 
-	nkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
+	nkp, _ := nkeys.CreatePair(nkeys.PrefixByteUser, akp.Algorithm())
 	upub, _ := nkp.PublicKey()
 	nuc := jwt.NewUserClaims(upub)
 	jwt, err := nuc.Encode(akp)
@@ -5446,13 +5446,13 @@ func testMonitorConnzJWTVisibility(t *testing.T, bearer bool) {
 	s := RunServer(opts)
 	defer s.Shutdown()
 
-	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
+	akp, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, oKp.Algorithm())
 	apub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(apub)
 	ajwt, err := nac.Encode(oKp)
 	require_NoError(t, err)
 
-	nkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
+	nkp, _ := nkeys.CreatePair(nkeys.PrefixByteUser, akp.Algorithm())
 	upub, _ := nkp.PublicKey()
 	nuc := jwt.NewUserClaims(upub)
 	nuc.BearerToken = bearer
@@ -6697,7 +6697,7 @@ func TestMonitorConnzIncludesLeafnodes(t *testing.T) {
 	createAcc := func(t *testing.T) (*Account, string) {
 		t.Helper()
 		acc, akp := createAccount(sb)
-		kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
+		kp, _ := nkeys.CreatePair(nkeys.PrefixByteUser, akp.Algorithm())
 		pub, _ := kp.PublicKey()
 		nuc := jwt.NewUserClaims(pub)
 		ujwt, err := nuc.Encode(akp)
@@ -7468,10 +7468,10 @@ func TestMonitorHealthzLeafRemotes(t *testing.T) {
 func TestMonitorHealthzExpiredTrustedOperator(t *testing.T) {
 	for _, withJS := range []bool{false, true} {
 		t.Run(fmt.Sprintf("jetstream=%v", withJS), func(t *testing.T) {
-			opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+			opKP, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 			require_NoError(t, err)
 			opPub, _ := opKP.PublicKey()
-			sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+			sysKP, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 			require_NoError(t, err)
 			sysPub, _ := sysKP.PublicKey()
 			sysJWT, err := jwt.NewAccountClaims(sysPub).Encode(opKP)
