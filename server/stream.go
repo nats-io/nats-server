@@ -9026,6 +9026,73 @@ func (mset *stream) numLimitableConsumers() int {
 	return len(mset.consumers) - mset.sourcingConsumers
 }
 
+// maxConsumersLimit returns the lowest of the stream and account limits, -1 if unlimited.
+// The server default only applies if neither is set, an unlimited (-1) limit counts as not set.
+func maxConsumersLimit(streamMaxc, accountMaxc, defaultMaxc int) int {
+	maxc := streamMaxc
+	if maxc <= 0 || (accountMaxc > 0 && accountMaxc < maxc) {
+		maxc = accountMaxc
+	}
+	if maxc <= 0 {
+		maxc = defaultMaxc
+	}
+	if maxc <= 0 {
+		return -1
+	}
+	return maxc
+}
+
+// maxConsumersLimits returns the consumer limit enforced on this stream, -1 if unlimited.
+// If the account has tiered limits, it also returns each tier up to the stream's replicas
+// that has consumers or a limit set, with its consumers and maximum consumers.
+func (mset *stream) maxConsumersLimits() (int, map[string]StreamTierState) {
+	mset.cfgMu.RLock()
+	name, streamMaxc, replicas := mset.cfg.Name, mset.cfg.MaxConsumers, mset.cfg.Replicas
+	mset.cfgMu.RUnlock()
+	defaultMaxc := mset.srv.getOpts().JetStreamLimits.DefaultMaxConsumers
+
+	jsa := mset.jsa
+	if jsa == nil {
+		return maxConsumersLimit(streamMaxc, 0, defaultMaxc), nil
+	}
+	jsa.usageMu.RLock()
+	if limits, ok := jsa.limits[_EMPTY_]; ok {
+		jsa.usageMu.RUnlock()
+		return maxConsumersLimit(streamMaxc, limits.MaxConsumers, defaultMaxc), nil
+	}
+	var tierMaxc [StreamMaxReplicas]int
+	for i := range min(replicas, StreamMaxReplicas) {
+		tierMaxc[i] = jsa.limits[tierName(i+1)].MaxConsumers
+	}
+	jsa.usageMu.RUnlock()
+
+	// Count each tier's consumers like the limit check does: in a cluster from the consumer assignments,
+	// a standalone stream only has R1 consumers. Direct/sourcing consumers aren't limited.
+	var counts [StreamMaxReplicas]int
+	if js := mset.srv.getJetStream(); js != nil && js.isClusteredNoLock() {
+		js.mu.RLock()
+		if sa := js.streamAssignment(jsa.account.Name, name); sa != nil {
+			counts = sa.consumerTiers
+		}
+		js.mu.RUnlock()
+	} else {
+		mset.mu.RLock()
+		counts[0] = mset.numLimitableConsumers()
+		mset.mu.RUnlock()
+	}
+
+	var tiers map[string]StreamTierState
+	for i, maxc := range tierMaxc {
+		if maxc > 0 || counts[i] > 0 {
+			if tiers == nil {
+				tiers = make(map[string]StreamTierState)
+			}
+			tiers[tierName(i+1)] = StreamTierState{Consumers: counts[i], MaxConsumers: maxConsumersLimit(streamMaxc, maxc, defaultMaxc)}
+		}
+	}
+	return maxConsumersLimit(streamMaxc, 0, defaultMaxc), tiers
+}
+
 // This returns all consumers that are not DIRECT.
 func (mset *stream) getPublicConsumers() []*consumer {
 	mset.clsMu.RLock()
@@ -9235,6 +9302,13 @@ func (mset *stream) numDirectConsumers() (num int) {
 // State will return the current state for this stream.
 func (mset *stream) state() StreamState {
 	return mset.stateWithDetail(false)
+}
+
+// infoState returns the state reported in stream info, which also holds the enforced limits.
+func (mset *stream) infoState(details bool) StreamState {
+	state := mset.stateWithDetail(details)
+	state.MaxConsumers, state.Tiers = mset.maxConsumersLimits()
+	return state
 }
 
 func (mset *stream) stateWithDetail(details bool) StreamState {
