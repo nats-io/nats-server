@@ -39,27 +39,27 @@ var (
 )
 
 func init() {
-	op, _ = nkeys.CreateOperator()
+	op, _ = nkeys.CreateOperator(nkeys.AlgEd25519)
 
-	nkone, _ := nkeys.CreateAccount()
+	nkone, _ := nkeys.CreateAccount(nkeys.AlgEd25519)
 	pub, _ := nkone.PublicKey()
 	one, _ = nkone.ID()
 	ac := jwt.NewAccountClaims(pub)
 	jwt1, _ = ac.Encode(op)
 
-	nktwo, _ := nkeys.CreateAccount()
+	nktwo, _ := nkeys.CreateAccount(nkeys.AlgEd25519)
 	pub, _ = nktwo.PublicKey()
 	two, _ = nktwo.ID()
 	ac = jwt.NewAccountClaims(pub)
 	jwt2, _ = ac.Encode(op)
 
-	nkthree, _ := nkeys.CreateAccount()
+	nkthree, _ := nkeys.CreateAccount(nkeys.AlgEd25519)
 	pub, _ = nkthree.PublicKey()
 	three, _ = nkthree.ID()
 	ac = jwt.NewAccountClaims(pub)
 	jwt3, _ = ac.Encode(op)
 
-	nkfour, _ := nkeys.CreateAccount()
+	nkfour, _ := nkeys.CreateAccount(nkeys.AlgEd25519)
 	pub, _ = nkfour.PublicKey()
 	four, _ = nkfour.ID()
 	ac = jwt.NewAccountClaims(pub)
@@ -364,7 +364,7 @@ func TestMergeOnlyOnNewer(t *testing.T) {
 	dirStore, err := NewDirJWTStore(dir, true, false)
 	require_NoError(t, err)
 
-	accountKey, err := nkeys.CreateAccount()
+	accountKey, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 	require_NoError(t, err)
 
 	pubKey, err := accountKey.PublicKey()
@@ -411,7 +411,7 @@ func TestDirStoreSaveIfNewerThroughSymlink(t *testing.T) {
 	require_NoError(t, err)
 	defer dirStore.Close()
 
-	accountKey, err := nkeys.CreateAccount()
+	accountKey, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	pubKey, err := accountKey.PublicKey()
 	require_NoError(t, err)
@@ -438,7 +438,7 @@ func TestDirStoreSaveIfNewerThroughSymlink(t *testing.T) {
 }
 
 func TestDirStoreMergeTieBreak(t *testing.T) {
-	accKey, err := nkeys.CreateAccount()
+	accKey, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	pubKey, err := accKey.PublicKey()
 	require_NoError(t, err)
@@ -528,7 +528,7 @@ func TestExpiration(t *testing.T) {
 	defer dirStore.Close()
 
 	account := func(expSec int) {
-		accountKey, err := nkeys.CreateAccount()
+		accountKey, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 		require_NoError(t, err)
 		createTestAccount(t, dirStore, expSec, accountKey)
 	}
@@ -565,14 +565,14 @@ func TestLimit(t *testing.T) {
 	defer dirStore.Close()
 
 	account := func(expSec int) {
-		accountKey, err := nkeys.CreateAccount()
+		accountKey, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 		require_NoError(t, err)
 		createTestAccount(t, dirStore, expSec, accountKey)
 	}
 
 	h := dirStore.Hash()
 
-	accountKey, err := nkeys.CreateAccount()
+	accountKey, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	// update first account
 	for i := 0; i < 10; i++ {
@@ -606,13 +606,13 @@ func TestLimitNoEvict(t *testing.T) {
 	require_NoError(t, err)
 	defer dirStore.Close()
 
-	accountKey1, err := nkeys.CreateAccount()
+	accountKey1, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	pKey1, err := accountKey1.ID()
 	require_NoError(t, err)
-	accountKey2, err := nkeys.CreateAccount()
+	accountKey2, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 	require_NoError(t, err)
-	accountKey3, err := nkeys.CreateAccount()
+	accountKey3, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	pKey3, err := accountKey3.ID()
 	require_NoError(t, err)
@@ -657,13 +657,13 @@ func TestLruLoad(t *testing.T) {
 	require_NoError(t, err)
 	defer dirStore.Close()
 
-	accountKey1, err := nkeys.CreateAccount()
+	accountKey1, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	pKey1, err := accountKey1.ID()
 	require_NoError(t, err)
-	accountKey2, err := nkeys.CreateAccount()
+	accountKey2, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 	require_NoError(t, err)
-	accountKey3, err := nkeys.CreateAccount()
+	accountKey3, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	pKey3, err := accountKey3.ID()
 	require_NoError(t, err)
@@ -692,14 +692,14 @@ func TestLruVolume(t *testing.T) {
 	replaceCnt := 500 // needs to be bigger than 2 due to loop unrolling
 	keys := make([]string, replaceCnt)
 
-	key, err := nkeys.CreateAccount()
+	key, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	keys[0], err = key.ID()
 	require_NoError(t, err)
 	createTestAccount(t, dirStore, 10000, key) // not intended to expire
 	assertStoreSize(t, dirStore, 1)
 
-	key, err = nkeys.CreateAccount()
+	key, err = nkeys.CreateAccount(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	keys[1], err = key.ID()
 	require_NoError(t, err)
@@ -707,7 +707,7 @@ func TestLruVolume(t *testing.T) {
 	assertStoreSize(t, dirStore, 2)
 
 	for i := 2; i < replaceCnt; i++ {
-		k, err := nkeys.CreateAccount()
+		k, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 		require_NoError(t, err)
 		keys[i], err = k.ID()
 		require_NoError(t, err)
@@ -732,13 +732,13 @@ func TestLru(t *testing.T) {
 	require_NoError(t, err)
 	defer dirStore.Close()
 
-	accountKey1, err := nkeys.CreateAccount()
+	accountKey1, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	pKey1, err := accountKey1.ID()
 	require_NoError(t, err)
-	accountKey2, err := nkeys.CreateAccount()
+	accountKey2, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 	require_NoError(t, err)
-	accountKey3, err := nkeys.CreateAccount()
+	accountKey3, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	pKey3, err := accountKey3.ID()
 	require_NoError(t, err)
@@ -784,7 +784,7 @@ func TestReload(t *testing.T) {
 	defer dirStore.Close()
 	newAccount := func() string {
 		t.Helper()
-		accKey, err := nkeys.CreateAccount()
+		accKey, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 		require_NoError(t, err)
 		pKey, err := accKey.ID()
 		require_NoError(t, err)
@@ -842,7 +842,7 @@ func TestExpirationUpdate(t *testing.T) {
 	require_NoError(t, err)
 	defer dirStore.Close()
 
-	accountKey, err := nkeys.CreateAccount()
+	accountKey, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 	require_NoError(t, err)
 
 	h := dirStore.Hash()
@@ -905,7 +905,7 @@ func TestTTL(t *testing.T) {
 		require_NoError(t, err)
 		defer dirStore.Close()
 
-		accountKey, err := nkeys.CreateAccount()
+		accountKey, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 		require_NoError(t, err)
 		pubKey, err := accountKey.PublicKey()
 		require_NoError(t, err)
@@ -971,7 +971,7 @@ func TestRemove(t *testing.T) {
 			}
 			require_NoError(t, err)
 			defer dirStore.Close()
-			accountKey, err := nkeys.CreateAccount()
+			accountKey, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 			require_NoError(t, err)
 			pubKey, err := accountKey.PublicKey()
 			require_NoError(t, err)
@@ -1075,7 +1075,7 @@ func TestNotificationOnPackWalk(t *testing.T) {
 	for i := 0; i < iterCnt; i++ { //iterations
 		jwts := make(map[string]string)
 		for j := 0; j < keyCnt; j++ {
-			kp, _ := nkeys.CreateAccount()
+			kp, _ := nkeys.CreateAccount(nkeys.AlgEd25519)
 			key, _ := kp.PublicKey()
 			ac := jwt.NewAccountClaims(key)
 			jwts[key], _ = ac.Encode(op)
@@ -1117,14 +1117,14 @@ func TestDirStoreMergeKeepsDeleted(t *testing.T) {
 		return err == nil
 	}
 	a, b := newStore(), newStore()
-	accKey, err := nkeys.CreateAccount()
+	accKey, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	pubKey, err := accKey.PublicKey()
 	require_NoError(t, err)
 	jwt1 := createTestAccount(t, a, 0, accKey)
 	require_NoError(t, b.SaveAcc(pubKey, jwt1))
 	// a gets an older JWT of a second account, b gets a newer one after the sleep below.
-	staleKey, err := nkeys.CreateAccount()
+	staleKey, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	stalePubKey, err := staleKey.PublicKey()
 	require_NoError(t, err)
@@ -1163,7 +1163,7 @@ func TestDirStoreMergeKeepsDeleted(t *testing.T) {
 	require_False(t, live(b, stalePubKey))
 
 	// The delete only reaches b, which doesn't have the account.
-	thirdKey, err := nkeys.CreateAccount()
+	thirdKey, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	thirdPubKey, err := thirdKey.PublicKey()
 	require_NoError(t, err)
@@ -1175,7 +1175,7 @@ func TestDirStoreMergeKeepsDeleted(t *testing.T) {
 	require_False(t, live(a, thirdPubKey))
 
 	// A delete issued before the local JWT is ignored, without a tombstone.
-	fourthKey, err := nkeys.CreateAccount()
+	fourthKey, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	fourthPubKey, err := fourthKey.PublicKey()
 	require_NoError(t, err)
@@ -1187,15 +1187,15 @@ func TestDirStoreMergeKeepsDeleted(t *testing.T) {
 }
 
 func TestDirStorePQPrincipalRotationAndRollback(t *testing.T) {
-	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opPQ, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
-	accOld, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	accOld, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	accOldPub, _ := accOld.PublicKey()
-	accP1, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accP1, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	accP1Pub, _ := accP1.PublicKey()
-	accP2, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA65)
+	accP2, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA65)
 	require_NoError(t, err)
 	accP2Pub, _ := accP2.PublicKey()
 
@@ -1248,17 +1248,17 @@ func TestDirStorePQPrincipalRotationAndRollback(t *testing.T) {
 }
 
 func TestDirStoreMergeResilience(t *testing.T) {
-	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opPQ, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
-	opOther, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opOther, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	opPQPub, _ := opPQ.PublicKey()
 	opPQID, _ := opPQ.ID()
 
-	accGood, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accGood, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	accGoodPub, _ := accGood.PublicKey()
 	accGoodID, _ := accGood.ID()
-	accBad, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accBad, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	accBadPub, _ := accBad.PublicKey()
 	accBadID, _ := accBad.ID()
 
@@ -1305,9 +1305,9 @@ func TestDirStoreClassicalAndPQRoundTrip(t *testing.T) {
 		{"mldsa87", nkeys.AlgMLDSA87},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, tc.alg)
+			opKP, err := nkeys.CreatePair(nkeys.PrefixByteOperator, tc.alg)
 			require_NoError(t, err)
-			accKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, tc.alg)
+			accKP, err := nkeys.CreatePair(nkeys.PrefixByteAccount, tc.alg)
 			require_NoError(t, err)
 			accPub, err := accKP.PublicKey()
 			require_NoError(t, err)
@@ -1358,17 +1358,17 @@ func TestDirStoreClassicalAndPQRoundTrip(t *testing.T) {
 }
 
 func TestDirStoreSaveIfNewerOverwritesUntrustedDiskJWT(t *testing.T) {
-	opOld, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	opOld, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	require_NoError(t, err)
-	opNew, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opNew, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	opNewPub, _ := opNew.PublicKey()
 	opNewID, _ := opNew.ID()
 
-	accOld, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	accOld, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	accOldPub, _ := accOld.PublicKey()
-	accP1, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accP1, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	accP1Pub, _ := accP1.PublicKey()
 
@@ -1446,18 +1446,18 @@ func TestDirStoreSaveIfNewerOverwritesUntrustedDiskJWT(t *testing.T) {
 }
 
 func TestDirStoreMergeVerifiesDeleteTombstone(t *testing.T) {
-	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opKP, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	opPub, _ := opKP.PublicKey()
-	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	sysKP, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	sysPub, _ := sysKP.PublicKey()
 	sysID, _ := sysKP.ID()
-	accKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accKP, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	accPub, _ := accKP.PublicKey()
 	accID, _ := accKP.ID()
-	otherKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	otherKP, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	otherID, _ := otherKP.ID()
 
@@ -1558,7 +1558,7 @@ func TestDirStoreSaveUpdateRefusesOlderJWT(t *testing.T) {
 	var changed int
 	dirStore.changed = func(string) { changed++ }
 
-	accountKey, err := nkeys.CreateAccount()
+	accountKey, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	pubKey, err := accountKey.PublicKey()
 	require_NoError(t, err)

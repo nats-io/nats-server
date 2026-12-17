@@ -2088,7 +2088,7 @@ func testWSWithClaims(t *testing.T, s *Server, o testWSClientOptions, tclm testC
 
 	okp, _ := nkeys.FromSeed(oSeed)
 
-	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
+	akp, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, okp.Algorithm())
 	apub, _ := akp.PublicKey()
 	if tclm.nac == nil {
 		tclm.nac = jwt.NewAccountClaims(apub)
@@ -2100,7 +2100,7 @@ func testWSWithClaims(t *testing.T, s *Server, o testWSClientOptions, tclm testC
 		t.Fatalf("Error generating account JWT: %v", err)
 	}
 
-	nkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
+	nkp, _ := nkeys.CreatePair(nkeys.PrefixByteUser, akp.Algorithm())
 	pub, _ := nkp.PublicKey()
 	if tclm.nuc == nil {
 		tclm.nuc = jwt.NewUserClaims(pub)
@@ -4113,13 +4113,13 @@ func TestWSNoAuthUser(t *testing.T) {
 }
 
 func TestWSNkeyAuth(t *testing.T) {
-	nkp, _ := nkeys.CreateUser()
+	nkp, _ := nkeys.CreateUser(nkeys.AlgEd25519)
 	pub, _ := nkp.PublicKey()
 
-	wsnkp, _ := nkeys.CreateUser()
+	wsnkp, _ := nkeys.CreateUser(nkeys.AlgEd25519)
 	wspub, _ := wsnkp.PublicKey()
 
-	badkp, _ := nkeys.CreateUser()
+	badkp, _ := nkeys.CreateUser(nkeys.AlgEd25519)
 	badpub, _ := badkp.PublicKey()
 
 	for _, test := range []struct {
@@ -4292,7 +4292,7 @@ func TestWSJWTCookieUser(t *testing.T) {
 	genJwt := func(t *testing.T, nuc *jwt.UserClaims) string {
 		okp, _ := nkeys.FromSeed(oSeed)
 
-		akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
+		akp, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, okp.Algorithm())
 		apub, _ := akp.PublicKey()
 
 		nac := jwt.NewAccountClaims(apub)
@@ -4301,7 +4301,7 @@ func TestWSJWTCookieUser(t *testing.T) {
 			t.Fatalf("Error generating account JWT: %v", err)
 		}
 
-		nkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
+		nkp, _ := nkeys.CreatePair(nkeys.PrefixByteUser, akp.Algorithm())
 		pub, _ := nkp.PublicKey()
 		nuc.Subject = pub
 		jwt, err := nuc.Encode(akp)

@@ -87,9 +87,9 @@ func TestJetStreamJWTLimits(t *testing.T) {
 		}
 	}
 	// create system account
-	sysKp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
+	sysKp, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, oKp.Algorithm())
 	sysPub, _ := sysKp.PublicKey()
-	sysUKp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, oKp.Algorithm())
+	sysUKp, _ := nkeys.CreatePair(nkeys.PrefixByteUser, oKp.Algorithm())
 	sysUSeed, _ := sysUKp.Seed()
 	uclaim := newJWTTestUserClaims()
 	uclaim.Subject, _ = sysUKp.PublicKey()
@@ -104,7 +104,7 @@ func TestJetStreamJWTLimits(t *testing.T) {
 	// limits exceeding actual configured value of DiskStorage
 	limitsExceeded := jwt.JetStreamLimits{MemoryStorage: 8192 * 1024, DiskStorage: 16384 * 1024, Streams: 5, Consumer: 6}
 	// create account using jetstream with both limits
-	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
+	akp, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, oKp.Algorithm())
 	aPub, _ := akp.PublicKey()
 	claim := jwt.NewAccountClaims(aPub)
 	claim.Limits.JetStreamLimits = limits1
@@ -120,7 +120,7 @@ func TestJetStreamJWTLimits(t *testing.T) {
 	aJwt4, err := claim.Encode(oKp)
 	require_NoError(t, err)
 	// account user
-	uKp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
+	uKp, _ := nkeys.CreatePair(nkeys.PrefixByteUser, akp.Algorithm())
 	uSeed, _ := uKp.Seed()
 	uclaim = newJWTTestUserClaims()
 	uclaim.Subject, _ = uKp.PublicKey()
@@ -215,7 +215,7 @@ func TestJetStreamJWTDisallowBearer(t *testing.T) {
 	sysJwt := encodeClaim(t, jwt.NewAccountClaims(syspub), syspub)
 	sysCreds := newUser(t, sysKp)
 
-	accKp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
+	accKp, err := nkeys.CreatePair(nkeys.PrefixByteAccount, oKp.Algorithm())
 	require_NoError(t, err)
 	accIdPub, err := accKp.PublicKey()
 	require_NoError(t, err)
@@ -919,9 +919,9 @@ func TestJetStreamJWTSysAccUpdateMixedMode(t *testing.T) {
 }
 
 func TestJetStreamJWTExpiredAccountNotCountedTowardLimits(t *testing.T) {
-	op, _ := nkeys.CreateOperator()
+	op, _ := nkeys.CreateOperator(nkeys.AlgEd25519)
 	opPk, _ := op.PublicKey()
-	sk, _ := nkeys.CreateOperator()
+	sk, _ := nkeys.CreateOperator(nkeys.AlgEd25519)
 	skPk, _ := sk.PublicKey()
 	opClaim := jwt.NewOperatorClaims(opPk)
 	opClaim.SigningKeys.Add(skPk)
@@ -929,7 +929,7 @@ func TestJetStreamJWTExpiredAccountNotCountedTowardLimits(t *testing.T) {
 	require_NoError(t, err)
 	createAccountAndUser := func(pubKey, jwt1, creds1 *string, jsLimits jwt.JetStreamLimits) {
 		t.Helper()
-		kp, _ := nkeys.CreateAccount()
+		kp, _ := nkeys.CreateAccount(nkeys.AlgEd25519)
 		*pubKey, _ = kp.PublicKey()
 		claim := jwt.NewAccountClaims(*pubKey)
 		claim.Limits.JetStreamLimits = jsLimits
@@ -937,7 +937,7 @@ func TestJetStreamJWTExpiredAccountNotCountedTowardLimits(t *testing.T) {
 		*jwt1, err = claim.Encode(sk)
 		require_NoError(t, err)
 
-		ukp, _ := nkeys.CreateUser()
+		ukp, _ := nkeys.CreateUser(nkeys.AlgEd25519)
 		seed, _ := ukp.Seed()
 		upub, _ := ukp.PublicKey()
 		uclaim := newJWTTestUserClaims()
@@ -1226,9 +1226,9 @@ func TestJetStreamJWTHealthzIgnoresExpiredAccounts(t *testing.T) {
 }
 
 func TestJetStreamJWTDeletedAccountDoesNotLeakSubscriptions(t *testing.T) {
-	op, _ := nkeys.CreateOperator()
+	op, _ := nkeys.CreateOperator(nkeys.AlgEd25519)
 	opPk, _ := op.PublicKey()
-	sk, _ := nkeys.CreateOperator()
+	sk, _ := nkeys.CreateOperator(nkeys.AlgEd25519)
 	skPk, _ := sk.PublicKey()
 	opClaim := jwt.NewOperatorClaims(opPk)
 	opClaim.SigningKeys.Add(skPk)
@@ -1236,7 +1236,7 @@ func TestJetStreamJWTDeletedAccountDoesNotLeakSubscriptions(t *testing.T) {
 	require_NoError(t, err)
 	createAccountAndUser := func(pubKey, jwt1, creds1 *string, jsLimits jwt.JetStreamLimits) {
 		t.Helper()
-		kp, _ := nkeys.CreateAccount()
+		kp, _ := nkeys.CreateAccount(nkeys.AlgEd25519)
 		*pubKey, _ = kp.PublicKey()
 		claim := jwt.NewAccountClaims(*pubKey)
 		claim.Limits.JetStreamLimits = jsLimits
@@ -1244,7 +1244,7 @@ func TestJetStreamJWTDeletedAccountDoesNotLeakSubscriptions(t *testing.T) {
 		*jwt1, err = claim.Encode(sk)
 		require_NoError(t, err)
 
-		ukp, _ := nkeys.CreateUser()
+		ukp, _ := nkeys.CreateUser(nkeys.AlgEd25519)
 		seed, _ := ukp.Seed()
 		upub, _ := ukp.PublicKey()
 		uclaim := newJWTTestUserClaims()
@@ -1349,9 +1349,9 @@ func TestJetStreamJWTDeletedAccountDoesNotLeakSubscriptions(t *testing.T) {
 }
 
 func TestJetStreamJWTDeletedAccountIsReEnabled(t *testing.T) {
-	op, _ := nkeys.CreateOperator()
+	op, _ := nkeys.CreateOperator(nkeys.AlgEd25519)
 	opPk, _ := op.PublicKey()
-	sk, _ := nkeys.CreateOperator()
+	sk, _ := nkeys.CreateOperator(nkeys.AlgEd25519)
 	skPk, _ := sk.PublicKey()
 	opClaim := jwt.NewOperatorClaims(opPk)
 	opClaim.SigningKeys.Add(skPk)
@@ -1359,7 +1359,7 @@ func TestJetStreamJWTDeletedAccountIsReEnabled(t *testing.T) {
 	require_NoError(t, err)
 	createAccountAndUser := func(pubKey, jwt1, creds1 *string, jsLimits jwt.JetStreamLimits) {
 		t.Helper()
-		kp, _ := nkeys.CreateAccount()
+		kp, _ := nkeys.CreateAccount(nkeys.AlgEd25519)
 		*pubKey, _ = kp.PublicKey()
 		claim := jwt.NewAccountClaims(*pubKey)
 		claim.Limits.JetStreamLimits = jsLimits
@@ -1367,7 +1367,7 @@ func TestJetStreamJWTDeletedAccountIsReEnabled(t *testing.T) {
 		*jwt1, err = claim.Encode(sk)
 		require_NoError(t, err)
 
-		ukp, _ := nkeys.CreateUser()
+		ukp, _ := nkeys.CreateUser(nkeys.AlgEd25519)
 		seed, _ := ukp.Seed()
 		upub, _ := ukp.PublicKey()
 		uclaim := newJWTTestUserClaims()
@@ -1419,7 +1419,7 @@ func TestJetStreamJWTDeletedAccountIsReEnabled(t *testing.T) {
 
 	// create account
 	var apub, ajwt1, aCreds1 string
-	kp, _ := nkeys.CreateAccount()
+	kp, _ := nkeys.CreateAccount(nkeys.AlgEd25519)
 	apub, _ = kp.PublicKey()
 	claim := jwt.NewAccountClaims(apub)
 	claim.Limits.JetStreamLimits = jwt.JetStreamLimits{
@@ -1431,7 +1431,7 @@ func TestJetStreamJWTDeletedAccountIsReEnabled(t *testing.T) {
 	require_NoError(t, err)
 
 	// user
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreateUser(nkeys.AlgEd25519)
 	seed, _ := ukp.Seed()
 	upub, _ := ukp.PublicKey()
 	uclaim := newJWTTestUserClaims()
@@ -2195,7 +2195,7 @@ func TestJetStreamJWTUpdateWithPreExistingStream(t *testing.T) {
 		}
 	}
 	createUserCreds := func(akp nkeys.KeyPair) string {
-		uKp1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
+		uKp1, _ := nkeys.CreatePair(nkeys.PrefixByteUser, akp.Algorithm())
 		uSeed1, _ := uKp1.Seed()
 		uclaim := newJWTTestUserClaims()
 		uclaim.Subject, _ = uKp1.PublicKey()
@@ -2204,9 +2204,9 @@ func TestJetStreamJWTUpdateWithPreExistingStream(t *testing.T) {
 		return genCredsFile(t, userJwt1, uSeed1)
 	}
 	// Create system account.
-	sysKp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
+	sysKp, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, oKp.Algorithm())
 	sysPub, _ := sysKp.PublicKey()
-	sysUKp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, sysKp.Algorithm())
+	sysUKp, _ := nkeys.CreatePair(nkeys.PrefixByteUser, sysKp.Algorithm())
 	sysUSeed, _ := sysUKp.Seed()
 	uclaim := newJWTTestUserClaims()
 	uclaim.Subject, _ = sysUKp.PublicKey()
@@ -2215,13 +2215,13 @@ func TestJetStreamJWTUpdateWithPreExistingStream(t *testing.T) {
 	sysKp.Seed()
 	sysCreds := genCredsFile(t, sysUserJwt, sysUSeed)
 	// Create exporting account.
-	akpE, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
+	akpE, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, oKp.Algorithm())
 	aPubE, _ := akpE.PublicKey()
 	claimE := jwt.NewAccountClaims(aPubE)
 	aJwtE, err := claimE.Encode(oKp)
 	require_NoError(t, err)
 	// Create importing account.
-	akpI, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
+	akpI, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, oKp.Algorithm())
 	aPubI, _ := akpI.PublicKey()
 	claimI := jwt.NewAccountClaims(aPubI)
 	claimI.Limits.JetStreamLimits = jwt.JetStreamLimits{MemoryStorage: 1024 * 1024, DiskStorage: 1024 * 1024}
@@ -2309,7 +2309,7 @@ func TestJetStreamAccountResolverNoFetchIfNotMember(t *testing.T) {
 	sysClaim := jwt.NewAccountClaims(spub)
 	sysClaim.Name = "SYS"
 	sysJwt := encodeClaim(t, sysClaim, spub)
-	kp, _ := nkeys.CreateAccount()
+	kp, _ := nkeys.CreateAccount(nkeys.AlgEd25519)
 	aPub, _ := kp.ID()
 
 	templ := `
@@ -2372,11 +2372,11 @@ func TestJetStreamAccountResolverNoFetchIfNotMember(t *testing.T) {
 }
 
 func TestJetStreamJWTPQImmutableAccountIdentity(t *testing.T) {
-	opEd, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	opEd, _ := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
 	opEdPub, _ := opEd.PublicKey()
-	opPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opPQ, _ := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	opPQPub, _ := opPQ.PublicKey()
-	sysKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	sysKP, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	sysPub, _ := sysKP.PublicKey()
 	sysID, _ := sysKP.ID()
 
@@ -2393,9 +2393,9 @@ func TestJetStreamJWTPQImmutableAccountIdentity(t *testing.T) {
 	require_NoError(t, err)
 
 	// 1. Classical account with JetStream enabled (sub = A_old).
-	accOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	accOld, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	accOldPub, _ := accOld.PublicKey()
-	accP1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accP1, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	accP1Pub, _ := accP1.PublicKey()
 
 	acOld := jwt.NewAccountClaims(accOldPub)
@@ -2410,7 +2410,7 @@ func TestJetStreamJWTPQImmutableAccountIdentity(t *testing.T) {
 	require_NoError(t, err)
 
 	// 2. Brand-new PQ account (sub = APQ2...).
-	accPQBorn, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accPQBorn, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	accPQBornPub, _ := accPQBorn.PublicKey()
 	accPQBornID, _ := accPQBorn.ID()
 	acPQBorn := jwt.NewAccountClaims(accPQBornPub)
@@ -2439,7 +2439,7 @@ func TestJetStreamJWTPQImmutableAccountIdentity(t *testing.T) {
 	s := startServer()
 
 	makeCreds := func(alg nkeys.Alg, signer nkeys.KeyPair, signerPub, issAcc string) string {
-		ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, alg)
+		ukp, _ := nkeys.CreatePair(nkeys.PrefixByteUser, alg)
 		upub, _ := ukp.PublicKey()
 		useed, _ := ukp.Seed()
 		uc := jwt.NewUserClaims(upub)

@@ -153,7 +153,7 @@ func createAndSealJsEncryptionKey(rwc io.ReadWriteCloser, srkHandle tpmutil.Hand
 		return "", fmt.Errorf("unable to flush session: %v", err)
 	}
 	// Seal the data to the parent key and the policy
-	user, err := nkeys.CreateUser()
+	user, err := nkeys.CreateUser(nkeys.AlgEd25519)
 	if err != nil {
 		return "", fmt.Errorf("unable to create seed: %v", err)
 	}

@@ -3105,7 +3105,7 @@ func TestReadOperatorJWTSystemAccountMismatch(t *testing.T) {
 }
 
 func TestReadOperatorAssertVersion(t *testing.T) {
-	kp, _ := nkeys.CreateOperator()
+	kp, _ := nkeys.CreateOperator(nkeys.AlgEd25519)
 	pk, _ := kp.PublicKey()
 	op := jwt.NewOperatorClaims(pk)
 	op.AssertServerVersion = "1.2.3"
@@ -3129,7 +3129,7 @@ func TestReadOperatorAssertVersion(t *testing.T) {
 }
 
 func TestReadOperatorAssertVersionFail(t *testing.T) {
-	kp, _ := nkeys.CreateOperator()
+	kp, _ := nkeys.CreateOperator(nkeys.AlgEd25519)
 	pk, _ := kp.PublicKey()
 	op := jwt.NewOperatorClaims(pk)
 	op.AssertServerVersion = "10.20.30"

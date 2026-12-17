@@ -277,7 +277,7 @@ func BenchmarkPublicVerify(b *testing.B) {
 	crand.Read(data)
 	base64.RawURLEncoding.Encode(nonce, data)
 
-	user, err := nkeys.CreateUser()
+	user, err := nkeys.CreateUser(nkeys.AlgEd25519)
 	if err != nil {
 		b.Fatalf("Error creating User Nkey: %v", err)
 	}

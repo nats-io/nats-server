@@ -693,7 +693,7 @@ func TestServiceLatencyWithNameMultiServer(t *testing.T) {
 func createAccountWithJWT(t *testing.T) (string, nkeys.KeyPair, *jwt.AccountClaims) {
 	t.Helper()
 	okp, _ := nkeys.FromSeed(oSeed)
-	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
+	akp, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, okp.Algorithm())
 	pub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(pub)
 	jwt, _ := nac.Encode(okp)

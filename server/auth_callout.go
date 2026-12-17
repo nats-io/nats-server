@@ -129,7 +129,7 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 	// Create a one-time classical Ed25519 keypair for the user. We will expect its
 	// canonical ID in the signed response to prevent replay attacks while staying
 	// compact and compatible with both classical and post-quantum callout services.
-	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	ukp, _ := nkeys.CreatePair(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	pub, _ := ukp.ID()
 
 	// Shutdown() stops eventing before it closes the listeners, so a client can
