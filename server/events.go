@@ -2488,16 +2488,8 @@ func (s *Server) sendAccConnsUpdate(a *Account, subj ...string) {
 	s.pushAccConnsUpdate(a, s.sys.sendq, subj...)
 }
 
-// pushAccConnsUpdate builds the account's connection event and queues it on
-// sendQ, which must be the system send queue as the caller saw it. It does not
-// need the server lock: it takes no server state, only the account lock. A call
-// that races with shutdown at worst queues an event nobody will send. It must
-// not leave a.ctmr armed, because nothing would clear it once the queue is gone.
-// Shutdown clears the queue pointer before clearEventing takes a.mu, so checking
-// the pointer again under a.mu tells whether cleanup has already run. The count
-// cannot be relied on for that: clearEventing empties a.clients but not
-// a.sysclients, so an account with internal clients, such as the system account,
-// counts below zero afterwards, and a nonzero count arms the timer.
+// pushAccConnsUpdate queues the account's connection event on sendQ, without the server lock.
+// Don't arm a.ctmr if shutdown already cleared the queue, since nothing would stop it.
 func (s *Server) pushAccConnsUpdate(a *Account, sendQ *ipQueue[*pubMsg], subj ...string) {
 	if sendQ == nil {
 		return
@@ -2598,15 +2590,10 @@ func (a *Account) statz() *AccountStat {
 // number of active connections, or during a heartbeat.
 // We will not send for $G.
 func (s *Server) accConnsUpdate(a *Account) {
-	// No server lock: the only server state needed is the system send queue,
-	// which s.sysSendq mirrors (it is nil when events are off or shut down), and
-	// $G is skipped by name. The account's own state is guarded by a.mu, event
-	// ids by eventIdsMu, and the queue by its own lock.
-	// This is called for every client added to or removed from an account, so
-	// taking the server lock here made concurrent connects queue up.
 	if a == nil || a.Name == globalAccountName {
 		return
 	}
+	// No server lock needed, s.sysSendq is nil when events are off or shut down.
 	sendQ := s.sysSendq.Load()
 	if sendQ == nil {
 		return
