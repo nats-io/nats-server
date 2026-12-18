@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -37,6 +38,7 @@ type testHTTPProxy struct {
 	connections []net.Conn    // Track connections for cleanup
 	scheme      string
 	readDelay   time.Duration // Delay before reading, which also delays a TLS handshake
+	sockBuf     int           // Socket buffers for relaying, if set, so a slow target pushes back sooner
 }
 
 // createTestHTTPSProxy creates a proxy that requires TLS using the given server config.
@@ -166,6 +168,14 @@ func (p *testHTTPProxy) handleConnection(conn net.Conn) {
 		return
 	}
 	defer target.Close()
+	if p.sockBuf > 0 {
+		cc := conn
+		if tc, ok := conn.(*tls.Conn); ok {
+			cc = tc.NetConn()
+		}
+		cc.(*net.TCPConn).SetReadBuffer(p.sockBuf)
+		target.(*net.TCPConn).SetWriteBuffer(p.sockBuf)
+	}
 
 	// Send success response
 	conn.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n"))
@@ -1299,6 +1309,109 @@ func TestLeafNodeHttpsProxyTunnelCloseDoesNotBlock(t *testing.T) {
 	require_NoError(t, pc.Close())
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("Close blocked for %v", elapsed)
+	}
+}
+
+func TestLeafNodeHttpsProxyWriteTimeoutPolicy(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		policy  WriteTimeoutPolicy
+		leafTLS bool // TLS to the remote over the TLS to the proxy.
+		closed  bool
+	}{
+		{"retry", WriteTimeoutPolicyRetry, false, false},
+		{"retry_leaf_tls", WriteTimeoutPolicyRetry, true, false},
+		{"close", WriteTimeoutPolicyClose, false, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			// The target reads slowly, so writes through the proxy time out after progress.
+			l, err := net.Listen("tcp", "127.0.0.1:0")
+			require_NoError(t, err)
+			defer l.Close()
+			targetTLS, err := GenTLSConfig(&TLSConfigOpts{
+				CertFile: "../test/configs/certs/server-cert.pem",
+				KeyFile:  "../test/configs/certs/server-key.pem",
+			})
+			require_NoError(t, err)
+			var received atomic.Int64
+			go func() {
+				tc, err := l.Accept()
+				if err != nil {
+					return
+				}
+				defer tc.Close()
+				tc.(*net.TCPConn).SetReadBuffer(64 * 1024)
+				r := tc
+				if test.leafTLS {
+					r = tls.Server(tc, targetTLS)
+				}
+				buf := make([]byte, 16*1024)
+				for {
+					n, err := r.Read(buf)
+					received.Add(int64(n))
+					if err != nil {
+						return
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}()
+
+			proxy := createTestHTTPSProxy(_EMPTY_, _EMPTY_, testProxyServerTLSConfig(t, false))
+			proxy.sockBuf = 64 * 1024
+			proxy.start()
+			defer proxy.stop()
+			cfg, err := GenTLSConfig(&TLSConfigOpts{CaFile: "../test/configs/certs/ca.pem"})
+			require_NoError(t, err)
+			cfg.RootCAs = cfg.ClientCAs
+			conn, err := establishHTTPProxyTunnel(proxy.url(), l.Addr().String(), 5*time.Second, _EMPTY_, _EMPTY_, cfg, 0)
+			require_NoError(t, err)
+			defer conn.Close()
+			// Small buffers on the way to the target, so writes time out after progress.
+			tcp := conn.(*proxyTunnelConn).Conn.(*tls.Conn).NetConn()
+			if pwc, ok := tcp.(*progressWriteConn); ok {
+				tcp = pwc.Conn
+			}
+			tcp.(*net.TCPConn).SetWriteBuffer(64 * 1024)
+
+			o := DefaultOptions()
+			o.LeafNode.WriteTimeout = test.policy
+			o.LeafNode.WriteDeadline = 50 * time.Millisecond
+			s := RunServer(o)
+			defer s.Shutdown()
+
+			c := &client{srv: s, kind: LEAF, nc: conn}
+			c.initClient()
+			c.mu.Lock()
+			pwc := c.out.pwc
+			if test.leafTLS {
+				leafTLS := &tls.Config{InsecureSkipVerify: true, ServerName: "localhost"}
+				_, err = c.doTLSHandshake("leafnode", true, nil, leafTLS, _EMPTY_, 2, nil)
+				c.clearTlsToTimer()
+			}
+			samePwc := c.out.pwc == pwc
+			payload := make([]byte, 4*1024*1024)
+			c.queueOutbound(payload)
+			for err == nil && c.out.pb > 0 && !c.isClosed() {
+				c.flushOutbound()
+			}
+			closed := c.isClosed()
+			c.mu.Unlock()
+			require_NoError(t, err)
+			require_Equal(t, closed, test.closed)
+			// The progressWriteConn below the proxy's TLS is used, also below TLS to the remote.
+			require_Equal(t, pwc != nil, test.policy == WriteTimeoutPolicyRetry)
+			require_True(t, samePwc)
+			if !test.closed {
+				// Write timeouts were retried, and the target got everything.
+				require_True(t, s.scStats.leafs.Load() > 0)
+				checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+					if n := received.Load(); n < int64(len(payload)) {
+						return fmt.Errorf("received %d of %d bytes", n, len(payload))
+					}
+					return nil
+				})
+			}
+		})
 	}
 }
 

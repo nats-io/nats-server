@@ -1262,6 +1262,20 @@ func (s *Server) wsConfigAuth(opts *WebsocketOpts) {
 	ws.authOverride = opts.Username != _EMPTY_ || opts.Token != _EMPTY_ || opts.NoAuthUser != _EMPTY_
 }
 
+// Puts a progressWriteConn below TLS for each accepted conn, initClient uses
+// it if the conn's write timeout policy is retry.
+type progressListener struct {
+	net.Listener
+}
+
+func (l *progressListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &progressWriteConn{Conn: c}, nil
+}
+
 func (s *Server) startWebsocketServer() {
 	if s.isShuttingDown() {
 		return
@@ -1309,7 +1323,7 @@ func (s *Server) startWebsocketServer() {
 		return
 	}
 	if config != nil {
-		hl = tls.NewListener(hl, config)
+		hl = tls.NewListener(&progressListener{hl}, config)
 	}
 	if port == 0 {
 		o.Port = hl.Addr().(*net.TCPAddr).Port
