@@ -93,17 +93,28 @@ func FetchOCSPResponse(link *ChainLink, opts *OCSPPeerConfig, log *Log) ([]byte,
 	hc := &http.Client{
 		Timeout: timeout,
 	}
+	method := opts.RequestMethod
+	if method == "" {
+		method = OCSPRequestMethodAuto
+	}
+	switch method {
+	case OCSPRequestMethodAuto, OCSPRequestMethodGet, OCSPRequestMethodPost:
+	default:
+		return nil, fmt.Errorf("invalid OCSP request method %q", method)
+	}
 	for _, u := range responders {
 		postURL := u.String()
 		log.Debugf(DbgMakingCARequest, postURL)
 		getURL := strings.TrimSuffix(postURL, "/")
 
-		raw, err = postRequestBytes(postURL, reqDER, hc)
-		if err == nil {
-			err = isUsableOCSPResponse(raw)
+		if method != OCSPRequestMethodGet {
+			raw, err = postRequestBytes(postURL, reqDER, hc)
+			if err == nil {
+				err = isUsableOCSPResponse(raw)
+			}
 		}
 
-		if err != nil {
+		if method == OCSPRequestMethodGet || (method == OCSPRequestMethodAuto && err != nil) {
 			if reqEnc == "" {
 				reqEnc = encodeOCSPRequest(reqDER)
 			}

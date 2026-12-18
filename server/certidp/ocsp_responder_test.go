@@ -68,6 +68,49 @@ func TestFetchOCSPResponsePostAndGetFallback(t *testing.T) {
 		require_True(t, len(observation.body) > 0)
 	})
 
+	t.Run("GetOnly", func(t *testing.T) {
+		observations := make(chan string, 2)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			observations <- r.Method
+			_, _ = w.Write(postResponse)
+		}))
+		defer server.Close()
+
+		opts := NewOCSPPeerConfig()
+		opts.RequestMethod = OCSPRequestMethodGet
+		response, err := fetchOCSPTestResponseWithOptions(t, server.URL+"/ocsp", leaf, issuer, opts)
+		require_NoError(t, err)
+		require_True(t, len(response) > 0)
+		require_Equal(t, <-observations, http.MethodGet)
+		select {
+		case method := <-observations:
+			t.Fatalf("unexpected %s request", method)
+		default:
+		}
+	})
+
+	t.Run("PostOnly", func(t *testing.T) {
+		observations := make(chan string, 2)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			observations <- r.Method
+			http.Error(w, "POST is not supported", http.StatusMethodNotAllowed)
+		}))
+		defer server.Close()
+
+		opts := NewOCSPPeerConfig()
+		opts.RequestMethod = OCSPRequestMethodPost
+		_, err := fetchOCSPTestResponseWithOptions(t, server.URL+"/ocsp", leaf, issuer, opts)
+		if err == nil {
+			t.Fatal("expected POST-only request to fail")
+		}
+		require_Equal(t, <-observations, http.MethodPost)
+		select {
+		case method := <-observations:
+			t.Fatalf("unexpected %s fallback request", method)
+		default:
+		}
+	})
+
 	t.Run("GetFallback", func(t *testing.T) {
 		observations := make(chan ocspRequestObservation, 2)
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -178,6 +221,14 @@ func makeOCSPTestResponse(t *testing.T, leaf, issuer *x509.Certificate, issuerKe
 func fetchOCSPTestResponse(t *testing.T, responderURL string, leaf, issuer *x509.Certificate) []byte {
 	t.Helper()
 
+	response, err := fetchOCSPTestResponseWithOptions(t, responderURL, leaf, issuer, NewOCSPPeerConfig())
+	require_NoError(t, err)
+	return response
+}
+
+func fetchOCSPTestResponseWithOptions(t *testing.T, responderURL string, leaf, issuer *x509.Certificate, opts *OCSPPeerConfig) ([]byte, error) {
+	t.Helper()
+
 	u, err := url.Parse(responderURL)
 	require_NoError(t, err)
 	endpoints := []*url.URL{u}
@@ -187,9 +238,7 @@ func fetchOCSPTestResponse(t *testing.T, responderURL string, leaf, issuer *x509
 		OCSPWebEndpoints: &endpoints,
 	}
 	log := &Log{Debugf: func(string, ...any) {}}
-	response, err := FetchOCSPResponse(link, NewOCSPPeerConfig(), log)
-	require_NoError(t, err)
-	return response
+	return FetchOCSPResponse(link, opts, log)
 }
 
 func require_True(t testing.TB, value bool) {
