@@ -6645,13 +6645,15 @@ func ConfigureOptions(fs *flag.FlagSet, args []string, printVersion, printHelp, 
 			fallthrough
 		case "logtime":
 			trackExplicitVal(&FlagSnapshot.inCmdLine, "Logtime", FlagSnapshot.Logtime)
+		case "logtime_utc":
+			trackExplicitVal(&FlagSnapshot.inCmdLine, "LogtimeUTC", FlagSnapshot.LogtimeUTC)
 		case "s":
 			fallthrough
 		case "syslog":
 			trackExplicitVal(&FlagSnapshot.inCmdLine, "Syslog", FlagSnapshot.Syslog)
 		case "no_advertise":
 			trackExplicitVal(&FlagSnapshot.inCmdLine, "Cluster.NoAdvertise", FlagSnapshot.Cluster.NoAdvertise)
-		case "js":
+		case "js", "jetstream":
 			trackExplicitVal(&FlagSnapshot.inCmdLine, "JetStream", FlagSnapshot.JetStream)
 		}
 	})

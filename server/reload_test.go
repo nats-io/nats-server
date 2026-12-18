@@ -4209,6 +4209,28 @@ func TestConfigReloadBoolFlags(t *testing.T) {
 			false,
 			func() bool { return opts.JetStream },
 		},
+		{
+			"jetstream_true_in_config_override_long_false",
+			"jetstream: true",
+			[]string{"--jetstream=false"},
+			false,
+			func() bool { return opts.JetStream },
+		},
+		// --logtime_utc override
+		{
+			"logtime_utc_not_in_config_override_true",
+			"",
+			[]string{"--logtime_utc"},
+			true,
+			func() bool { return opts.LogtimeUTC },
+		},
+		{
+			"logtime_utc_true_in_config_override_false",
+			"logtime_utc: true",
+			[]string{"--logtime_utc=false"},
+			false,
+			func() bool { return opts.LogtimeUTC },
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			content := fmt.Sprintf(template, logfile, test.content)
