@@ -96,11 +96,20 @@ type ChainLink struct {
 	OCSPWebEndpoints *[]*url.URL
 }
 
+type OCSPRequestMethod string
+
+const (
+	OCSPRequestMethodAuto OCSPRequestMethod = "auto"
+	OCSPRequestMethodGet  OCSPRequestMethod = "get"
+	OCSPRequestMethodPost OCSPRequestMethod = "post"
+)
+
 // OCSPPeerConfig holds the parsed OCSP peer configuration section of TLS configuration
 type OCSPPeerConfig struct {
 	Verify                 bool
 	Timeout                float64
 	ClockSkew              float64
+	RequestMethod          OCSPRequestMethod
 	WarnOnly               bool
 	UnknownIsGood          bool
 	AllowWhenCAUnreachable bool
@@ -112,6 +121,7 @@ func NewOCSPPeerConfig() *OCSPPeerConfig {
 		Verify:                 false,
 		Timeout:                DefaultOCSPResponderTimeout.Seconds(),
 		ClockSkew:              DefaultAllowedClockSkew.Seconds(),
+		RequestMethod:          OCSPRequestMethodAuto,
 		WarnOnly:               false,
 		UnknownIsGood:          false,
 		AllowWhenCAUnreachable: false,
@@ -153,6 +163,9 @@ For client, leaf spoke (remotes), and leaf hub connections, you may enable OCSP 
 
            # OCSP responder timeout in seconds (may be fractional, default 2 seconds)
            ca_timeout: 2
+
+           # OCSP responder request method: auto (POST then GET fallback), get, or post (default auto)
+           request_method: auto
 
            # Allowed skew between server and OCSP responder time in seconds (may be fractional, default 30 seconds)
            allowed_clockskew: 30

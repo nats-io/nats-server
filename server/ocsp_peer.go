@@ -83,6 +83,17 @@ func parseOCSPPeer(v any) (pcfg *certidp.OCSPPeerConfig, retError error) {
 			if at >= 0 {
 				pcfg.Timeout = at
 			}
+		case "request_method":
+			method, ok := mv.(string)
+			if !ok {
+				return nil, &configErr{tk, fmt.Sprintf(certidp.ErrParsingPeerOptFieldGeneric, mk)}
+			}
+			pcfg.RequestMethod = certidp.OCSPRequestMethod(strings.ToLower(method))
+			switch pcfg.RequestMethod {
+			case certidp.OCSPRequestMethodAuto, certidp.OCSPRequestMethodGet, certidp.OCSPRequestMethodPost:
+			default:
+				return nil, &configErr{tk, fmt.Sprintf("invalid OCSP request_method %q (must be auto, get, or post)", method)}
+			}
 		case "cache_ttl_when_next_update_unset":
 			at := float64(0)
 			switch mv := mv.(type) {
