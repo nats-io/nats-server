@@ -8702,29 +8702,11 @@ func (fs *fileStore) syncBlocks() {
 		fs.dirty++
 	}
 
-	// Sync state file if we are not running with sync always.
-	if !fs.syncAlways.Load() {
+	// Sync state file and its directory entry if we are not syncing on write.
+	if !fs.syncAlways.Load() && !fs.syncOnFlush.Load() {
 		fn := filepath.Join(fs.fcfg.StoreDir, msgDir, streamStreamStateFile)
-		var fd *os.File
-		var err error
-		fs.dios.acquire()
-		fd, err = os.OpenFile(fn, os.O_RDWR, defaultFilePerms)
-		fs.dios.release()
-		if err != nil && !os.IsNotExist(err) {
+		if err := fs.syncFileAndDir(fn); err != nil {
 			fs.setWriteErr(err)
-			return
-		}
-		if fd != nil {
-			if err = fd.Sync(); err != nil {
-				// Close fd, but ignore its error since sync takes precedence.
-				_ = fd.Close()
-				fs.setWriteErr(err)
-				return
-			}
-			if err = fd.Close(); err != nil {
-				fs.setWriteErr(err)
-				return
-			}
 		}
 	}
 }
@@ -12948,8 +12930,9 @@ func (fs *fileStore) _writeFullState(force bool) error {
 	hh.Write(buf)
 	buf = hh.Sum(buf)
 
-	// Snapshot prior dirty count.
+	// Snapshot prior dirty count and durability mode under fs.mu.RLock().
 	priorDirty := fs.dirty
+	syncWrite := fs.syncAlways.Load() || fs.syncOnFlush.Load()
 
 	statesEqual := trackingStatesEqual(&fs.state, &mstate)
 	// Release lock.
@@ -12972,14 +12955,41 @@ func (fs *fileStore) _writeFullState(force bool) error {
 		fs.warn("WriteFullState took %v (%d bytes)", took.Round(time.Millisecond), len(buf))
 	}
 
-	// Write our update index.db
-	// Protect with dios.
+	// Write our updated index.db atomically via a temp file (and sync when configured).
+	// Hold fs.mu around os.Rename so it cannot collide with syncBlocks or Snapshot
+	// opening index.db on Windows.
+	tmp := fn + ".tmp"
 	fs.dios.acquire()
-	err := os.WriteFile(fn, buf, defaultFilePerms)
-	// if file system is not writable isPermissionError is set to true
+	err := writeTempFileLocked(tmp, buf, defaultFilePerms, syncWrite)
 	fs.dios.release()
 	if err != nil {
 		return err
+	}
+	fs.mu.Lock()
+	if fs.isClosed() {
+		fs.mu.Unlock()
+		fs.dios.acquire()
+		_ = os.Remove(tmp)
+		fs.dios.release()
+		return nil
+	}
+	fs.dios.acquire()
+	err = os.Rename(tmp, fn)
+	fs.dios.release()
+	fs.mu.Unlock()
+	if err != nil {
+		fs.dios.acquire()
+		_ = os.Remove(tmp)
+		fs.dios.release()
+		return err
+	}
+	if syncWrite && canFsyncDirectories {
+		fs.dios.acquire()
+		err = syncDir(filepath.Dir(fn))
+		fs.dios.release()
+		if err != nil {
+			return err
+		}
 	}
 
 	// Update dirty if successful.
@@ -13428,7 +13438,14 @@ func (fs *fileStore) streamSnapshot(w io.WriteCloser, includeConsumers bool, err
 	if err := fs.forceWriteFullState(); err == nil {
 		const minLen = 32
 		sfn := filepath.Join(fs.fcfg.StoreDir, msgDir, streamStreamStateFile)
-		if buf, err := os.ReadFile(sfn); err == nil && len(buf) >= minLen {
+		fs.mu.RLock()
+		var buf []byte
+		var err error
+		if !fs.isClosed() {
+			buf, err = os.ReadFile(sfn)
+		}
+		fs.mu.RUnlock()
+		if err == nil && len(buf) >= minLen {
 			fs.mu.Lock()
 			if fs.aek != nil {
 				ns := fs.aek.NonceSize()
@@ -15255,13 +15272,11 @@ func writeAtomically(dios *diskIOSemaphore, name string, data []byte, perm fs.Fi
 	return writeAtomicallyWithTemp(dios, name+".tmp", name, data, perm, sync)
 }
 
-func writeAtomicallyWithTemp(dios *diskIOSemaphore, tmp, name string, data []byte, perm fs.FileMode, sync bool) error {
+func writeTempFileLocked(tmp string, data []byte, perm fs.FileMode, sync bool) error {
 	flags := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
 	if sync {
 		flags = flags | os.O_SYNC
 	}
-	dios.acquire()
-	defer dios.release()
 	f, err := os.OpenFile(tmp, flags, perm)
 	if err != nil {
 		return err
@@ -15276,6 +15291,15 @@ func writeAtomicallyWithTemp(dios *diskIOSemaphore, tmp, name string, data []byt
 		_ = os.Remove(tmp)
 		return err
 	}
+	return nil
+}
+
+func writeAtomicallyWithTemp(dios *diskIOSemaphore, tmp, name string, data []byte, perm fs.FileMode, sync bool) error {
+	dios.acquire()
+	defer dios.release()
+	if err := writeTempFileLocked(tmp, data, perm, sync); err != nil {
+		return err
+	}
 	if err := os.Rename(tmp, name); err != nil {
 		_ = os.Remove(tmp)
 		return err
@@ -15283,7 +15307,7 @@ func writeAtomicallyWithTemp(dios *diskIOSemaphore, tmp, name string, data []byt
 	if sync && canFsyncDirectories {
 		// To ensure that the file rename was persisted on all filesystems,
 		// also try to flush the directory metadata.
-		if err = syncDir(filepath.Dir(name)); err != nil {
+		if err := syncDir(filepath.Dir(name)); err != nil {
 			return err
 		}
 	}

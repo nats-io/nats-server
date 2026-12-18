@@ -20116,3 +20116,252 @@ func TestFileStoreFlushStreamStateLoopPermissionErrorNoDeadlock(t *testing.T) {
 		return nil
 	})
 }
+
+func TestFileStoreWriteFullStateAtomicPreservesExistingIndexOnFailure(t *testing.T) {
+	sd := t.TempDir()
+	cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+	fs, err := newFileStore(FileStoreConfig{StoreDir: sd}, cfg)
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	_, _, err = fs.StoreMsg("foo", nil, []byte("msg-1"), 0)
+	require_NoError(t, err)
+	require_NoError(t, fs.forceWriteFullState())
+
+	indexPath := filepath.Join(sd, msgDir, streamStreamStateFile)
+	tmpPath := indexPath + ".tmp"
+
+	origBytes, err := os.ReadFile(indexPath)
+	require_NoError(t, err)
+	require_True(t, len(origBytes) > 0)
+	_, err = os.Stat(tmpPath)
+	require_True(t, os.IsNotExist(err))
+
+	// Block temp file creation by placing a directory at index.db.tmp.
+	require_NoError(t, os.Mkdir(tmpPath, defaultDirPerms))
+	_, _, err = fs.StoreMsg("foo", nil, []byte("msg-2"), 0)
+	require_NoError(t, err)
+
+	err = fs.forceWriteFullState()
+	require_Error(t, err)
+
+	// Existing index.db must remain intact (never truncated in place).
+	afterErrBytes, err := os.ReadFile(indexPath)
+	require_NoError(t, err)
+	require_True(t, bytes.Equal(afterErrBytes, origBytes))
+
+	// Dirty state remains pending so a subsequent retry writes the new state.
+	require_NoError(t, os.Remove(tmpPath))
+	require_NoError(t, fs.forceWriteFullState())
+	updatedBytes, err := os.ReadFile(indexPath)
+	require_NoError(t, err)
+	require_True(t, len(updatedBytes) > 0)
+	require_False(t, bytes.Equal(updatedBytes, origBytes))
+	_, err = os.Stat(tmpPath)
+	require_True(t, os.IsNotExist(err))
+
+	require_NoError(t, fs.Stop())
+
+	// Simulate a crash leaving behind a partial index.db.tmp alongside a valid index.db.
+	require_NoError(t, os.WriteFile(tmpPath, []byte("partial"), defaultFilePerms))
+
+	recovered, err := newFileStore(FileStoreConfig{StoreDir: sd}, cfg)
+	require_NoError(t, err)
+	defer recovered.Stop()
+	require_Equal(t, recovered.State().Msgs, 2)
+
+	_, _, err = recovered.StoreMsg("foo", nil, []byte("msg-3"), 0)
+	require_NoError(t, err)
+	require_NoError(t, recovered.forceWriteFullState())
+	_, err = os.Stat(tmpPath)
+	require_True(t, os.IsNotExist(err))
+}
+
+func TestFileStoreWriteFullStateSyncsOnWriteAndPeriodicSync(t *testing.T) {
+	if !canFsyncDirectories || os.Geteuid() == 0 {
+		t.Skip("Requires directory syncs and permission checks")
+	}
+
+	for _, tc := range []struct {
+		name        string
+		syncAlways  bool
+		syncOnFlush bool
+		expectSync  bool
+	}{
+		{"NoSync", false, false, false},
+		{"SyncAlways", true, false, true},
+		{"SyncOnFlush", true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fcfg := FileStoreConfig{
+				StoreDir:     t.TempDir(),
+				SyncAlways:   tc.syncAlways,
+				SyncOnFlush:  tc.syncOnFlush,
+				SyncInterval: time.Hour,
+			}
+			cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+			fs, err := newFileStore(fcfg, cfg)
+			require_NoError(t, err)
+			mdir := filepath.Join(fcfg.StoreDir, msgDir)
+			t.Cleanup(func() {
+				os.Chmod(mdir, defaultDirPerms)
+				fs.Stop()
+			})
+
+			_, _, err = fs.StoreMsg("foo", nil, []byte("ok"), 0)
+			require_NoError(t, err)
+			// Clear block sync flags so subsequent syncBlocks only exercises index.db.
+			fs.syncBlocks()
+
+			// Mode 0300 allows renaming/opening index.db while making syncDir(mdir) fail.
+			require_NoError(t, os.Chmod(mdir, 0o300))
+
+			err = fs.forceWriteFullState()
+			if tc.expectSync {
+				require_Error(t, err, os.ErrPermission)
+				require_NoError(t, os.Chmod(mdir, defaultDirPerms))
+				require_NoError(t, fs.forceWriteFullState())
+				fs.mu.RLock()
+				dirty := fs.dirty
+				fs.mu.RUnlock()
+				require_Equal(t, dirty, 0)
+
+				// Already synced on write, so periodic syncBlocks does not re-sync index.db.
+				require_NoError(t, os.Chmod(mdir, 0o300))
+				fs.syncBlocks()
+				fs.mu.RLock()
+				werr := fs.werr
+				fs.mu.RUnlock()
+				require_NoError(t, werr)
+			} else {
+				require_NoError(t, err)
+				// Periodic syncBlocks must sync both index.db and its directory entry.
+				fs.syncBlocks()
+				fs.mu.RLock()
+				werr := fs.werr
+				fs.mu.RUnlock()
+				require_Error(t, werr, os.ErrPermission)
+			}
+		})
+	}
+}
+
+func TestFileStoreWriteFullStateConcurrentWithSyncBlocks(t *testing.T) {
+	fcfg := FileStoreConfig{StoreDir: t.TempDir(), SyncInterval: time.Hour}
+	cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+	fs, err := newFileStore(fcfg, cfg)
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	_, _, err = fs.StoreMsg("foo", nil, []byte("seed"), 0)
+	require_NoError(t, err)
+	require_NoError(t, fs.forceWriteFullState())
+
+	start := make(chan struct{})
+	errCh := make(chan error, 16)
+	reportErr := func(err error) {
+		select {
+		case errCh <- err:
+		default:
+		}
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := range 50 {
+			if _, _, err := fs.StoreMsg("foo", nil, fmt.Appendf(nil, "msg-%d", i), 0); err != nil {
+				reportErr(fmt.Errorf("StoreMsg failed: %w", err))
+				return
+			}
+			if err := fs.forceWriteFullState(); err != nil {
+				reportErr(fmt.Errorf("forceWriteFullState failed: %w", err))
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		for range 50 {
+			fs.syncBlocks()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		for range 10 {
+			res, err := fs.Snapshot(0, false, false)
+			if err != nil {
+				reportErr(fmt.Errorf("Snapshot failed: %w", err))
+				return
+			}
+			tr := tar.NewReader(s2.NewReader(res.Reader))
+			var sawIndex bool
+			for {
+				hdr, err := tr.Next()
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					res.Reader.Close()
+					reportErr(fmt.Errorf("snapshot tar read failed: %w", err))
+					return
+				}
+				switch hdr.Name {
+				case errFile:
+					msg, _ := io.ReadAll(tr)
+					res.Reader.Close()
+					reportErr(fmt.Errorf("snapshot reported error: %s", bytes.TrimSpace(msg)))
+					return
+				case msgDir + "/" + streamStreamStateFile:
+					buf, err := io.ReadAll(tr)
+					if err != nil {
+						res.Reader.Close()
+						reportErr(fmt.Errorf("snapshot index.db read failed: %w", err))
+						return
+					}
+					if len(buf) < 32 {
+						res.Reader.Close()
+						reportErr(fmt.Errorf("snapshot index.db too short: %d", len(buf)))
+						return
+					}
+					sawIndex = true
+				default:
+					if _, err := io.Copy(io.Discard, tr); err != nil {
+						res.Reader.Close()
+						reportErr(fmt.Errorf("snapshot entry discard failed: %w", err))
+						return
+					}
+				}
+			}
+			if err := res.Reader.Close(); err != nil {
+				reportErr(fmt.Errorf("snapshot close failed: %w", err))
+				return
+			}
+			if err := <-res.errCh; err != nil {
+				reportErr(fmt.Errorf("snapshot errCh failed: %w", err))
+				return
+			}
+			if !sawIndex {
+				reportErr(errors.New("snapshot missing msgs/index.db"))
+				return
+			}
+		}
+	}()
+	close(start)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		require_NoError(t, err)
+	}
+
+	require_NoError(t, fs.Stop())
+	recovered, err := newFileStore(fcfg, cfg)
+	require_NoError(t, err)
+	defer recovered.Stop()
+	require_Equal(t, recovered.State().Msgs, 51)
+	require_NoError(t, recovered.recoverFullState())
+}
