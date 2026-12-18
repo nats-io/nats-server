@@ -191,6 +191,7 @@ type fileStore struct {
 	recovering  bool        // Timers, schedules, TTLs etc won't fire while set.
 	syncTmr     *time.Timer
 	syncMu      sync.Mutex // Serializes background and explicit block syncs.
+	needDirSync bool       // An inline compaction replaced a file in msgs/.
 	cfg         FileStreamInfo
 	fcfg        FileStoreConfig
 	syncAlways  atomic.Bool // Effective SyncAlways behavior for lock-free reads.
@@ -6653,6 +6654,7 @@ func (fs *fileStore) removeMsgFromBlock(mb *msgBlock, seq uint64, secure, viaLim
 				mb.mu.Unlock()
 				return false, err
 			}
+			fs.needDirSync = fs.needDirSync || mb.needSync
 		}
 	}
 
@@ -8522,6 +8524,8 @@ func (fs *fileStore) syncBlocks() {
 	}
 	blks := append([]*msgBlock(nil), fs.blks...)
 	lmb, firstMoved, firstSeq := fs.lmb, fs.firstMoved, fs.state.FirstSeq
+	needDirSync := fs.needDirSync
+	fs.needDirSync = false
 	// Clear first moved.
 	fs.firstMoved = false
 	fs.mu.Unlock()
@@ -8541,7 +8545,6 @@ func (fs *fileStore) syncBlocks() {
 	var fsDmap *interiorDeletes
 
 	var markDirty bool
-	var needDirSync bool
 	var prevLast uint64
 	for _, mb := range blks {
 		// Do actual sync. Hold lock for consistency.
