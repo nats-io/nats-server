@@ -4837,7 +4837,7 @@ func TestJetStreamSnapshotsAPI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Expected to find a stream for %q", mname)
 	}
-	state = mset.state()
+	state = mset.infoState(false)
 	mset.delete()
 
 	req, _ = json.Marshal(rreq)
@@ -7174,6 +7174,17 @@ func TestJetStreamTieredLimits(t *testing.T) {
 	if err := gacc.UpdateJetStreamLimits(tPass); err != nil {
 		t.Fatalf("Unexpected error updating jetstream account limits: %v", err)
 	}
+
+	// A standalone stream only has R1 consumers, limited by the default since neither the tier nor the stream sets a limit.
+	mset, err = gacc.addStream(&StreamConfig{Name: "TIERED", Storage: FileStorage})
+	require_NoError(t, err)
+	defer mset.delete()
+	_, err = mset.addConsumer(&ConsumerConfig{Durable: "C", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	state := mset.infoState(false)
+	require_Equal(t, state.MaxConsumers, JSDefaultMaxConsumersPerStream)
+	require_Len(t, len(state.Tiers), 1)
+	require_Equal(t, state.Tiers["R1"], StreamTierState{Consumers: 1, MaxConsumers: JSDefaultMaxConsumersPerStream})
 }
 
 func TestJetStreamDefaultMaxConsumers(t *testing.T) {
@@ -7351,14 +7362,20 @@ func TestJetStreamDefaultMaxConsumersOnlyWithoutStreamOrAccountLimit(t *testing.
 			nc, js := jsClientConnect(t, s, nats.UserInfo("a", "pwd"))
 			defer nc.Close()
 
-			_, err := js.AddStream(&nats.StreamConfig{Name: "S", Subjects: []string{"S.>"}, MaxConsumers: test.streamMax})
-			require_NoError(t, err)
+			cfg := &StreamConfig{Name: "S", Subjects: []string{"S.>"}, Storage: FileStorage, MaxConsumers: test.streamMax}
+			require_Equal(t, addStream(t, nc, cfg).State.MaxConsumers, test.expected)
+			require_Equal(t, updateStream(t, nc, cfg).State.MaxConsumers, test.expected)
 			for i := range test.expected {
-				_, err = js.AddConsumer("S", &nats.ConsumerConfig{Durable: fmt.Sprintf("C%d", i), AckPolicy: nats.AckExplicitPolicy})
+				_, err := js.AddConsumer("S", &nats.ConsumerConfig{Durable: fmt.Sprintf("C%d", i), AckPolicy: nats.AckExplicitPolicy})
 				require_NoError(t, err)
 			}
-			_, err = js.AddConsumer("S", &nats.ConsumerConfig{Durable: "OVER", AckPolicy: nats.AckExplicitPolicy})
+			_, err := js.AddConsumer("S", &nats.ConsumerConfig{Durable: "OVER", AckPolicy: nats.AckExplicitPolicy})
 			require_Error(t, err, NewJSMaximumConsumersLimitError())
+			require_Equal(t, streamInfo(t, nc, "S").State.MaxConsumers, test.expected)
+
+			jsz, err := s.Jsz(&JSzOptions{Account: "A", Streams: true})
+			require_NoError(t, err)
+			require_Equal(t, jsz.AccountDetails[0].Streams[0].State.MaxConsumers, test.expected)
 		})
 	}
 }

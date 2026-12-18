@@ -3240,7 +3240,7 @@ func (s *Server) accountDetail(jsa *jsAccount, optStreams, optConsumers, optDire
 			sdet := StreamDetail{
 				Name:    stream.name(),
 				Created: stream.createdTime(),
-				State:   stream.state(),
+				State:   stream.infoState(false),
 				Cluster: ci,
 				Config:  cfg,
 				Mirror:  stream.mirrorInfo(),

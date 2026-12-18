@@ -2057,6 +2057,19 @@ func updateStream(t *testing.T, nc *nats.Conn, cfg *StreamConfig) *StreamInfo {
 	return resp.StreamInfo
 }
 
+// streamInfo requests stream info directly, for fields the client doesn't know about.
+func streamInfo(t *testing.T, nc *nats.Conn, name string) *StreamInfo {
+	t.Helper()
+	rmsg, err := nc.Request(fmt.Sprintf(JSApiStreamInfoT, name), nil, time.Second)
+	require_NoError(t, err)
+	var resp JSApiStreamInfoResponse
+	require_NoError(t, json.Unmarshal(rmsg.Data, &resp))
+	if resp.Error != nil {
+		t.Fatalf("Unexpected error: %+v", resp.Error)
+	}
+	return resp.StreamInfo
+}
+
 // setInActiveDeleteThreshold sets the delete threshold for how long to wait
 // before deleting an inactive consumer.
 func (o *consumer) setInActiveDeleteThreshold(dthresh time.Duration) error {

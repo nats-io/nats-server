@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1875,6 +1876,21 @@ func TestJetStreamJWTClusteredTieredR3StreamWithMixedReplicaConsumers(t *testing
 	})
 	require_NoError(t, err)
 
+	// Stream info reports the limit of each tier the stream's consumers can be in, and the default for a tier without one.
+	requireTiers := func(r1, r3 int) {
+		t.Helper()
+		checkFor(t, 2*time.Second, 100*time.Millisecond, func() error {
+			state := streamInfo(t, nc, "TEST").State
+			if state.MaxConsumers != JSDefaultMaxConsumersPerStream || len(state.Tiers) != 2 ||
+				state.Tiers["R1"] != (StreamTierState{Consumers: r1, MaxConsumers: 2}) ||
+				state.Tiers["R3"] != (StreamTierState{Consumers: r3, MaxConsumers: 3}) {
+				return fmt.Errorf("unexpected limits: %d %+v", state.MaxConsumers, state.Tiers)
+			}
+			return nil
+		})
+	}
+	requireTiers(0, 0)
+
 	// Add 2 R3 consumers
 	for i := range 2 {
 		_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{
@@ -1923,6 +1939,7 @@ func TestJetStreamJWTClusteredTieredR3StreamWithMixedReplicaConsumers(t *testing
 		Replicas:  1,
 	})
 	require_Error(t, err, NewJSMaximumConsumersLimitError())
+	requireTiers(2, 3)
 
 	// Make sure each tier accounts for its own assets.
 	info, err := js.AccountInfo()
@@ -1935,6 +1952,158 @@ func TestJetStreamJWTClusteredTieredR3StreamWithMixedReplicaConsumers(t *testing
 	require_Equal(t, r1.Consumers, 2)
 	require_Equal(t, r3.Streams, 1)
 	require_Equal(t, r3.Consumers, 3)
+
+	// Every server's per-tier counts must match its consumer assignments.
+	requireCountsOnAllServers := func(r1, r3 int) {
+		t.Helper()
+		checkFor(t, 5*time.Second, 100*time.Millisecond, func() error {
+			for _, s := range c.servers {
+				sjs := s.getJetStream()
+				sjs.mu.RLock()
+				sa := sjs.streamAssignment(aExpPub, "TEST")
+				var counts [StreamMaxReplicas]int
+				for _, ca := range sa.consumers {
+					if r := sa.Config.consumerTier(ca); r > 0 {
+						counts[r-1]++
+					}
+				}
+				tiers := sa.consumerTiers
+				sjs.mu.RUnlock()
+				if tiers != counts || tiers[0] != r1 || tiers[2] != r3 {
+					return fmt.Errorf("%s: counts %v, assignments %v", s.Name(), tiers, counts)
+				}
+			}
+			return nil
+		})
+	}
+	requireCountsOnAllServers(2, 3)
+
+	// Deleting and scaling consumers moves them out of and between tiers.
+	require_NoError(t, js.DeleteConsumer("TEST", "R1-1"))
+	require_NoError(t, js.DeleteConsumer("TEST", "R3-1"))
+	requireTiers(1, 2)
+	requireCountsOnAllServers(1, 2)
+	_, err = js.UpdateConsumer("TEST", &nats.ConsumerConfig{
+		Name:      "R1-2",
+		AckPolicy: nats.AckExplicitPolicy,
+		Replicas:  3,
+	})
+	require_NoError(t, err)
+	requireTiers(0, 3)
+	requireCountsOnAllServers(0, 3)
+
+	// A restarted server counts the consumers it recovers.
+	s := c.randomNonLeader()
+	s.Shutdown()
+	s = c.restartServer(s)
+	c.waitOnServerCurrent(s)
+	requireCountsOnAllServers(0, 3)
+}
+
+func TestJetStreamJWTClusteredTieredMaxConsumersPerTier(t *testing.T) {
+	// The server default is 2, a limit of 0 or -1 counts as not set. The stream's limit caps both tiers together,
+	// a tier's limit only its own consumers, and the default caps both tiers together if neither is set.
+	// R3 consumers are added first, so the stream's limit leaves no room for R1 consumers once R3 reaches it.
+	for _, test := range []struct {
+		name               string
+		r1Maxc, r3Maxc     int64
+		streamMaxc         int
+		expectR1, expectR3 int
+		reportR1           int // The R1 tier's max_consumers in stream info, 0 if it isn't listed.
+	}{
+		{"nothing set, default per stream", 0, -1, -1, 0, 2, 0},
+		{"stream above default", 0, 0, 3, 0, 3, 0},
+		{"stream below default", -1, -1, 1, 0, 1, 0},
+		{"one tier set", 3, 0, 0, 3, 2, 3},
+		{"one tier set, stream lower", 3, 0, 1, 0, 1, 1},
+		{"one tier set, stream higher", 1, 0, 4, 0, 4, 1},
+		{"both tiers set", 1, 4, 0, 1, 4, 1},
+		{"both tiers set, stream between", 1, 4, 3, 0, 3, 1},
+		{"both tiers above stream", 4, 4, 3, 0, 3, 3},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			sysKp, syspub := createKey(t)
+			sysJwt := encodeClaim(t, jwt.NewAccountClaims(syspub), syspub)
+			newUser(t, sysKp)
+
+			accKp, aExpPub := createKey(t)
+			accClaim := jwt.NewAccountClaims(aExpPub)
+			accClaim.Name = "acc"
+			accClaim.Limits.JetStreamTieredLimits["R1"] = jwt.JetStreamLimits{DiskStorage: 1100, Consumer: test.r1Maxc, Streams: 0}
+			accClaim.Limits.JetStreamTieredLimits["R3"] = jwt.JetStreamLimits{DiskStorage: 1100, Consumer: test.r3Maxc, Streams: 1}
+			accJwt := encodeClaim(t, accClaim, aExpPub)
+			accCreds := newUser(t, accKp)
+
+			tmlp := `
+				listen: 127.0.0.1:-1
+				server_name: %s
+				jetstream: {max_mem_store: 256MB, max_file_store: 2GB, store_dir: '%s', limits: {default_max_consumers: 2}}
+				cluster {
+					name: %s
+					listen: 127.0.0.1:%d
+					routes = [%s]
+				}
+			` + fmt.Sprintf(`
+				operator: %s
+				system_account: %s
+				resolver = MEMORY
+				resolver_preload = {
+					%s : %s
+					%s : %s
+				}
+			`, ojwt, syspub, syspub, sysJwt, aExpPub, accJwt)
+
+			c := createJetStreamClusterWithTemplate(t, tmlp, "cluster", 3)
+			defer c.shutdown()
+
+			nc, js := jsClientConnect(t, c.randomServer(), nats.UserCredentials(accCreds))
+			defer nc.Close()
+
+			c.waitOnAccount(aExpPub)
+
+			_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo.*"}, Replicas: 3, MaxConsumers: test.streamMaxc})
+			require_NoError(t, err)
+
+			// Without consumers, stream info only lists the tiers with their own limit.
+			tiers := streamInfo(t, nc, "TEST").State.Tiers
+			_, r1Listed := tiers["R1"]
+			_, r3Listed := tiers["R3"]
+			require_Equal(t, r1Listed, test.r1Maxc > 0)
+			require_Equal(t, r3Listed, test.r3Maxc > 0)
+
+			// Add consumers until the limit rejects one.
+			addConsumers := func(replicas int) int {
+				for i := range 10 {
+					_, err := js.AddConsumer("TEST", &nats.ConsumerConfig{Name: fmt.Sprintf("R%d-%d", replicas, i), AckPolicy: nats.AckExplicitPolicy, Replicas: replicas})
+					if err != nil {
+						require_Error(t, err, NewJSMaximumConsumersLimitError())
+						return i
+					}
+				}
+				return 10
+			}
+			require_Equal(t, addConsumers(3), test.expectR3)
+			require_Equal(t, addConsumers(1), test.expectR1)
+
+			// Stream info reports the tiers with consumers or their own limit, and the stream's limit or else the default
+			// for a tier without one. A tier's limit is the lower of its own and the stream's.
+			expectUnset := test.streamMaxc
+			if expectUnset <= 0 {
+				expectUnset = 2
+			}
+			expectTiers := map[string]StreamTierState{"R3": {Consumers: test.expectR3, MaxConsumers: test.expectR3}}
+			if test.reportR1 > 0 {
+				expectTiers["R1"] = StreamTierState{Consumers: test.expectR1, MaxConsumers: test.reportR1}
+			}
+			checkFor(t, 2*time.Second, 100*time.Millisecond, func() error {
+				state := streamInfo(t, nc, "TEST").State
+				if state.MaxConsumers != expectUnset || !maps.Equal(state.Tiers, expectTiers) {
+					return fmt.Errorf("unexpected limits: %d %+v", state.MaxConsumers, state.Tiers)
+				}
+				return nil
+			})
+		})
+	}
 }
 
 func TestJetStreamJWTClusterAccountNRG(t *testing.T) {

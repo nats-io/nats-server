@@ -510,6 +510,9 @@ type streamAssignment struct {
 	resetting   bool // i.e. there was an error, and we're stopping and starting the stream
 	err         error
 	unsupported *unsupportedStreamAssignment
+	// The consumers limited by MaxConsumers per replica count, R1 at index 0.
+	// Kept up to date by setConsumer, deleteConsumer and setConsumers, which must be used to change consumers.
+	consumerTiers [StreamMaxReplicas]int
 }
 
 func (sa *streamAssignment) hasResponded() bool {
@@ -548,8 +551,92 @@ func (sa *streamAssignment) clone() *streamAssignment {
 		err:         sa.err,
 		unsupported: sa.unsupported,
 	}
+	csa.consumerTiers = sa.consumerTiers
 	csa.responded.Store(sa.responded.Load())
 	return csa
+}
+
+// consumerTier returns the replica count a consumer of this stream counts toward for the MaxConsumers limits,
+// from 1 to StreamMaxReplicas, or 0 if they don't count it. Consumers without their own replica count follow the stream's.
+func (cfg *StreamConfig) consumerTier(ca *consumerAssignment) int {
+	if cfg == nil || ca.unsupported != nil || ca.Config == nil || ca.Config.Direct || ca.Config.Sourcing {
+		return 0
+	}
+	return min(max(1, ca.Config.replicas(cfg)), StreamMaxReplicas)
+}
+
+// countConsumer adds delta to the count of the consumer's tier, if the MaxConsumers limits count it.
+// Lock should be held.
+func (sa *streamAssignment) countConsumer(ca *consumerAssignment, delta int) {
+	if r := sa.Config.consumerTier(ca); r > 0 {
+		sa.consumerTiers[r-1] += delta
+	}
+}
+
+// consumersInTier returns the number of consumers of a stream the MaxConsumers limit of a tier counts,
+// including the consumer assignments being proposed, by the stream config of the request.
+// An empty tier counts every limited consumer.
+// Lock should be held.
+func (js *jetStream) consumersInTier(account, stream string, strCfg *StreamConfig, tier string, replicas int) int {
+	inTier := func(r int) bool { return r > 0 && (tier == _EMPTY_ || isSameTier(r, replicas)) }
+	var total int
+	sa := js.streamAssignmentUnlessDeleted(account, stream)
+	if sa != nil {
+		for i, n := range sa.consumerTiers {
+			if inTier(i + 1) {
+				total += n
+			}
+		}
+	}
+	// A consumer being proposed replaces the applied one with the same name.
+	var inflight map[string]*inflightConsumerInfo
+	if cc := js.cluster; cc != nil {
+		inflight = cc.inflightConsumers[account][stream]
+	}
+	for name, i := range inflight {
+		if sa != nil {
+			if oca := sa.consumers[name]; oca != nil && inTier(sa.Config.consumerTier(oca)) {
+				total--
+			}
+		}
+		if !i.deleted && i.consumerAssignment != nil && inTier(strCfg.consumerTier(i.consumerAssignment)) {
+			total++
+		}
+	}
+	return total
+}
+
+// setConsumer stores a consumer assignment, replacing the one with the same name.
+// Lock should be held.
+func (sa *streamAssignment) setConsumer(ca *consumerAssignment) {
+	if sa.consumers == nil {
+		sa.consumers = make(map[string]*consumerAssignment)
+	}
+	if oca := sa.consumers[ca.Name]; oca != nil {
+		sa.countConsumer(oca, -1)
+	}
+	sa.consumers[ca.Name] = ca
+	sa.countConsumer(ca, 1)
+}
+
+// deleteConsumer removes the consumer assignment with this name.
+// Lock should be held.
+func (sa *streamAssignment) deleteConsumer(name string) {
+	if oca := sa.consumers[name]; oca != nil {
+		sa.countConsumer(oca, -1)
+		delete(sa.consumers, name)
+	}
+}
+
+// setConsumers replaces all consumer assignments, such as those of the assignment this one replaces.
+// Recounts them, since this assignment's config decides the tier of consumers that follow the stream.
+// Lock should be held.
+func (sa *streamAssignment) setConsumers(consumers map[string]*consumerAssignment) {
+	sa.consumers = consumers
+	sa.consumerTiers = [StreamMaxReplicas]int{}
+	for _, ca := range consumers {
+		sa.countConsumer(ca, 1)
+	}
 }
 
 type unsupportedStreamAssignment struct {
@@ -2797,7 +2884,7 @@ func (js *jetStream) applyMetaSnapshot(buf []byte, ru *recoveryUpdates, isRecove
 		if isRecovering {
 			// Since we're recovering and storing up changes, we'll need to clear out these consumers.
 			// Some might be removed, and we'll recover those later, must not be able to remember them.
-			sa.consumers = nil
+			sa.setConsumers(nil)
 			ru.addStream(sa)
 		} else {
 			js.processStreamAssignment(sa)
@@ -2890,7 +2977,6 @@ func (js *jetStream) decodeMetaSnapshot(buf []byte) (map[string]map[string]*stre
 			return nil, err
 		}
 		if len(wsa.Consumers) > 0 {
-			sa.consumers = make(map[string]*consumerAssignment)
 			for _, wca := range wsa.Consumers {
 				if wca.Stream == _EMPTY_ {
 					wca.Stream = sa.Config.Name // Rehydrate from the stream name.
@@ -2899,7 +2985,7 @@ func (js *jetStream) decodeMetaSnapshot(buf []byte) (map[string]map[string]*stre
 				if err := decodeConsumerAssignmentConfig(ca); err != nil {
 					return nil, err
 				}
-				sa.consumers[ca.Name] = ca
+				sa.setConsumer(ca)
 			}
 		}
 		as[sa.Config.Name] = sa
@@ -3048,7 +3134,7 @@ func (js *jetStream) collectStreamAndConsumerChanges(c RaftNodeCheckpoint, strea
 		for _, ca := range cas {
 			if asa, ok := streams[ca.Client.serviceAccount()]; ok {
 				if sa, ok := asa[ca.Stream]; ok {
-					delete(sa.consumers, ca.Name)
+					sa.deleteConsumer(ca.Name)
 				}
 			}
 		}
@@ -3066,7 +3152,7 @@ func (js *jetStream) collectStreamAndConsumerChanges(c RaftNodeCheckpoint, strea
 		}
 		// Preserve consumers from the previous assignment.
 		if osa := as[sa.Config.Name]; osa != nil {
-			sa.consumers = osa.consumers
+			sa.setConsumers(osa.consumers)
 		}
 		as[sa.Config.Name] = sa
 	}
@@ -3074,10 +3160,7 @@ func (js *jetStream) collectStreamAndConsumerChanges(c RaftNodeCheckpoint, strea
 		for _, ca := range cas {
 			if asa, ok := streams[ca.Client.serviceAccount()]; ok {
 				if sa, ok := asa[ca.Stream]; ok {
-					if sa.consumers == nil {
-						sa.consumers = make(map[string]*consumerAssignment)
-					}
-					sa.consumers[ca.Name] = ca
+					sa.setConsumer(ca)
 				}
 			}
 		}
@@ -6512,7 +6595,7 @@ func (js *jetStream) processStreamLeaderChange(mset *stream, isLeader bool, term
 		msetCfg := js.targetStreamConfig(mset, mset.config())
 		resp.StreamInfo = &StreamInfo{
 			Created:   mset.createdTime(),
-			State:     mset.state(),
+			State:     mset.infoState(false),
 			Config:    *setDynamicStreamMetadata(&msetCfg),
 			Cluster:   js.clusterInfo(mset.raftGroup()),
 			Sources:   mset.sourcesInfo(),
@@ -6770,7 +6853,7 @@ func (js *jetStream) processStreamAssignment(sa *streamAssignment) {
 					node.SetScaleUp(false)
 				}
 			}
-			sa.consumers = osa.consumers
+			sa.setConsumers(osa.consumers)
 			if osa.hasResponded() {
 				sa.markResponded()
 			}
@@ -6898,7 +6981,7 @@ func (js *jetStream) processUpdateStreamAssignment(sa *streamAssignment) {
 			node.SetScaleUp(false)
 		}
 	}
-	sa.consumers = osa.consumers
+	sa.setConsumers(osa.consumers)
 	sa.err = osa.err
 
 	// If we detect we are scaling down to 1, non-clustered, and we had a previous node, clear it here.
@@ -7172,7 +7255,7 @@ func (js *jetStream) processClusterUpdateStream(acc *Account, osa, sa *streamAss
 	msetCfg := mset.config().atDesiredTarget(cfg)
 	si := &StreamInfo{
 		Created:   mset.createdTime(),
-		State:     mset.state(),
+		State:     mset.infoState(false),
 		Config:    *setDynamicStreamMetadata(&msetCfg),
 		Cluster:   js.clusterInfo(mset.raftGroup()),
 		Mirror:    mset.mirrorInfo(),
@@ -7254,7 +7337,7 @@ func (js *jetStream) processClusterCreateStream(acc *Account, sa *streamAssignme
 							msetCfg := js.targetStreamConfig(mset, mset.config())
 							resp.StreamInfo = &StreamInfo{
 								Created:   mset.createdTime(),
-								State:     mset.state(),
+								State:     mset.infoState(false),
 								Config:    *setDynamicStreamMetadata(&msetCfg),
 								Cluster:   js.clusterInfo(mset.raftGroup()),
 								Sources:   mset.sourcesInfo(),
@@ -7477,7 +7560,7 @@ func (js *jetStream) processStreamRemoval(sa *streamAssignment) {
 			}
 		}
 		// Carry over the consumers only the stored assignment knows.
-		sa.consumers = osa.consumers
+		sa.setConsumers(osa.consumers)
 		// Carry over the running node, the decoded assignment doesn't have it.
 		if sa.Group != nil && osa.Group != nil {
 			sa.Group.node = osa.Group.node
@@ -7689,7 +7772,7 @@ func (js *jetStream) processConsumerAssignment(ca *consumerAssignment) {
 
 	// Place into our internal map under the stream assignment.
 	// Ok to replace an existing one, we check on process call below.
-	sa.consumers[ca.Name] = ca
+	sa.setConsumer(ca)
 	cc.removeInflightConsumerProposal(accName, stream, consumerName)
 
 	// If this consumer just finished converging and it was the last one the stream's
@@ -7815,7 +7898,7 @@ func (js *jetStream) processConsumerRemoval(ca *consumerAssignment) {
 			// Make sure this removal is for what we have, otherwise ignore.
 			if ca.Group != nil && oca.Group != nil && (ca.Group.Name == oca.Group.Name || (!ca.Created.IsZero() && ca.Created.Equal(oca.Created))) {
 				needDelete = true
-				delete(sa.consumers, ca.Name)
+				sa.deleteConsumer(ca.Name)
 				// A consumer dropped during a stream migration could be the last one
 				// the stream was waiting on, the stream monitor needs to know right away.
 				nudgeStream = sa.consumersConverged()
@@ -13097,19 +13180,8 @@ func (s *Server) jsClusteredConsumerRequest(ci *ClientInfo, acc *Account, subjec
 			// we will incorrectly return NewJSMaximumConsumersLimitError for an update.
 			if oname == _EMPTY_ || js.consumerAssignmentOrInflight(acc.Name, stream, oname) == nil {
 				// Don't count direct/sourcing consumers.
-				var total, tierTotal int
-				for ca := range js.consumerAssignmentsOrInflightSeq(acc.Name, stream) {
-					if ca.unsupported != nil {
-						continue
-					}
-					if ca.Config != nil && !ca.Config.Direct && !ca.Config.Sourcing {
-						total++
-						if selectedTier == _EMPTY_ || isSameTier(ca.Config.replicas(&streamCfg), selectedReplicas) {
-							tierTotal++
-						}
-					}
-				}
-				if (streamMaxc > 0 && total >= streamMaxc) || (tierMaxc > 0 && tierTotal >= tierMaxc) {
+				if (streamMaxc > 0 && js.consumersInTier(acc.Name, stream, &streamCfg, _EMPTY_, 0) >= streamMaxc) ||
+					(tierMaxc > 0 && js.consumersInTier(acc.Name, stream, &streamCfg, selectedTier, selectedReplicas) >= tierMaxc) {
 					resp.Error = NewJSMaximumConsumersLimitError()
 					s.sendAPIErrResponse(ci, acc, subject, reply, string(msg), s.jsonResponse(&resp))
 					return
@@ -14880,7 +14952,7 @@ func (mset *stream) processClusterStreamInfoRequest(reply string) {
 
 	si := &StreamInfo{
 		Created:   mset.createdTime(),
-		State:     mset.state(),
+		State:     mset.infoState(false),
 		Config:    config,
 		Cluster:   js.clusterInfo(mset.raftGroup()),
 		Sources:   mset.sourcesInfo(),
