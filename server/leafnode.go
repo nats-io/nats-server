@@ -3655,8 +3655,7 @@ func (c *client) leafMsgAllowed() bool {
 // based on the permissions received over INFO and any local deny_imports.
 // At least a read lock must be held.
 func (c *client) leafReceiveAllowed(subject []byte) bool {
-	// Copy subject so cached permission sublists cannot retain keys aliasing the read buffer.
-	return c.canSubscribeInternal(string(subject), false)
+	return c.canSubscribeInternal(bytesToString(subject), false)
 }
 
 // Returns true if the hub side ACLs allow the remote leaf to send
