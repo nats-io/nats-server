@@ -15711,3 +15711,33 @@ func TestJetStreamConsumerRedeliveryNotHeldByDelayedNaks(t *testing.T) {
 	require_NoError(t, err)
 	require_Equal(t, meta.Sequence.Stream, 1)
 }
+
+func TestJetStreamConsumerNakDelayWithBackOff(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}})
+	require_NoError(t, err)
+	_, err = js.Publish("foo", nil)
+	require_NoError(t, err)
+
+	sub, err := js.PullSubscribe("foo", "CONSUMER", nats.MaxDeliver(5),
+		nats.BackOff([]time.Duration{500 * time.Millisecond, 5 * time.Second}))
+	require_NoError(t, err)
+
+	// Redeliver once, so the next backoff is no longer equal to AckWait.
+	msgs, err := sub.Fetch(1, nats.MaxWait(time.Second))
+	require_NoError(t, err)
+	require_NoError(t, msgs[0].Nak())
+	msgs, err = sub.Fetch(1, nats.MaxWait(time.Second))
+	require_NoError(t, err)
+
+	start := time.Now()
+	require_NoError(t, msgs[0].NakWithDelay(100*time.Millisecond))
+	_, err = sub.Fetch(1, nats.MaxWait(time.Second))
+	require_NoError(t, err)
+	require_LessThan(t, time.Since(start), 300*time.Millisecond)
+}

@@ -3426,16 +3426,17 @@ func (o *consumer) processNak(sseq, dseq, dc uint64, nak []byte) {
 				// Make sure we are not on the rdq.
 				o.removeFromRedeliverQueue(sseq)
 				if p, ok := o.pending[sseq]; ok {
-					// now - ackWait is expired now, so offset from there.
-					p.Timestamp = time.Now().Add(-o.cfg.AckWait).Add(d).UnixNano()
+					// now - deadline is expired now, so offset from there.
+					// With backoff the deadline is the one checkPending uses for this delivery.
+					deadline := o.cfg.AckWait
+					if l := len(o.cfg.BackOff); l > 0 {
+						deadline = o.cfg.BackOff[min(max(int(o.rdc[sseq]), 0), l-1)]
+					}
+					p.Timestamp = time.Now().Add(-deadline).Add(d).UnixNano()
 					// Update store system which will update followers as well.
 					o.updateDelivered(p.Sequence, sseq, dc, p.Timestamp)
 					// Pull the timer in to when this message is due, never push it out.
-					due := d
-					if l := len(o.cfg.BackOff); l > 0 {
-						due += o.cfg.BackOff[min(max(int(o.rdc[sseq]), 0), l-1)] - o.cfg.AckWait
-					}
-					due = max(due, 10*time.Millisecond)
+					due := max(d, 10*time.Millisecond)
 					if o.ptmr != nil && o.ptmrEnd.After(time.Now().Add(due)) {
 						o.resetPtmr(due)
 					}
