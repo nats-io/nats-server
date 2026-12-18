@@ -7228,6 +7228,121 @@ func TestJetStreamClusterProcessSnapshotWhenLimitsExceeded(t *testing.T) {
 	require_False(t, isOutOfSpaceErr(err))
 }
 
+func TestJetStreamClusterStreamsKeepLeadersWhenLimitsExceeded(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "OTHER", Subjects: []string{"other"}, Replicas: 3})
+	require_NoError(t, err)
+	_, err = js.AddStream(&nats.StreamConfig{Name: "FILL", Subjects: []string{"fill"}, Replicas: 3})
+	require_NoError(t, err)
+	c.waitOnStreamLeader(globalAccountName, "OTHER")
+	c.waitOnStreamLeader(globalAccountName, "FILL")
+
+	// Force every server to believe it has exceeded its storage limits.
+	for _, s := range c.servers {
+		atomic.StoreInt64(&s.getJetStream().storeMax, -1)
+	}
+
+	// Writes are refused, but the stream must be able to elect a leader again.
+	_, err = js.Publish("other", []byte("hello"))
+	require_Error(t, err, NewJSInsufficientResourcesError())
+
+	checkFor(t, 10*time.Second, 100*time.Millisecond, func() error {
+		if c.streamLeader(globalAccountName, "OTHER") == nil {
+			return errors.New("stream leader not elected")
+		}
+		return nil
+	})
+
+	// Administrative operations, such as purge, must still work while over the limit.
+	require_NoError(t, js.PurgeStream("FILL"))
+}
+
+func TestJetStreamClusterSnapshotCatchupRetriesWhenLimitsRecover(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:     "TEST",
+		Subjects: []string{"foo"},
+		Replicas: 3,
+		Storage:  nats.FileStorage,
+	})
+	require_NoError(t, err)
+
+	const numMsgs = 10
+	for range numMsgs {
+		_, err = js.Publish("foo", []byte("hello"))
+		require_NoError(t, err)
+	}
+	checkFor(t, 2*time.Second, 100*time.Millisecond, func() error {
+		return checkState(t, c, globalAccountName, "TEST")
+	})
+
+	rs := c.randomNonStreamLeader(globalAccountName, "TEST")
+	require_NotNil(t, rs)
+	mset, err := rs.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	rn := mset.raftNode()
+
+	// Install a snapshot as the leader would and reset the store so applying the
+	// snapshot requires catching up all messages.
+	snap := mset.stateSnapshot()
+	require_NoError(t, rn.InstallSnapshot(snap, false))
+	require_NoError(t, mset.store.Truncate(0))
+	_, _, applied := rn.Progress()
+
+	// Force this server to believe it has exceeded its storage limits.
+	sjs := rs.getJetStream()
+	origMax := atomic.LoadInt64(&sjs.storeMax)
+	atomic.StoreInt64(&sjs.storeMax, -1)
+	t.Cleanup(func() { atomic.StoreInt64(&sjs.storeMax, origMax) })
+
+	_, err = rn.ApplyQ().push(newCommittedEntry(applied, []*Entry{newEntry(EntrySnapshot, snap)}))
+	require_NoError(t, err)
+
+	// Wait for the monitor to pause the raft node after hitting the limit.
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		r := rn.(*raft)
+		r.RLock()
+		paused := r.paused
+		r.RUnlock()
+		if !paused {
+			return errors.New("snapshot catchup not paused")
+		}
+		return nil
+	})
+
+	// Let the retry timer fire while still over the limit. The monitor must stay
+	// alive, not record a write error, and not mark the snapshot as applied.
+	time.Sleep(2 * time.Second)
+	require_True(t, mset.isMonitorRunning())
+	require_True(t, rn.State() != Closed)
+	mset.mu.RLock()
+	werr := mset.werr
+	mset.mu.RUnlock()
+	require_True(t, werr == nil)
+	var state StreamState
+	mset.store.FastState(&state)
+	require_Equal(t, state.Msgs, uint64(0))
+
+	// Raise the limit again, the snapshot catchup should retry and complete.
+	atomic.StoreInt64(&sjs.storeMax, origMax)
+	checkFor(t, 10*time.Second, 100*time.Millisecond, func() error {
+		return checkState(t, c, globalAccountName, "TEST")
+	})
+	require_Equal(t, mset.state().Msgs, uint64(numMsgs))
+	require_True(t, mset.isMonitorRunning())
+	require_True(t, rn.State() != Closed)
+}
+
 func TestJetStreamClusterDiscardNewPerSubjectRejectsWithoutCLFSBump(t *testing.T) {
 	c := createJetStreamClusterExplicit(t, "R3S", 3)
 	defer c.shutdown()
