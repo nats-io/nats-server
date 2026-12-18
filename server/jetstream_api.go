@@ -4462,6 +4462,10 @@ func (s *Server) jsStreamRestoreRequest(sub *subscription, c *client, _ *Account
 	s.processStreamRestore(ci, acc, &cfg, subject, reply, string(msg))
 }
 
+// jsRestoreActivityInterval is how long a restore waits for its next chunk,
+// while none is being written, before it fails as stalled.
+const jsRestoreActivityInterval = 5 * time.Second
+
 func (s *Server) processStreamRestore(ci *ClientInfo, acc *Account, cfg *StreamConfig, subject, reply, msg string) <-chan error {
 	var resp = JSApiStreamRestoreResponse{ApiResponse: ApiResponse{Type: JSApiStreamRestoreResponseType}}
 
@@ -4576,12 +4580,12 @@ func (s *Server) processStreamRestore(ci *ClientInfo, acc *Account, cfg *StreamC
 			return
 		}
 
-		// Signal activity before and after the blocking write.
-		// The pre-write signal refreshes the stall watchdog when the
-		// chunk arrives; the post-write signal refreshes it again once
-		// RestoreStream has consumed the data. This keeps the idle
-		// window between chunks anchored to the end of the previous
-		// write instead of its start.
+		// Signal the start of the blocking write with zero bytes, and its end
+		// with the bytes written. The write lasts until RestoreStream has
+		// consumed the chunk, which can outlast the stall watchdog when
+		// storing is slow, so the watchdog is paused in between. It only
+		// measures the idle window between the end of a write and the
+		// arrival of the next chunk.
 		activeQ.push(0)
 
 		if _, err := pw.Write(msg); err != nil {
@@ -4633,11 +4637,13 @@ func (s *Server) processStreamRestore(ci *ClientInfo, acc *Account, cfg *StreamC
 			activeQ.unregister()
 		}()
 
-		const activityInterval = 5 * time.Second
-		notActive := time.NewTimer(activityInterval)
+		notActive := time.NewTimer(jsRestoreActivityInterval)
 		defer notActive.Stop()
 
 		total := 0
+		// Chunks being written, each signaled with zero bytes as it starts.
+		// The watchdog is paused while there are any.
+		writing := 0
 		var inputDone bool
 		var replySubj string
 		var inputErr error
@@ -4727,8 +4733,17 @@ func (s *Server) processStreamRestore(ci *ClientInfo, acc *Account, cfg *StreamC
 			case <-activeQ.ch:
 				if n, ok := activeQ.popOne(); ok {
 					total += n
+					if n == 0 {
+						writing++
+					} else {
+						writing--
+					}
 					if !inputDone {
-						notActive.Reset(activityInterval)
+						if writing > 0 {
+							notActive.Stop()
+						} else {
+							notActive.Reset(jsRestoreActivityInterval)
+						}
 					}
 				}
 			case <-notActive.C:
