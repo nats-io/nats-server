@@ -69,8 +69,6 @@ func FetchOCSPResponse(link *ChainLink, opts *OCSPPeerConfig, log *Log) ([]byte,
 		return nil, err
 	}
 
-	reqEnc := encodeOCSPRequest(reqDER)
-
 	if link.OCSPWebEndpoints == nil {
 		return nil, errors.New(ErrNoAvailOCSPServers)
 	}
@@ -91,6 +89,7 @@ func FetchOCSPResponse(link *ChainLink, opts *OCSPPeerConfig, log *Log) ([]byte,
 	}
 
 	var raw []byte
+	var reqEnc string
 	hc := &http.Client{
 		Timeout: timeout,
 	}
@@ -102,17 +101,19 @@ func FetchOCSPResponse(link *ChainLink, opts *OCSPPeerConfig, log *Log) ([]byte,
 		raw, err = postRequestBytes(postURL, reqDER, hc)
 		if err == nil {
 			err = isUsableOCSPResponse(raw)
-			if err == nil {
-				break
-			}
 		}
 
-		raw, err = getRequestBytes(fmt.Sprintf("%s/%s", getURL, reqEnc), hc)
-		if err == nil {
-			err = isUsableOCSPResponse(raw)
-			if err == nil {
-				break
+		if err != nil {
+			if reqEnc == "" {
+				reqEnc = encodeOCSPRequest(reqDER)
 			}
+			raw, err = getRequestBytes(fmt.Sprintf("%s/%s", getURL, reqEnc), hc)
+			if err == nil {
+				err = isUsableOCSPResponse(raw)
+			}
+		}
+		if err == nil {
+			break
 		}
 	}
 	if err != nil {
