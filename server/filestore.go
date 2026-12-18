@@ -9814,6 +9814,28 @@ func (fs *fileStore) SubjectForSeq(seq uint64) (string, error) {
 	return _EMPTY_, ErrStoreMsgNotFound
 }
 
+func (fs *fileStore) Exists(seq uint64) (bool, error) {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	if fs.isClosed() {
+		return false, ErrStoreClosed
+	}
+	if seq > fs.state.LastSeq {
+		return false, ErrStoreEOF
+	}
+	mb := fs.selectMsgBlock(seq)
+	if mb == nil {
+		return false, nil
+	}
+	// If there's a gap between blocks, selectMsgBlock returns the next block.
+	if seq < atomic.LoadUint64(&mb.first.seq) {
+		return false, nil
+	}
+	mb.mu.RLock()
+	defer mb.mu.RUnlock()
+	return !mb.dmap.Exists(seq), nil
+}
+
 // LoadMsg will lookup the message by sequence number and return it if found.
 func (fs *fileStore) LoadMsg(seq uint64, sm *StoreMsg) (*StoreMsg, error) {
 	return fs.msgForSeq(seq, sm)

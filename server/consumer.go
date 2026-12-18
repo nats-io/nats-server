@@ -6844,8 +6844,7 @@ func (o *consumer) purge(sseq uint64, slseq uint64, isWider bool) {
 		} else if isWider && store != nil {
 			// Our filtered subject, which could be all, is wider than the underlying purge.
 			// We need to check if the pending items left are still valid.
-			var smv StoreMsg
-			if _, err := store.LoadMsg(seq, &smv); err == errDeletedMsg || err == ErrStoreMsgNotFound {
+			if exists, err := store.Exists(seq); err == nil && !exists {
 				// The message is gone, so it will never be delivered again. Remove
 				// it with an explicit ack: only this sequence, never the ones below it.
 				delete(o.pending, seq)
