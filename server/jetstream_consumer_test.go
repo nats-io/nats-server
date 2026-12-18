@@ -15639,3 +15639,75 @@ func TestJetStreamConsumerRedeliveryNotHeldByAckTraffic(t *testing.T) {
 	require_LessThan(t, 10_000, float64(during)/elapsed.Seconds())
 	require_NoError(t, err)
 }
+
+func TestJetStreamConsumerRedeliveryNotHeldByDelayedNaks(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}})
+	require_NoError(t, err)
+
+	// Under 1024 pending, so checkPending never gives up on queued acks.
+	const pending = 100
+	for range pending {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	sub, err := js.PullSubscribe("foo", "CONSUMER",
+		nats.AckExplicit(), nats.AckWait(30*time.Second))
+	require_NoError(t, err)
+	msgs, err := sub.Fetch(pending, nats.MaxWait(time.Second))
+	require_NoError(t, err)
+	require_Len(t, len(msgs), pending)
+
+	// Keep NAKing the other messages with a one minute delay, a few per millisecond.
+	nc2 := natsConnect(t, s.ClientURL())
+	defer nc2.Close()
+	nak := []byte(fmt.Sprintf(`-NAK {"delay": %d}`, time.Minute))
+	var sent atomic.Int64
+	quit := make(chan struct{})
+	var wg sync.WaitGroup
+	for p := 0; p < 4; p++ {
+		wg.Add(1)
+		go func(p int) {
+			defer wg.Done()
+			for i := p; ; i += 4 {
+				select {
+				case <-quit:
+					return
+				default:
+				}
+				nc2.Publish(msgs[1+i%(pending-1)].Reply, nak)
+				sent.Add(1)
+				if i%20 >= 16 {
+					time.Sleep(time.Millisecond)
+				}
+			}
+		}(p)
+	}
+	defer func() {
+		close(quit)
+		wg.Wait()
+	}()
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		if n := sent.Load(); n < 500 {
+			return fmt.Errorf("only %d NAKs sent", n)
+		}
+		return nil
+	})
+
+	before, start := sent.Load(), time.Now()
+	require_NoError(t, msgs[0].NakWithDelay(100*time.Millisecond))
+	rmsgs, err := sub.Fetch(1, nats.MaxWait(time.Second))
+	elapsed, during := time.Since(start), sent.Load()-before
+	// The NAKs must have kept arriving more often than every 10ms.
+	require_LessThan(t, 500, float64(during)/elapsed.Seconds())
+	require_NoError(t, err)
+	require_LessThan(t, elapsed, 300*time.Millisecond)
+	meta, err := rmsgs[0].Metadata()
+	require_NoError(t, err)
+	require_Equal(t, meta.Sequence.Stream, 1)
+}

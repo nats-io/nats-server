@@ -3430,10 +3430,14 @@ func (o *consumer) processNak(sseq, dseq, dc uint64, nak []byte) {
 					p.Timestamp = time.Now().Add(-o.cfg.AckWait).Add(d).UnixNano()
 					// Update store system which will update followers as well.
 					o.updateDelivered(p.Sequence, sseq, dc, p.Timestamp)
-					if o.ptmr != nil {
-						// Want checkPending to run and figure out the next timer ttl.
-						// TODO(dlc) - We could optimize this maybe a bit more and track when we expect the timer to fire.
-						o.resetPtmr(10 * time.Millisecond)
+					// Pull the timer in to when this message is due, never push it out.
+					due := d
+					if l := len(o.cfg.BackOff); l > 0 {
+						due += o.cfg.BackOff[min(max(int(o.rdc[sseq]), 0), l-1)] - o.cfg.AckWait
+					}
+					due = max(due, 10*time.Millisecond)
+					if o.ptmr != nil && o.ptmrEnd.After(time.Now().Add(due)) {
+						o.resetPtmr(due)
 					}
 				}
 				// Nothing else for use to do now so return.
