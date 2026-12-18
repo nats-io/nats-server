@@ -15538,3 +15538,206 @@ func TestJetStreamConsumerNakPreservedAcrossUnrelatedSubjectPurge(t *testing.T) 
 	_, err = sub.Fetch(1, nats.MaxWait(200*time.Millisecond))
 	require_Error(t, err, nats.ErrTimeout)
 }
+
+func TestJetStreamConsumerRedeliveryNotHeldByAckTraffic(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}})
+	require_NoError(t, err)
+
+	// Well over 1024 pending, so checkPending gives up on queued acks.
+	const pending = 200_000
+	for i := 0; i < pending; i++ {
+		_, err = js.PublishAsync("foo", nil)
+		require_NoError(t, err)
+		if i%2000 == 1999 {
+			select {
+			case <-js.PublishAsyncComplete():
+			case <-time.After(5 * time.Second):
+				t.Fatal("Did not receive completion signal")
+			}
+		}
+	}
+
+	sub, err := js.PullSubscribe("foo", "CONSUMER",
+		nats.AckExplicit(), nats.AckWait(30*time.Second), nats.MaxAckPending(-1))
+	require_NoError(t, err)
+
+	var msgs []*nats.Msg
+	for len(msgs) < pending {
+		batch, err := sub.Fetch(min(10_000, pending-len(msgs)), nats.MaxWait(5*time.Second))
+		require_NoError(t, err)
+		msgs = append(msgs, batch...)
+	}
+	ci, err := sub.ConsumerInfo()
+	require_NoError(t, err)
+	require_Equal(t, ci.NumAckPending, pending)
+
+	nakd := msgs[0]
+	nakAndRefetch := func(maxWait time.Duration) (time.Duration, error) {
+		t.Helper()
+		start := time.Now()
+		require_NoError(t, nakd.NakWithDelay(100*time.Millisecond))
+		rmsgs, err := sub.Fetch(1, nats.MaxWait(maxWait))
+		if err != nil {
+			return time.Since(start), err
+		}
+		meta, err := rmsgs[0].Metadata()
+		require_NoError(t, err)
+		require_Equal(t, meta.Sequence.Stream, 1)
+		nakd = rmsgs[0]
+		return time.Since(start), nil
+	}
+
+	// Without other ack traffic the redelivery is prompt.
+	_, err = nakAndRefetch(2 * time.Second)
+	require_NoError(t, err)
+
+	// Keep +WPI acks arriving for the other pending messages, about 70k a second.
+	nc2 := natsConnect(t, s.ClientURL())
+	defer nc2.Close()
+	var sent atomic.Int64
+	quit := make(chan struct{})
+	var wg sync.WaitGroup
+	for p := 0; p < 8; p++ {
+		wg.Add(1)
+		go func(p int) {
+			defer wg.Done()
+			for i := p; ; i += 8 {
+				select {
+				case <-quit:
+					return
+				default:
+				}
+				nc2.Publish(msgs[1+i%(pending-1)].Reply, []byte("+WPI"))
+				sent.Add(1)
+				if i%80 >= 72 {
+					time.Sleep(time.Millisecond)
+				}
+			}
+		}(p)
+	}
+	defer func() {
+		close(quit)
+		wg.Wait()
+	}()
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		if n := sent.Load(); n < 20_000 {
+			return fmt.Errorf("only %d acks sent", n)
+		}
+		return nil
+	})
+
+	before := sent.Load()
+	elapsed, err := nakAndRefetch(3 * time.Second)
+	during := sent.Load() - before
+	// The ack traffic must have lasted the whole wait.
+	require_LessThan(t, 10_000, float64(during)/elapsed.Seconds())
+	require_NoError(t, err)
+}
+
+func TestJetStreamConsumerRedeliveryNotHeldByDelayedNaks(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}})
+	require_NoError(t, err)
+
+	// Under 1024 pending, so checkPending never gives up on queued acks.
+	const pending = 100
+	for range pending {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	sub, err := js.PullSubscribe("foo", "CONSUMER",
+		nats.AckExplicit(), nats.AckWait(30*time.Second))
+	require_NoError(t, err)
+	msgs, err := sub.Fetch(pending, nats.MaxWait(time.Second))
+	require_NoError(t, err)
+	require_Len(t, len(msgs), pending)
+
+	// Keep NAKing the other messages with a one minute delay, a few per millisecond.
+	nc2 := natsConnect(t, s.ClientURL())
+	defer nc2.Close()
+	nak := []byte(fmt.Sprintf(`-NAK {"delay": %d}`, time.Minute))
+	var sent atomic.Int64
+	quit := make(chan struct{})
+	var wg sync.WaitGroup
+	for p := 0; p < 4; p++ {
+		wg.Add(1)
+		go func(p int) {
+			defer wg.Done()
+			for i := p; ; i += 4 {
+				select {
+				case <-quit:
+					return
+				default:
+				}
+				nc2.Publish(msgs[1+i%(pending-1)].Reply, nak)
+				sent.Add(1)
+				if i%20 >= 16 {
+					time.Sleep(time.Millisecond)
+				}
+			}
+		}(p)
+	}
+	defer func() {
+		close(quit)
+		wg.Wait()
+	}()
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		if n := sent.Load(); n < 500 {
+			return fmt.Errorf("only %d NAKs sent", n)
+		}
+		return nil
+	})
+
+	before, start := sent.Load(), time.Now()
+	require_NoError(t, msgs[0].NakWithDelay(100*time.Millisecond))
+	rmsgs, err := sub.Fetch(1, nats.MaxWait(time.Second))
+	elapsed, during := time.Since(start), sent.Load()-before
+	// The NAKs must have kept arriving more often than every 10ms.
+	require_LessThan(t, 500, float64(during)/elapsed.Seconds())
+	require_NoError(t, err)
+	require_LessThan(t, elapsed, 300*time.Millisecond)
+	meta, err := rmsgs[0].Metadata()
+	require_NoError(t, err)
+	require_Equal(t, meta.Sequence.Stream, 1)
+}
+
+func TestJetStreamConsumerNakDelayWithBackOff(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}})
+	require_NoError(t, err)
+	_, err = js.Publish("foo", nil)
+	require_NoError(t, err)
+
+	sub, err := js.PullSubscribe("foo", "CONSUMER", nats.MaxDeliver(5),
+		nats.BackOff([]time.Duration{500 * time.Millisecond, 5 * time.Second}))
+	require_NoError(t, err)
+
+	// Redeliver once, so the next backoff is no longer equal to AckWait.
+	msgs, err := sub.Fetch(1, nats.MaxWait(time.Second))
+	require_NoError(t, err)
+	require_NoError(t, msgs[0].Nak())
+	msgs, err = sub.Fetch(1, nats.MaxWait(time.Second))
+	require_NoError(t, err)
+
+	start := time.Now()
+	require_NoError(t, msgs[0].NakWithDelay(100*time.Millisecond))
+	_, err = sub.Fetch(1, nats.MaxWait(time.Second))
+	require_NoError(t, err)
+	require_LessThan(t, time.Since(start), 300*time.Millisecond)
+}
