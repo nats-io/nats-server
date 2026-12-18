@@ -463,12 +463,28 @@ func (s *Server) enableJetStream(cfg JetStreamConfig) error {
 		if stat == nil || !stat.IsDir() {
 			return fmt.Errorf("storage directory is not a directory")
 		}
-		tmpfile, err := os.CreateTemp(cfg.StoreDir, "_test_")
+		// Clean up any orphaned startup probe files left behind by prior crashes.
+		if entries, err := os.ReadDir(cfg.StoreDir); err == nil {
+			for _, entry := range entries {
+				if strings.HasPrefix(entry.Name(), jsTempTestFilePrefix) && jsDirEntryIsRegularFile(cfg.StoreDir, entry) {
+					path := filepath.Join(cfg.StoreDir, entry.Name())
+					if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+						s.Warnf("Could not remove orphaned JetStream test file %q: %v", path, err)
+					}
+				}
+			}
+		}
+		tmpfile, err := os.CreateTemp(cfg.StoreDir, jsTempTestFilePrefix)
 		if err != nil {
 			return fmt.Errorf("storage directory is not writable")
 		}
-		tmpfile.Close()
-		os.Remove(tmpfile.Name())
+		tmpName := tmpfile.Name()
+		if err := tmpfile.Close(); err != nil {
+			s.Warnf("Could not close temporary JetStream test file %q: %v", tmpName, err)
+		}
+		if err := os.Remove(tmpName); err != nil && !os.IsNotExist(err) {
+			s.Warnf("Could not remove temporary JetStream test file %q: %v", tmpName, err)
+		}
 	}
 
 	if err := s.initJetStreamEncryption(); err != nil {
@@ -943,6 +959,9 @@ func (s *Server) configAllJetStreamAccounts(tq chan<- func()) error {
 	// This is important in resolver/operator models.
 	fis, _ := os.ReadDir(js.config.StoreDir)
 	for _, fi := range fis {
+		if !jsDirEntryIsDir(js.config.StoreDir, fi) {
+			continue
+		}
 		if accName := fi.Name(); accName != _EMPTY_ {
 			// Only load up ones not already loaded since they are processed above.
 			if _, ok := accounts.Load(accName); !ok {
@@ -2877,7 +2896,36 @@ const (
 	JetStreamMaxMemDefault = 1024 * 1024 * 256
 	// snapshot staging for restores.
 	snapStagingDir = ".snap-staging"
+	// prefix for temporary writability probe files created in StoreDir.
+	jsTempTestFilePrefix = "_test_"
 )
+
+// jsDirEntryIsDir reports whether entry in dir refers to a directory,
+// following symlinks and falling back to os.Stat when entry type is unknown.
+func jsDirEntryIsDir(dir string, entry os.DirEntry) bool {
+	if entry.IsDir() {
+		return true
+	}
+	if typ := entry.Type(); typ != 0 && typ&os.ModeSymlink == 0 {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(dir, entry.Name()))
+	return err == nil && info.IsDir()
+}
+
+// jsDirEntryIsRegularFile reports whether entry in dir is a regular file
+// without following symlinks, falling back to os.Lstat when entry type is unknown.
+func jsDirEntryIsRegularFile(dir string, entry os.DirEntry) bool {
+	typ := entry.Type()
+	if typ.IsRegular() {
+		return true
+	}
+	if typ != 0 {
+		return false
+	}
+	info, err := os.Lstat(filepath.Join(dir, entry.Name()))
+	return err == nil && info.Mode().IsRegular()
+}
 
 // Dynamically create a config with a tmp based directory (repeatable) and 75% of system memory.
 func (s *Server) dynJetStreamConfig(storeDir string, maxStore, maxMem int64) *JetStreamConfig {
