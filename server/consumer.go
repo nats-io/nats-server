@@ -416,6 +416,9 @@ var (
 	AckTerm = []byte("+TERM")
 )
 
+// The longest checkPending may keep giving up its walk of pending in favor of queued acks.
+const maxPendingCheckDefer = time.Second
+
 const (
 	// reasons to supply when terminating messages using limits
 	ackTermLimitsReason        = "Message deleted by stream limits"
@@ -491,6 +494,7 @@ type consumer struct {
 	pending           map[uint64]*Pending
 	ptmr              *time.Timer
 	ptmrEnd           time.Time
+	pchkDefer         int64 // When checkPending first gave up its walk since the last full one (unix nanos), or 0.
 	rdq               []uint64
 	rdqi              avl.SequenceSet
 	rdc               map[uint64]uint64
@@ -1780,6 +1784,7 @@ func (o *consumer) setLeader(isLeader bool, term uint64) error {
 	o.ackMsgs.drain()
 	// Reset amount of acks that need to be processed.
 	atomic.StoreInt64(&o.awl, 0)
+	o.pchkDefer = 0
 	// Also remove any pending replies since we should not be the one to respond at this point.
 	o.replies = nil
 
@@ -6329,11 +6334,15 @@ func (o *consumer) checkPending() {
 	}
 
 	// Since we can update timestamps, we have to review all pending.
-	// We will now bail if we see an ack pending inbound to us via o.awl.
+	// We will now bail if we see an ack pending inbound to us via o.awl,
+	// unless we have kept bailing for longer than maxPendingCheckDefer.
 	var expired []uint64
-	check := len(o.pending) > 1024
+	check := len(o.pending) > 1024 && (o.pchkDefer == 0 || now-o.pchkDefer < int64(maxPendingCheckDefer))
 	for seq, p := range o.pending {
 		if check && atomic.LoadInt64(&o.awl) > 0 {
+			if o.pchkDefer == 0 {
+				o.pchkDefer = now
+			}
 			o.resetPtmr(100 * time.Millisecond)
 			return
 		}
@@ -6383,6 +6392,7 @@ func (o *consumer) checkPending() {
 			next = deadline - elapsed
 		}
 	}
+	o.pchkDefer = 0
 
 	if len(expired) > 0 {
 		// We need to sort.
