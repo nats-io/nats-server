@@ -2268,5 +2268,25 @@
     "help": "",
     "url": "",
     "deprecates": ""
+  },
+  {
+    "constant": "JSStreamNameCaseConflictErrF",
+    "code": 400,
+    "error_code": 10229,
+    "description": "stream name {name} differs only by case from existing stream {existing} on a case-insensitive filesystem",
+    "comment": "",
+    "help": "",
+    "url": "",
+    "deprecates": ""
+  },
+  {
+    "constant": "JSConsumerNameCaseConflictErrF",
+    "code": 400,
+    "error_code": 10230,
+    "description": "consumer name {name} differs only by case from existing consumer {existing} on a case-insensitive filesystem",
+    "comment": "",
+    "help": "",
+    "url": "",
+    "deprecates": ""
   }
 ]

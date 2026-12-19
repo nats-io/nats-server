@@ -146,6 +146,10 @@ type jetStream struct {
 
 	// Atomic versions
 	disabled atomic.Bool
+	// caseInsensitiveStore is set once at startup when the JetStream store
+	// directory resolves names that differ only by case to the same file.
+	// Stream and consumer creates consult it before touching disk.
+	caseInsensitiveStore atomic.Bool
 }
 
 type remoteUsage struct {
@@ -183,6 +187,10 @@ type jsAccount struct {
 	storeDir string
 	inflight sync.Map
 	streams  map[string]*stream
+	// caseReserved tracks stream names whose file store is being created while
+	// the store is case-insensitive. Protected by mu. A concurrent create whose
+	// name differs only by case must fail before it opens that directory.
+	caseReserved map[string]struct{}
 
 	// From server
 	sendq *ipQueue[*pubMsg]
@@ -471,6 +479,16 @@ func (s *Server) enableJetStream(cfg JetStreamConfig) error {
 		os.Remove(tmpfile.Name())
 	}
 
+	// Detect case-insensitive stores (macOS, Windows, or a case-insensitive mount)
+	// before any stream can be created. A failed probe must not prevent startup;
+	// file store open still refuses to reuse a directory whose preserved name differs.
+	caseInsensitive, err := storeDirIsCaseInsensitive(cfg.StoreDir)
+	if err != nil {
+		s.Warnf("Could not determine whether JetStream store directory %q is case-insensitive: %v", cfg.StoreDir, err)
+	} else if caseInsensitive {
+		js.caseInsensitiveStore.Store(true)
+	}
+
 	if err := s.initJetStreamEncryption(); err != nil {
 		return err
 	}
@@ -500,6 +518,9 @@ func (s *Server) enableJetStream(cfg JetStreamConfig) error {
 	s.Noticef("  Max Memory:      %s", friendlyBytes(cfg.MaxMemory))
 	s.Noticef("  Max Storage:     %s", friendlyBytes(cfg.MaxStore))
 	s.Noticef("  Store Directory: \"%s\"", cfg.StoreDir)
+	if js.caseInsensitiveStore.Load() {
+		s.Noticef("  Case Sensitivity: case-insensitive store, names that differ only by case are rejected")
+	}
 	if cfg.Domain != _EMPTY_ {
 		s.Noticef("  Domain:          %s", cfg.Domain)
 	}
@@ -2969,6 +2990,217 @@ func isValidAssetName(name string) bool {
 		return false
 	}
 	return !strings.ContainsAny(name, " \t\r\n\f.*>\\/")
+}
+
+// namesDifferOnlyByCase reports whether a and b are distinct names that compare
+// equal under Unicode case folding.
+func namesDifferOnlyByCase(a, b string) bool {
+	return a != b && strings.EqualFold(a, b)
+}
+
+// flipASCIICase swaps the case of every ASCII letter. Non-letters are unchanged.
+func flipASCIICase(s string) string {
+	b := []byte(s)
+	changed := false
+	for i, c := range b {
+		switch {
+		case c >= 'a' && c <= 'z':
+			b[i] = c - ('a' - 'A')
+			changed = true
+		case c >= 'A' && c <= 'Z':
+			b[i] = c + ('a' - 'A')
+			changed = true
+		}
+	}
+	if !changed {
+		return s
+	}
+	return string(b)
+}
+
+// storeDirIsCaseInsensitive reports whether dir folds names that differ only by
+// case onto the same file. The probe file is removed before returning. An empty
+// dir reports false. Any error (including a directory that cannot be written) is
+// returned so callers can keep running without treating the store as case-insensitive.
+func storeDirIsCaseInsensitive(dir string) (bool, error) {
+	if dir == _EMPTY_ {
+		return false, nil
+	}
+	// Digits-only suffix so the flipped form cannot collide with another probe.
+	base := "NaTsCaSe" + fmt.Sprintf("%d", time.Now().UnixNano())
+	flipped := flipASCIICase(base)
+	if flipped == base {
+		return false, nil
+	}
+	path := filepath.Join(dir, base)
+	alt := filepath.Join(dir, flipped)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return false, err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(path)
+		return false, err
+	}
+	defer os.Remove(path)
+
+	orig, err := os.Stat(path)
+	if err != nil {
+		return false, err
+	}
+	other, err := os.Stat(alt)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return os.SameFile(orig, other), nil
+}
+
+// storeDirCaseConflict reports an existing directory entry whose name differs
+// from dir's base only by case, when dir itself already resolves. On a
+// case-sensitive filesystem the other name is a different directory, so Stat
+// of dir fails and this returns no conflict. Callers must do this before
+// creating or truncating files in dir.
+func storeDirCaseConflict(dir string) (string, error) {
+	if dir == _EMPTY_ || dir == "." || dir == string(os.PathSeparator) {
+		return _EMPTY_, nil
+	}
+	st, err := os.Stat(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return _EMPTY_, nil
+		}
+		return _EMPTY_, err
+	}
+	if st == nil || !st.IsDir() {
+		return _EMPTY_, nil
+	}
+	parent, base := filepath.Dir(dir), filepath.Base(dir)
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		return _EMPTY_, err
+	}
+	var folded string
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		n := e.Name()
+		if n == base {
+			return _EMPTY_, nil
+		}
+		if folded == _EMPTY_ && namesDifferOnlyByCase(n, base) {
+			folded = n
+		}
+	}
+	return folded, nil
+}
+
+// caseFoldedStreamConflictLocked returns a stream in this account whose name
+// differs from name only by case, when the store is case-insensitive.
+// jsa.mu must be held.
+func (jsa *jsAccount) caseFoldedStreamConflictLocked(name string) string {
+	if jsa == nil || name == _EMPTY_ || jsa.js == nil || !jsa.js.caseInsensitiveStore.Load() {
+		return _EMPTY_
+	}
+	for existing := range jsa.streams {
+		if namesDifferOnlyByCase(existing, name) {
+			return existing
+		}
+	}
+	for existing := range jsa.caseReserved {
+		if namesDifferOnlyByCase(existing, name) {
+			return existing
+		}
+	}
+	return _EMPTY_
+}
+
+// reserveCaseFoldedStreamLocked records name until its store create finishes.
+// jsa.mu must be held.
+func (jsa *jsAccount) reserveCaseFoldedStreamLocked(name string) {
+	if jsa.caseReserved == nil {
+		jsa.caseReserved = make(map[string]struct{})
+	}
+	jsa.caseReserved[name] = struct{}{}
+}
+
+// releaseCaseFoldedStream clears a reservation taken by reserveCaseFoldedStreamLocked.
+func (jsa *jsAccount) releaseCaseFoldedStream(name string) {
+	jsa.mu.Lock()
+	delete(jsa.caseReserved, name)
+	jsa.mu.Unlock()
+}
+
+// caseFoldedStreamConflict returns a stream whose name differs from name only
+// by case when this account's store is case-insensitive.
+func (a *Account) caseFoldedStreamConflict(name string) string {
+	if a == nil {
+		return _EMPTY_
+	}
+	a.mu.RLock()
+	jsa := a.js
+	a.mu.RUnlock()
+	if jsa == nil {
+		return _EMPTY_
+	}
+	jsa.mu.RLock()
+	defer jsa.mu.RUnlock()
+	return jsa.caseFoldedStreamConflictLocked(name)
+}
+
+// caseFoldedStreamAssignmentConflict returns an assigned or inflight stream
+// whose name differs from name only by case. js.mu must be held.
+func (js *jetStream) caseFoldedStreamAssignmentConflict(account, name string) string {
+	if js == nil || name == _EMPTY_ || !js.caseInsensitiveStore.Load() || js.cluster == nil {
+		return _EMPTY_
+	}
+	cc := js.cluster
+	if inflight := cc.inflightStreams[account]; inflight != nil {
+		for n := range inflight {
+			if namesDifferOnlyByCase(n, name) {
+				return n
+			}
+		}
+	}
+	if as := cc.streams[account]; as != nil {
+		for n := range as {
+			if namesDifferOnlyByCase(n, name) {
+				return n
+			}
+		}
+	}
+	return _EMPTY_
+}
+
+// caseFoldedConsumerAssignmentConflict returns an assigned or inflight consumer
+// on stream whose name differs from name only by case. js.mu must be held.
+func (js *jetStream) caseFoldedConsumerAssignmentConflict(account, stream, name string) string {
+	if js == nil || name == _EMPTY_ || !js.caseInsensitiveStore.Load() || js.cluster == nil {
+		return _EMPTY_
+	}
+	cc := js.cluster
+	if streams := cc.inflightConsumers[account]; streams != nil {
+		if consumers := streams[stream]; consumers != nil {
+			for n := range consumers {
+				if namesDifferOnlyByCase(n, name) {
+					return n
+				}
+			}
+		}
+	}
+	sa := js.streamAssignment(account, stream)
+	if sa == nil {
+		return _EMPTY_
+	}
+	for n := range sa.consumers {
+		if namesDifferOnlyByCase(n, name) {
+			return n
+		}
+	}
+	return _EMPTY_
 }
 
 // To throttle the out of resources errors.

@@ -14572,6 +14572,79 @@ func TestJetStreamConsumerCreateCollisionPreservesExistingConsumerStore(t *testi
 	require_NoError(t, err)
 }
 
+func TestJetStreamConsumerCaseInsensitiveNameConflict(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	s.getJetStream().caseInsensitiveStore.Store(true)
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "C1", Subjects: []string{"c1.>"}, Storage: nats.FileStorage})
+	require_NoError(t, err)
+	_, err = js.Publish("c1.hello", []byte("hello"))
+	require_NoError(t, err)
+
+	_, err = js.AddConsumer("C1", &nats.ConsumerConfig{Durable: "cons1", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+	sub, err := js.PullSubscribe("c1.>", "cons1")
+	require_NoError(t, err)
+	msgs, err := sub.Fetch(1, nats.MaxWait(time.Second))
+	require_NoError(t, err)
+	require_Len(t, len(msgs), 1)
+
+	mset, err := s.GlobalAccount().lookupStream("C1")
+	require_NoError(t, err)
+	o := mset.lookupConsumer("cons1")
+	require_NotNil(t, o)
+	cfs, ok := o.store.(*consumerFileStore)
+	require_True(t, ok)
+	metaBefore, err := os.ReadFile(filepath.Join(cfs.odir, JetStreamMetaFile))
+	require_NoError(t, err)
+	stateBefore, err := os.ReadFile(cfs.ifn)
+	require_NoError(t, err)
+
+	_, err = js.AddConsumer("C1", &nats.ConsumerConfig{Durable: "CONS1", AckPolicy: nats.AckExplicitPolicy})
+	require_Error(t, err, NewJSConsumerNameCaseConflictError("cons1", "CONS1"))
+
+	_, err = mset.addConsumerWithAction(&ConsumerConfig{Durable: "CONS1", AckPolicy: AckExplicit}, ActionUpdate, false)
+	require_Error(t, err, NewJSConsumerNameCaseConflictError("cons1", "CONS1"))
+
+	require_Equal(t, o, mset.lookupConsumer("cons1"))
+	require_True(t, mset.lookupConsumer("CONS1") == nil)
+
+	metaAfter, err := os.ReadFile(filepath.Join(cfs.odir, JetStreamMetaFile))
+	require_NoError(t, err)
+	require_True(t, bytes.Equal(metaBefore, metaAfter))
+	stateAfter, err := os.ReadFile(cfs.ifn)
+	require_NoError(t, err)
+	require_True(t, bytes.Equal(stateBefore, stateAfter))
+	require_NoError(t, msgs[0].AckSync())
+}
+
+func TestJetStreamConsumerCaseSensitiveNamesUnchanged(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	if s.getJetStream().caseInsensitiveStore.Load() {
+		t.Skip("store directory is case-insensitive")
+	}
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+	_, err := js.AddStream(&nats.StreamConfig{Name: "C1", Subjects: []string{"c1.>"}, Storage: nats.FileStorage})
+	require_NoError(t, err)
+	_, err = js.AddConsumer("C1", &nats.ConsumerConfig{Durable: "cons1", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+	_, err = js.AddConsumer("C1", &nats.ConsumerConfig{Durable: "CONS1", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+
+	mset, err := s.GlobalAccount().lookupStream("C1")
+	require_NoError(t, err)
+	require_NotNil(t, mset.lookupConsumer("cons1"))
+	require_NotNil(t, mset.lookupConsumer("CONS1"))
+	require_True(t, mset.lookupConsumer("cons1") != mset.lookupConsumer("CONS1"))
+}
+
 func TestJetStreamConsumerFailedRecoverStateDoesNotLeakInternalClients(t *testing.T) {
 	s := RunBasicJetStreamServer(t)
 	defer s.Shutdown()

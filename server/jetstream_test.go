@@ -196,6 +196,226 @@ func RunJetStreamServerOnPort(port int, sd string) *Server {
 	return RunServer(&opts)
 }
 
+func TestJetStreamStoreDirCaseSensitivity(t *testing.T) {
+	dir := t.TempDir()
+
+	ci, err := storeDirIsCaseInsensitive("")
+	require_NoError(t, err)
+	require_False(t, ci)
+
+	notDir := filepath.Join(dir, "not-a-directory")
+	require_NoError(t, os.WriteFile(notDir, []byte("x"), 0o644))
+	ci, err = storeDirIsCaseInsensitive(notDir)
+	require_Error(t, err)
+	require_False(t, ci)
+
+	parent := t.TempDir()
+	ci, err = storeDirIsCaseInsensitive(parent)
+	require_NoError(t, err)
+	entries, err := os.ReadDir(parent)
+	require_NoError(t, err)
+	require_Len(t, len(entries), 0)
+
+	probe := filepath.Join(parent, "CaseCheck")
+	require_NoError(t, os.WriteFile(probe, []byte("x"), 0o644))
+	_, statErr := os.Stat(filepath.Join(parent, "casecheck"))
+	if os.IsNotExist(statErr) {
+		require_False(t, ci)
+	} else {
+		require_NoError(t, statErr)
+		require_True(t, ci)
+	}
+	require_NoError(t, os.Remove(probe))
+
+	require_NoError(t, os.Mkdir(filepath.Join(parent, "C1"), 0o755))
+	got, err := storeDirCaseConflict(filepath.Join(parent, "c1"))
+	require_NoError(t, err)
+	if ci {
+		require_Equal(t, "C1", got)
+	} else {
+		require_Equal(t, "", got)
+	}
+	got, err = storeDirCaseConflict(filepath.Join(parent, "C1"))
+	require_NoError(t, err)
+	require_Equal(t, "", got)
+
+	require_True(t, namesDifferOnlyByCase("C1", "c1"))
+	require_True(t, namesDifferOnlyByCase("Éclair", "éclair"))
+	require_False(t, namesDifferOnlyByCase("C1", "C1"))
+	require_False(t, namesDifferOnlyByCase("C1", "C2"))
+	require_Equal(t, "nAtScAsE", flipASCIICase("NaTsCaSe"))
+
+	opts := DefaultTestOptions
+	opts.Port = -1
+	opts.JetStream = true
+	opts.StoreDir = t.TempDir()
+	s := RunServer(&opts)
+	defer s.Shutdown()
+	detected, err := storeDirIsCaseInsensitive(s.JetStreamConfig().StoreDir)
+	require_NoError(t, err)
+	require_Equal(t, detected, s.getJetStream().caseInsensitiveStore.Load())
+}
+
+func dirFileSizes(t *testing.T, dir string) map[string]int64 {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	require_NoError(t, err)
+	sizes := make(map[string]int64, len(entries))
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		info, err := e.Info()
+		require_NoError(t, err)
+		sizes[e.Name()] = info.Size()
+	}
+	return sizes
+}
+
+func TestJetStreamCaseInsensitiveStreamNameConflict(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	js := s.getJetStream()
+	require_NotNil(t, js)
+	js.caseInsensitiveStore.Store(true)
+
+	nc, njs := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := njs.AddStream(&nats.StreamConfig{Name: "C1", Subjects: []string{"c1.>"}, Storage: nats.FileStorage})
+	require_NoError(t, err)
+	_, err = njs.Publish("c1.hello", []byte("hello"))
+	require_NoError(t, err)
+
+	acc := s.GlobalAccount()
+	mset, err := acc.lookupStream("C1")
+	require_NoError(t, err)
+	require_Equal(t, uint64(1), mset.state().Msgs)
+	sm, err := mset.getMsg(1)
+	require_NoError(t, err)
+	require_Equal(t, "hello", string(sm.Data))
+
+	streamDir := filepath.Join(js.config.StoreDir, globalAccountName, streamsDir, "C1")
+	metaBefore, err := os.ReadFile(filepath.Join(streamDir, JetStreamMetaFile))
+	require_NoError(t, err)
+	require_True(t, bytes.Contains(metaBefore, []byte("C1")))
+	blkBefore := dirFileSizes(t, filepath.Join(streamDir, msgDir))
+
+	_, err = njs.AddStream(&nats.StreamConfig{Name: "c1", Subjects: []string{"other.>"}, Storage: nats.FileStorage})
+	require_Error(t, err, NewJSStreamNameCaseConflictError("C1", "c1"))
+
+	_, err = acc.addStream(&StreamConfig{Name: "c1", Subjects: []string{"other.>"}, Storage: FileStorage})
+	require_Error(t, err, NewJSStreamNameCaseConflictError("C1", "c1"))
+
+	_, err = acc.addStreamForRestore(&StreamConfig{Name: "c1", Subjects: []string{"other.>"}, Storage: FileStorage})
+	require_Error(t, err, NewJSStreamNameCaseConflictError("C1", "c1"))
+
+	_, err = njs.UpdateStream(&nats.StreamConfig{Name: "c1", Subjects: []string{"c1.>"}, Storage: nats.FileStorage})
+	require_Error(t, err, NewJSStreamNameCaseConflictError("C1", "c1"))
+
+	got, err := acc.lookupStream("C1")
+	require_NoError(t, err)
+	require_Equal(t, mset, got)
+	_, err = acc.lookupStream("c1")
+	require_Error(t, err, NewJSStreamNotFoundError())
+	require_Equal(t, uint64(1), mset.state().Msgs)
+	sm, err = mset.getMsg(1)
+	require_NoError(t, err)
+	require_Equal(t, "hello", string(sm.Data))
+
+	metaAfter, err := os.ReadFile(filepath.Join(streamDir, JetStreamMetaFile))
+	require_NoError(t, err)
+	require_True(t, bytes.Equal(metaBefore, metaAfter))
+	blkAfter := dirFileSizes(t, filepath.Join(streamDir, msgDir))
+	var sawBlk bool
+	for name, sz := range blkBefore {
+		if !strings.HasSuffix(name, blkSuffix) {
+			continue
+		}
+		sawBlk = true
+		require_Equal(t, sz, blkAfter[name])
+	}
+	require_True(t, sawBlk)
+
+	fsCase, err := storeDirIsCaseInsensitive(js.config.StoreDir)
+	require_NoError(t, err)
+	if !fsCase {
+		_, err = os.Stat(filepath.Join(js.config.StoreDir, globalAccountName, streamsDir, "c1"))
+		require_True(t, os.IsNotExist(err))
+	}
+
+	_, err = njs.AddStream(&nats.StreamConfig{Name: "Mem", Subjects: []string{"mem.>"}, Storage: nats.MemoryStorage})
+	require_NoError(t, err)
+	_, err = njs.AddStream(&nats.StreamConfig{Name: "MEM", Subjects: []string{"mem2.>"}, Storage: nats.MemoryStorage})
+	require_Error(t, err, NewJSStreamNameCaseConflictError("Mem", "MEM"))
+}
+
+func TestJetStreamCaseSensitiveStreamNamesUnchanged(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	if s.getJetStream().caseInsensitiveStore.Load() {
+		t.Skip("store directory is case-insensitive")
+	}
+
+	nc, njs := jsClientConnect(t, s)
+	defer nc.Close()
+	_, err := njs.AddStream(&nats.StreamConfig{Name: "C1", Subjects: []string{"C.>"}, Storage: nats.FileStorage})
+	require_NoError(t, err)
+	_, err = njs.AddStream(&nats.StreamConfig{Name: "c1", Subjects: []string{"c.>"}, Storage: nats.FileStorage})
+	require_NoError(t, err)
+	_, err = njs.Publish("C.hello", []byte("upper"))
+	require_NoError(t, err)
+	_, err = njs.Publish("c.hello", []byte("lower"))
+	require_NoError(t, err)
+
+	upper, err := s.GlobalAccount().lookupStream("C1")
+	require_NoError(t, err)
+	lower, err := s.GlobalAccount().lookupStream("c1")
+	require_NoError(t, err)
+	require_Equal(t, uint64(1), upper.state().Msgs)
+	require_Equal(t, uint64(1), lower.state().Msgs)
+	sm, err := upper.getMsg(1)
+	require_NoError(t, err)
+	require_Equal(t, "upper", string(sm.Data))
+	sm, err = lower.getMsg(1)
+	require_NoError(t, err)
+	require_Equal(t, "lower", string(sm.Data))
+}
+
+func TestJetStreamCaseFoldedAssignmentConflict(t *testing.T) {
+	js := &jetStream{
+		cluster: &jetStreamCluster{
+			streams: map[string]map[string]*streamAssignment{
+				"A": {
+					"C1": {
+						Config: &StreamConfig{Name: "C1"},
+						consumers: map[string]*consumerAssignment{
+							"cons1": {Name: "cons1"},
+						},
+					},
+				},
+			},
+			inflightStreams: map[string]map[string]*inflightStreamInfo{
+				"A": {"Pending": {streamAssignment: &streamAssignment{Config: &StreamConfig{Name: "Pending"}}}},
+			},
+			inflightConsumers: map[string]map[string]map[string]*inflightConsumerInfo{
+				"A": {"C1": {"inflight": {consumerAssignment: &consumerAssignment{Name: "inflight"}}}},
+			},
+		},
+	}
+	require_Equal(t, "", js.caseFoldedStreamAssignmentConflict("A", "c1"))
+	require_Equal(t, "", js.caseFoldedConsumerAssignmentConflict("A", "C1", "CONS1"))
+
+	js.caseInsensitiveStore.Store(true)
+	require_Equal(t, "C1", js.caseFoldedStreamAssignmentConflict("A", "c1"))
+	require_Equal(t, "Pending", js.caseFoldedStreamAssignmentConflict("A", "pending"))
+	require_Equal(t, "", js.caseFoldedStreamAssignmentConflict("A", "C1"))
+	require_Equal(t, "", js.caseFoldedStreamAssignmentConflict("B", "c1"))
+	require_Equal(t, "cons1", js.caseFoldedConsumerAssignmentConflict("A", "C1", "CONS1"))
+	require_Equal(t, "inflight", js.caseFoldedConsumerAssignmentConflict("A", "C1", "INFLIGHT"))
+	require_Equal(t, "", js.caseFoldedConsumerAssignmentConflict("A", "C1", "cons1"))
+}
+
 func TestJetStreamRemoteUsageUpdateLengthOverflow(t *testing.T) {
 	s := RunBasicJetStreamServer(t)
 	defer s.Shutdown()

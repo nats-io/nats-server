@@ -442,6 +442,15 @@ func newFileStoreWithCreatedAndMode(fcfg FileStoreConfig, cfg StreamConfig, crea
 	dios := fcfg.srv.diskIOSemaphore()
 	syncDirs := fcfg.SyncAlways || fcfg.SyncOnFlush
 
+	// A case-insensitive filesystem resolves "c1" to an existing "C1" directory.
+	// Opening it rewrites meta and truncates blocks whose checksum key is the
+	// stream name. Refuse before creating, writing, or deleting anything.
+	if existing, err := storeDirCaseConflict(fcfg.StoreDir); err != nil {
+		return nil, fmt.Errorf("could not check storage directory case - %v", err)
+	} else if existing != _EMPTY_ {
+		return nil, fmt.Errorf("storage directory %q conflicts with existing %q on a case-insensitive filesystem", filepath.Base(fcfg.StoreDir), existing)
+	}
+
 	// Check the directory
 	if stat, err := os.Stat(fcfg.StoreDir); os.IsNotExist(err) {
 		if err := mkdirAllWithOptionalSync(dios, fcfg.StoreDir, defaultDirPerms, syncDirs); err != nil {
@@ -13979,6 +13988,13 @@ func (fs *fileStore) ConsumerStore(name string, created time.Time, cfg *Consumer
 	}
 
 	odir := filepath.Join(fs.fcfg.StoreDir, consumerDir, name)
+	// Same case-fold collision as stream stores: CONS1 opens cons1 and then
+	// writeConsumerMeta replaces that consumer's files.
+	if existing, err := storeDirCaseConflict(odir); err != nil {
+		return nil, fmt.Errorf("could not check consumer directory case - %v", err)
+	} else if existing != _EMPTY_ {
+		return nil, fmt.Errorf("consumer directory %q conflicts with existing %q on a case-insensitive filesystem", name, existing)
+	}
 	if err := mkdirAllWithOptionalSync(fs.dios, odir, defaultDirPerms, fs.syncAlways.Load() || fs.syncOnFlush.Load()); err != nil {
 		return nil, fmt.Errorf("could not create consumer directory - %v", err)
 	}

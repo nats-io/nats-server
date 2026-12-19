@@ -1169,6 +1169,12 @@ func (mset *stream) addConsumerWithAssignmentAndMode(config *ConsumerConfig, ona
 		}
 	}
 	if action == ActionUpdate {
+		if cName != _EMPTY_ {
+			if existing := mset.caseFoldedConsumerConflictLocked(cName); existing != _EMPTY_ {
+				mset.mu.Unlock()
+				return nil, NewJSConsumerNameCaseConflictError(existing, cName)
+			}
+		}
 		mset.mu.Unlock()
 		return nil, NewJSConsumerDoesNotExistError()
 	}
@@ -1294,7 +1300,7 @@ func (mset *stream) addConsumerWithAssignmentAndMode(config *ConsumerConfig, ona
 			// Legacy ephemeral auto-generated.
 			for {
 				o.name = createConsumerName()
-				if _, ok := mset.consumers[o.name]; !ok {
+				if _, ok := mset.consumers[o.name]; !ok && mset.caseFoldedConsumerConflictLocked(o.name) == _EMPTY_ {
 					break
 				}
 			}
@@ -1337,6 +1343,15 @@ func (mset *stream) addConsumerWithAssignmentAndMode(config *ConsumerConfig, ona
 		// Release the temporary consumer we built; it was never registered.
 		_ = o.stop()
 		return eo, nil
+	}
+
+	// Reject before ConsumerStore creates or rewrites the consumer directory.
+	// A case-insensitive filesystem folds CONS1 onto cons1 and then replaces
+	// that consumer's meta and state.
+	if existing := mset.caseFoldedConsumerConflictLocked(o.name); existing != _EMPTY_ {
+		mset.mu.Unlock()
+		_ = o.stop()
+		return nil, NewJSConsumerNameCaseConflictError(existing, o.name)
 	}
 
 	// Setup our storage if not a direct consumer.
