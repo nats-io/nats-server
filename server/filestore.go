@@ -4867,16 +4867,19 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 		seqStart = 0
 	}
 
-	// Resolve the matching subjects' conservative block bounds once. Block
-	// indexes can have gaps, and first-block tracking can lag after deletions.
+	// Resolve the matching subjects' conservative block bounds once when needed.
+	// Block indexes can have gaps, and first-block tracking can lag after deletions.
+	// Forward scans start at seqStart and don't need global psim bounds, which are
+	// expensive to compute on high-cardinality streams with multiple filters.
 	blkStart, blkEnd := 0, len(fs.blks)
 	start, stop := uint32(math.MaxUint32), uint32(0)
 	var matchedMsgs, matchedSubjects, pendingSubjects uint64
 	var lbm map[string]bool
-	if lastPerSubject || fs.cfg.MaxMsgsPer == 1 {
+	perBlock := lastPerSubject || fs.cfg.MaxMsgsPer == 1
+	if perBlock {
 		lbm = make(map[string]bool)
 	}
-	if sl != nil {
+	if sl != nil && (perBlock || seqStart < (len(fs.blks)/2)) {
 		bi := fs.blks[seqStart].index
 		stree.IntersectGSL(fs.psim, sl, func(subj []byte, info *psi) bool {
 			matchedMsgs += info.total
