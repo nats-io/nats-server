@@ -222,8 +222,7 @@ type raft struct {
 	leader string // The ID of the leader
 	vote   string // Our current vote state
 
-	s  *Server    // Reference to top-level server
-	js *jetStream // JetStream, if running, to see if we are out of resources
+	s *Server // Reference to top-level server
 
 	hasleader atomic.Bool // Is there a group leader right now?
 	pleader   atomic.Bool // Has the group ever had a leader?
@@ -231,7 +230,6 @@ type raft struct {
 
 	extSt extensionState // Extension state
 
-	track   bool // Whether out of resources checking is enabled.
 	dflag   bool // Debug flag
 	managed bool // Peers managed by reconciliation loop, not automatic peer addition.
 
@@ -358,7 +356,6 @@ type RaftConfig struct {
 	Name     string
 	Store    string
 	Log      WAL
-	Track    bool
 	Managed  bool
 	Observer bool
 
@@ -517,13 +514,11 @@ func (s *Server) initRaftNode(accName string, cfg *RaftConfig, labels pprofLabel
 		wal:      cfg.Log,
 		wtype:    cfg.Log.Type(),
 		dios:     s.diskIOSemaphore(),
-		track:    cfg.Track,
 		managed:  cfg.Managed,
 		peers:    make(map[string]*lps),
 		acks:     make(map[uint64]map[string]struct{}),
 		pae:      make(map[uint64]*appendEntry),
 		s:        s,
-		js:       s.getJetStream(),
 		quit:     make(chan struct{}),
 		reqs:     newIPQueue[*voteRequest](s, qpfx+"vreq"),
 		votes:    newIPQueue[*voteResponse](s, qpfx+"vresp"),
@@ -846,15 +841,6 @@ func (n *raft) recreateInternalSubsLocked() error {
 	// Recreate any internal subscriptions for voting, append
 	// entries etc in the new account.
 	return n.createInternalSubs()
-}
-
-// outOfResources checks to see if we are out of resources.
-func (n *raft) outOfResources() bool {
-	js := n.js
-	if !n.track || js == nil {
-		return false
-	}
-	return js.limitsExceeded(n.wtype)
 }
 
 // Maps node names back to server names.
@@ -2927,10 +2913,6 @@ func (n *raft) resetElectionTimeout() {
 	n.resetElect(randElectionTimeout())
 }
 
-func (n *raft) resetElectionTimeoutWithLock() {
-	n.resetElectWithLock(randElectionTimeout())
-}
-
 // Lock should be held.
 func (n *raft) resetElect(et time.Duration) {
 	n.etlr = time.Now()
@@ -3134,10 +3116,6 @@ func (n *raft) processAppendEntries() {
 		n.debug("AppendEntry not processing inbound, closed")
 		canProcess = false
 	}
-	if n.outOfResources() {
-		n.debug("AppendEntry not processing inbound, no resources")
-		canProcess = false
-	}
 	// Always pop the entries, but check if we can process them. If we can't
 	// then the entries are effectively dropped.
 	aes := n.entry.pop()
@@ -3167,11 +3145,7 @@ func (n *raft) runAsFollower() {
 			return
 		case <-elect.C:
 			// The election timer has fired so we think it's time to call an election.
-			// If we are out of resources we just want to stay in this state for the moment.
-			if n.outOfResources() {
-				n.resetElectionTimeoutWithLock()
-				n.debug("Not switching to candidate, no resources")
-			} else if n.IsObserver() {
+			if n.IsObserver() {
 				n.resetElectWithLock(observerModeInterval)
 				n.debug("Not switching to candidate, observer only")
 			} else if n.isCatchingUp() {
