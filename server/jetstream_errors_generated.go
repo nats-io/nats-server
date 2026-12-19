@@ -236,6 +236,9 @@ const (
 	// JSConsumerMultipleFiltersNotAllowed consumer with multiple subject filters cannot use subject based API
 	JSConsumerMultipleFiltersNotAllowed ErrorIdentifier = 10137
 
+	// JSConsumerNameCaseConflictErrF consumer name {name} differs only by case from existing consumer {existing} on a case-insensitive filesystem
+	JSConsumerNameCaseConflictErrF ErrorIdentifier = 10230
+
 	// JSConsumerNameContainsPathSeparatorsErr Consumer name can not contain path separators
 	JSConsumerNameContainsPathSeparatorsErr ErrorIdentifier = 10127
 
@@ -593,6 +596,9 @@ const (
 	// JSStreamMsgDeleteFailedF Generic message deletion failure error string ({err})
 	JSStreamMsgDeleteFailedF ErrorIdentifier = 10057
 
+	// JSStreamNameCaseConflictErrF stream name {name} differs only by case from existing stream {existing} on a case-insensitive filesystem
+	JSStreamNameCaseConflictErrF ErrorIdentifier = 10229
+
 	// JSStreamNameContainsPathSeparatorsErr Stream name can not contain path separators
 	JSStreamNameContainsPathSeparatorsErr ErrorIdentifier = 10128
 
@@ -766,6 +772,7 @@ var (
 		JSConsumerMaxWaitingNegativeErr:              {Code: 400, ErrCode: 10087, Description: "consumer max waiting needs to be positive"},
 		JSConsumerMetadataLengthErrF:                 {Code: 400, ErrCode: 10135, Description: "consumer metadata exceeds maximum size of {limit}"},
 		JSConsumerMultipleFiltersNotAllowed:          {Code: 400, ErrCode: 10137, Description: "consumer with multiple subject filters cannot use subject based API"},
+		JSConsumerNameCaseConflictErrF:               {Code: 400, ErrCode: 10230, Description: "consumer name {name} differs only by case from existing consumer {existing} on a case-insensitive filesystem"},
 		JSConsumerNameContainsPathSeparatorsErr:      {Code: 400, ErrCode: 10127, Description: "Consumer name can not contain path separators"},
 		JSConsumerNameExistErr:                       {Code: 400, ErrCode: 10013, Description: "consumer name already in use"},
 		JSConsumerNameTooLongErrF:                    {Code: 400, ErrCode: 10102, Description: "consumer name is too long, maximum allowed is {max}"},
@@ -885,6 +892,7 @@ var (
 		JSStreamMoveAndScaleErr:                      {Code: 400, ErrCode: 10123, Description: "can not move and scale a stream in a single update"},
 		JSStreamMoveInProgressErr:                    {Code: 400, ErrCode: 10124, Description: "stream move already in progress"},
 		JSStreamMsgDeleteFailedF:                     {Code: 500, ErrCode: 10057, Description: "{err}"},
+		JSStreamNameCaseConflictErrF:                 {Code: 400, ErrCode: 10229, Description: "stream name {name} differs only by case from existing stream {existing} on a case-insensitive filesystem"},
 		JSStreamNameContainsPathSeparatorsErr:        {Code: 400, ErrCode: 10128, Description: "Stream name can not contain path separators"},
 		JSStreamNameExistErr:                         {Code: 400, ErrCode: 10058, Description: "stream name already in use with a different configuration"},
 		JSStreamNameExistRestoreFailedErr:            {Code: 400, ErrCode: 10130, Description: "stream name already in use, cannot restore"},
@@ -1787,6 +1795,22 @@ func NewJSConsumerMultipleFiltersNotAllowedError(opts ...ErrorOption) *ApiError 
 	}
 
 	return ApiErrors[JSConsumerMultipleFiltersNotAllowed]
+}
+
+// NewJSConsumerNameCaseConflictError creates a new JSConsumerNameCaseConflictErrF error: "consumer name {name} differs only by case from existing consumer {existing} on a case-insensitive filesystem"
+func NewJSConsumerNameCaseConflictError(existing interface{}, name interface{}, opts ...ErrorOption) *ApiError {
+	eopts := parseOpts(opts)
+	if ae, ok := eopts.err.(*ApiError); ok {
+		return ae
+	}
+
+	e := ApiErrors[JSConsumerNameCaseConflictErrF]
+	args := e.toReplacerArgs([]interface{}{"{existing}", existing, "{name}", name})
+	return &ApiError{
+		Code:        e.Code,
+		ErrCode:     e.ErrCode,
+		Description: strings.NewReplacer(args...).Replace(e.Description),
+	}
 }
 
 // NewJSConsumerNameContainsPathSeparatorsError creates a new JSConsumerNameContainsPathSeparatorsErr error: "Consumer name can not contain path separators"
@@ -3122,6 +3146,22 @@ func NewJSStreamMsgDeleteFailedError(err error, opts ...ErrorOption) *ApiError {
 
 	e := ApiErrors[JSStreamMsgDeleteFailedF]
 	args := e.toReplacerArgs([]interface{}{"{err}", err})
+	return &ApiError{
+		Code:        e.Code,
+		ErrCode:     e.ErrCode,
+		Description: strings.NewReplacer(args...).Replace(e.Description),
+	}
+}
+
+// NewJSStreamNameCaseConflictError creates a new JSStreamNameCaseConflictErrF error: "stream name {name} differs only by case from existing stream {existing} on a case-insensitive filesystem"
+func NewJSStreamNameCaseConflictError(existing interface{}, name interface{}, opts ...ErrorOption) *ApiError {
+	eopts := parseOpts(opts)
+	if ae, ok := eopts.err.(*ApiError); ok {
+		return ae
+	}
+
+	e := ApiErrors[JSStreamNameCaseConflictErrF]
+	args := e.toReplacerArgs([]interface{}{"{existing}", existing, "{name}", name})
 	return &ApiError{
 		Code:        e.Code,
 		ErrCode:     e.ErrCode,

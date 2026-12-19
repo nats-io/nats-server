@@ -442,10 +442,26 @@ func newFileStoreWithCreatedAndMode(fcfg FileStoreConfig, cfg StreamConfig, crea
 	dios := fcfg.srv.diskIOSemaphore()
 	syncDirs := fcfg.SyncAlways || fcfg.SyncOnFlush
 
+	var js *jetStream
+	if fcfg.srv != nil {
+		js = fcfg.srv.getJetStream()
+	}
+	// A case-insensitive filesystem resolves "c1" to an existing "C1" directory.
+	// Opening it rewrites meta and truncates blocks whose checksum key is the
+	// stream name. Refuse before creating, writing, or deleting anything.
+	if existing, err := storeDirCaseConflictFor(js, fcfg.StoreDir); err != nil {
+		return nil, fmt.Errorf("could not check storage directory case - %v", err)
+	} else if existing != _EMPTY_ {
+		return nil, fmt.Errorf("storage directory %q conflicts with existing %q on a case-insensitive filesystem", filepath.Base(fcfg.StoreDir), existing)
+	}
+
 	// Check the directory
 	if stat, err := os.Stat(fcfg.StoreDir); os.IsNotExist(err) {
 		if err := mkdirAllWithOptionalSync(dios, fcfg.StoreDir, defaultDirPerms, syncDirs); err != nil {
 			return nil, fmt.Errorf("could not create storage directory - %v", err)
+		}
+		if js != nil {
+			js.invalidateStoreParent(fcfg.StoreDir)
 		}
 	} else if stat == nil || !stat.IsDir() {
 		return nil, fmt.Errorf("storage directory is not a directory")
@@ -12629,7 +12645,12 @@ func (fs *fileStore) closeAllMsgBlocks(sync bool) {
 func (fs *fileStore) Delete(inline bool) error {
 	if fs.isClosed() {
 		// Always attempt to remove since we could have been closed beforehand.
-		os.RemoveAll(fs.fcfg.StoreDir)
+		// A case-folded path is left alone so this cannot delete another asset.
+		var js *jetStream
+		if fs.srv != nil {
+			js = fs.srv.getJetStream()
+		}
+		_, _ = removeJetStreamStoreDir(js, fs.fcfg.StoreDir)
 		// Since we did remove, if we did have anything remaining make sure to
 		// call into any storage updates that had been registered.
 		fs.mu.Lock()
@@ -12666,6 +12687,13 @@ func (fs *fileStore) Delete(inline bool) error {
 
 	if err := fs.stop(true, false); err != nil {
 		return err
+	}
+
+	// Renaming a case-folded path would move another asset's directory.
+	if exact, err := storeDirHasExactName(fs.fcfg.StoreDir); err != nil {
+		return err
+	} else if !exact {
+		return fmt.Errorf("refusing to delete store directory %q because its preserved name aliases another asset", fs.fcfg.StoreDir)
 	}
 
 	// Make sure we will not try to recover if killed before removal below completes.
@@ -13979,8 +14007,22 @@ func (fs *fileStore) ConsumerStore(name string, created time.Time, cfg *Consumer
 	}
 
 	odir := filepath.Join(fs.fcfg.StoreDir, consumerDir, name)
+	var js *jetStream
+	if fs.srv != nil {
+		js = fs.srv.getJetStream()
+	}
+	// Same case-fold collision as stream stores: CONS1 opens cons1 and then
+	// writeConsumerMeta replaces that consumer's files.
+	if existing, err := storeDirCaseConflictFor(js, odir); err != nil {
+		return nil, fmt.Errorf("could not check consumer directory case - %v", err)
+	} else if existing != _EMPTY_ {
+		return nil, fmt.Errorf("consumer directory %q conflicts with existing %q on a case-insensitive filesystem", name, existing)
+	}
 	if err := mkdirAllWithOptionalSync(fs.dios, odir, defaultDirPerms, fs.syncAlways.Load() || fs.syncOnFlush.Load()); err != nil {
 		return nil, fmt.Errorf("could not create consumer directory - %v", err)
+	}
+	if js != nil {
+		js.invalidateStoreParent(odir)
 	}
 	csi := &FileConsumerInfo{Name: name, Created: created, ConsumerConfig: *cfg}
 	fs.mu.RLock()
@@ -14043,7 +14085,7 @@ func (fs *fileStore) ConsumerStore(name string, created time.Time, cfg *Consumer
 	if _, err := os.Stat(meta); err != nil && os.IsNotExist(err) {
 		didCreate = true
 		if err := o.writeConsumerMeta(); err != nil {
-			_ = os.RemoveAll(odir)
+			_, _ = removeJetStreamStoreDir(js, odir)
 			return nil, err
 		}
 	}
@@ -14055,7 +14097,7 @@ func (fs *fileStore) ConsumerStore(name string, created time.Time, cfg *Consumer
 		if _, err := os.Stat(keyFile); err != nil && os.IsNotExist(err) {
 			if err := o.writeConsumerMeta(); err != nil {
 				if didCreate {
-					_ = os.RemoveAll(odir)
+					_, _ = removeJetStreamStoreDir(js, odir)
 				}
 				return nil, err
 			}
@@ -14069,7 +14111,7 @@ func (fs *fileStore) ConsumerStore(name string, created time.Time, cfg *Consumer
 					err = fs.writeFileWithOptionalSync(o.ifn, state, defaultFilePerms)
 					if err != nil {
 						if didCreate {
-							_ = os.RemoveAll(odir)
+							_, _ = removeJetStreamStoreDir(js, odir)
 						}
 						return nil, err
 					}
@@ -15091,9 +15133,22 @@ func (o *consumerFileStore) delete(streamDeleted bool) error {
 	o.mu.Unlock()
 
 	// If our stream was not deleted this will remove the directories.
+	// Skip a case-folded alias so deleting CONS1 cannot remove cons1.
 	if odir != _EMPTY_ && !streamDeleted {
+		var js *jetStream
+		if fs != nil && fs.srv != nil {
+			js = fs.srv.getJetStream()
+		}
+		if exact, err := storeDirHasExactName(odir); err != nil {
+			return err
+		} else if !exact {
+			return nil
+		}
 		if err := removeAllWithRetry(o.fs.dios, odir); err != nil {
 			return err
+		}
+		if js != nil {
+			js.invalidateStoreParent(odir)
 		}
 	}
 
