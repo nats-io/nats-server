@@ -22,7 +22,6 @@ import (
 	"maps"
 	"math"
 	"math/rand/v2"
-	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -7099,7 +7098,7 @@ func (o *consumer) stopWithFlags(dflag, sdflag, doSignal, advisory bool) error {
 		o.mu.RUnlock()
 		accDir := filepath.Join(js.config.StoreDir, a.GetName())
 		consumersDir := filepath.Join(accDir, streamsDir, stream, consumerDir)
-		os.RemoveAll(filepath.Join(consumersDir, consumer))
+		_, _ = removeJetStreamStoreDir(js, filepath.Join(consumersDir, consumer))
 	}
 
 	return err

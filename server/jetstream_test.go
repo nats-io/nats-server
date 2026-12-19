@@ -416,6 +416,125 @@ func TestJetStreamCaseFoldedAssignmentConflict(t *testing.T) {
 	require_Equal(t, "", js.caseFoldedConsumerAssignmentConflict("A", "C1", "cons1"))
 }
 
+func TestJetStreamCaseConflictDeleteDoesNotRemoveLiveStream(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	js := s.getJetStream()
+	require_NotNil(t, js)
+	js.caseInsensitiveStore.Store(true)
+
+	nc, njs := jsClientConnect(t, s)
+	defer nc.Close()
+	_, err := njs.AddStream(&nats.StreamConfig{Name: "C1", Subjects: []string{"c1.>"}, Storage: nats.FileStorage})
+	require_NoError(t, err)
+	_, err = njs.Publish("c1.hello", []byte("hello"))
+	require_NoError(t, err)
+
+	mset, err := s.GlobalAccount().lookupStream("C1")
+	require_NoError(t, err)
+	streamDir := filepath.Join(js.config.StoreDir, globalAccountName, streamsDir, "C1")
+	marker := filepath.Join(streamDir, "keep")
+	require_NoError(t, os.WriteFile(marker, []byte("live"), 0o644))
+
+	// An older or case-sensitive meta leader can assign memory stream c1, then
+	// delete that failed assignment. Cleanup must not remove file stream C1.
+	js.processClusterDeleteStream(&streamAssignment{
+		Config:  &StreamConfig{Name: "c1", Storage: MemoryStorage},
+		Client:  &ClientInfo{Account: globalAccountName},
+		Group:   &raftGroup{Name: "case-cleanup-stream"},
+		Created: time.Now().UTC(),
+	}, true, false)
+
+	got, err := os.ReadFile(marker)
+	require_NoError(t, err)
+	require_Equal(t, "live", string(got))
+	sm, err := mset.getMsg(1)
+	require_NoError(t, err)
+	require_Equal(t, "hello", string(sm.Data))
+	_, err = s.GlobalAccount().lookupStream("C1")
+	require_NoError(t, err)
+
+	_, err = njs.AddStream(&nats.StreamConfig{Name: "Gone", Subjects: []string{"gone.>"}, Storage: nats.FileStorage})
+	require_NoError(t, err)
+	require_NoError(t, njs.DeleteStream("Gone"))
+	_, err = os.Stat(filepath.Join(js.config.StoreDir, globalAccountName, streamsDir, "Gone"))
+	require_True(t, os.IsNotExist(err))
+
+	exact := filepath.Join(t.TempDir(), "Exact")
+	require_NoError(t, os.Mkdir(exact, 0o755))
+	removed, err := removeJetStreamStoreDir(js, exact)
+	require_NoError(t, err)
+	require_True(t, removed)
+	_, err = os.Stat(exact)
+	require_True(t, os.IsNotExist(err))
+}
+
+func TestJetStreamStoreDirCaseConflictExactSymlink(t *testing.T) {
+	parent := t.TempDir()
+	live := filepath.Join(parent, "C1")
+	require_NoError(t, os.Mkdir(live, 0o755))
+	require_NoError(t, os.WriteFile(filepath.Join(live, "keep"), []byte("live"), 0o644))
+	other := filepath.Join(parent, "other-store")
+	require_NoError(t, os.Mkdir(other, 0o755))
+	require_NoError(t, os.WriteFile(filepath.Join(other, "marker"), []byte("other"), 0o644))
+	link := filepath.Join(parent, "c1")
+	require_NoError(t, os.Symlink(other, link))
+
+	got, err := storeDirCaseConflict(link)
+	require_NoError(t, err)
+	require_Equal(t, "", got)
+
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	require_True(t, s.getJetStream().caseSensitivityKnown.Load())
+	got, err = storeDirCaseConflictFor(s.getJetStream(), link)
+	require_NoError(t, err)
+	require_Equal(t, "", got)
+
+	fs, err := newFileStore(FileStoreConfig{StoreDir: link, srv: s}, StreamConfig{Name: "c1", Storage: FileStorage})
+	require_NoError(t, err)
+	fs.Stop()
+
+	kept, err := os.ReadFile(filepath.Join(live, "keep"))
+	require_NoError(t, err)
+	require_Equal(t, "live", string(kept))
+	otherBytes, err := os.ReadFile(filepath.Join(other, "marker"))
+	require_NoError(t, err)
+	require_Equal(t, "other", string(otherBytes))
+}
+
+func TestJetStreamStoreDirCaseConflictReopenSkipsScan(t *testing.T) {
+	parent := t.TempDir()
+	const n = 64
+	dirs := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		dir := filepath.Join(parent, fmt.Sprintf("stream-%d", i))
+		require_NoError(t, os.Mkdir(dir, 0o755))
+		dirs = append(dirs, dir)
+	}
+
+	// A known case-sensitive store must not read the parent once per reopen.
+	sensitive := &jetStream{}
+	sensitive.caseSensitivityKnown.Store(true)
+	before := storeDirCaseConflictReadDirs.Load()
+	for _, dir := range dirs {
+		got, err := storeDirCaseConflictFor(sensitive, dir)
+		require_NoError(t, err)
+		require_Equal(t, "", got)
+	}
+	require_Equal(t, before, storeDirCaseConflictReadDirs.Load())
+
+	// Startup detection failed: one parent scan is cached, not one scan per store.
+	unknown := &jetStream{}
+	before = storeDirCaseConflictReadDirs.Load()
+	for _, dir := range dirs {
+		got, err := storeDirCaseConflictFor(unknown, dir)
+		require_NoError(t, err)
+		require_Equal(t, "", got)
+	}
+	require_Equal(t, before+1, storeDirCaseConflictReadDirs.Load())
+}
+
 func TestJetStreamRemoteUsageUpdateLengthOverflow(t *testing.T) {
 	s := RunBasicJetStreamServer(t)
 	defer s.Shutdown()

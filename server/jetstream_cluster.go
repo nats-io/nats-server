@@ -7568,7 +7568,14 @@ func (js *jetStream) processClusterDeleteStream(sa *streamAssignment, isMember, 
 	}
 	accDir := filepath.Join(js.config.StoreDir, sa.Client.serviceAccount())
 	streamDir := filepath.Join(accDir, streamsDir)
-	os.RemoveAll(filepath.Join(streamDir, sa.Config.Name))
+	// Removing "c1" on a case-insensitive store deletes the live "C1" directory.
+	// Only remove a directory whose preserved entry name is this stream.
+	streamStore := filepath.Join(streamDir, sa.Config.Name)
+	if removed, err := removeJetStreamStoreDir(js, streamStore); err != nil {
+		s.Warnf("JetStream error removing store directory %q: %v", streamStore, err)
+	} else if !removed {
+		s.Warnf("JetStream skipped removal of store directory %q because its preserved name aliases another asset", streamStore)
+	}
 
 	// no op if not empty
 	os.Remove(streamDir)
@@ -8298,7 +8305,13 @@ func (js *jetStream) processClusterDeleteConsumer(ca *consumerAssignment, wasLea
 
 	accDir := filepath.Join(js.config.StoreDir, ca.Client.serviceAccount())
 	consumersDir := filepath.Join(accDir, streamsDir, ca.Stream, consumerDir)
-	os.RemoveAll(filepath.Join(consumersDir, ca.Name))
+	// Removing "CONS1" on a case-insensitive store deletes the live "cons1" directory.
+	consumerStore := filepath.Join(consumersDir, ca.Name)
+	if removed, err := removeJetStreamStoreDir(js, consumerStore); err != nil {
+		s.Warnf("JetStream error removing consumer directory %q: %v", consumerStore, err)
+	} else if !removed {
+		s.Warnf("JetStream skipped removal of consumer directory %q because its preserved name aliases another asset", consumerStore)
+	}
 
 	if !wasLeader || ca.Reply == _EMPTY_ {
 		if !(offline && isMetaLeader) {

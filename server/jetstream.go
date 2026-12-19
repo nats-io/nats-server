@@ -150,6 +150,21 @@ type jetStream struct {
 	// directory resolves names that differ only by case to the same file.
 	// Stream and consumer creates consult it before touching disk.
 	caseInsensitiveStore atomic.Bool
+	// caseSensitivityKnown is set when the startup probe succeeds. A failed
+	// probe leaves both this and caseInsensitiveStore false.
+	caseSensitivityKnown atomic.Bool
+	// parentDirs caches a store parent listing for case-conflict checks.
+	// It is a leaf lock: never acquire another lock while holding it.
+	dirCacheOnce sync.Once
+	parentDirs   *storeParentCache
+}
+
+// storeParentCache remembers one parent's directory entries so reopening every
+// stream or consumer does not re-read that parent. Invalidated when a child is
+// created or removed.
+type storeParentCache struct {
+	mu      sync.Mutex
+	entries map[string][]os.DirEntry
 }
 
 type remoteUsage struct {
@@ -485,8 +500,11 @@ func (s *Server) enableJetStream(cfg JetStreamConfig) error {
 	caseInsensitive, err := storeDirIsCaseInsensitive(cfg.StoreDir)
 	if err != nil {
 		s.Warnf("Could not determine whether JetStream store directory %q is case-insensitive: %v", cfg.StoreDir, err)
-	} else if caseInsensitive {
-		js.caseInsensitiveStore.Store(true)
+	} else {
+		js.caseSensitivityKnown.Store(true)
+		if caseInsensitive {
+			js.caseInsensitiveStore.Store(true)
+		}
 	}
 
 	if err := s.initJetStreamEncryption(); err != nil {
@@ -3058,12 +3076,22 @@ func storeDirIsCaseInsensitive(dir string) (bool, error) {
 	return os.SameFile(orig, other), nil
 }
 
+// storeDirCaseConflictReadDirs counts parent-directory scans performed by
+// storeDirCaseConflictFor. Tests use it to prove reopen is not quadratic.
+var storeDirCaseConflictReadDirs atomic.Int64
+
 // storeDirCaseConflict reports an existing directory entry whose name differs
-// from dir's base only by case, when dir itself already resolves. On a
-// case-sensitive filesystem the other name is a different directory, so Stat
-// of dir fails and this returns no conflict. Callers must do this before
-// creating or truncating files in dir.
+// from dir's base only by case, when dir itself already resolves to that same
+// directory. On a case-sensitive filesystem a different-cased sibling is a
+// different directory, so this returns no conflict.
 func storeDirCaseConflict(dir string) (string, error) {
+	return storeDirCaseConflictFor(nil, dir)
+}
+
+// storeDirCaseConflictFor is storeDirCaseConflict with the server's startup
+// probe result. A known case-sensitive store does not scan siblings. An unknown
+// or case-insensitive store scans, reusing a cached parent listing when js is set.
+func storeDirCaseConflictFor(js *jetStream, dir string) (string, error) {
 	if dir == _EMPTY_ || dir == "." || dir == string(os.PathSeparator) {
 		return _EMPTY_, nil
 	}
@@ -3077,25 +3105,137 @@ func storeDirCaseConflict(dir string) (string, error) {
 	if st == nil || !st.IsDir() {
 		return _EMPTY_, nil
 	}
+	// The path exists as this exact name, or as a symlink with this exact name.
+	// A case-different sibling cannot be the same directory on a case-sensitive store.
+	if js != nil && js.caseSensitivityKnown.Load() && !js.caseInsensitiveStore.Load() {
+		return _EMPTY_, nil
+	}
 	parent, base := filepath.Dir(dir), filepath.Base(dir)
-	entries, err := os.ReadDir(parent)
+	entries, err := readStoreParent(js, parent)
 	if err != nil {
 		return _EMPTY_, err
 	}
 	var folded string
 	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
 		n := e.Name()
+		// An exact entry wins even when it is a symlink. DirEntry.IsDir does not
+		// follow symlinks, so filtering on IsDir first would hide this name and
+		// blame a different-cased sibling.
 		if n == base {
 			return _EMPTY_, nil
 		}
-		if folded == _EMPTY_ && namesDifferOnlyByCase(n, base) {
+		if folded != _EMPTY_ || !namesDifferOnlyByCase(n, base) {
+			continue
+		}
+		cst, err := os.Stat(filepath.Join(parent, n))
+		if err != nil || cst == nil || !cst.IsDir() {
+			continue
+		}
+		if os.SameFile(st, cst) {
 			folded = n
 		}
 	}
 	return folded, nil
+}
+
+func readStoreParent(js *jetStream, parent string) ([]os.DirEntry, error) {
+	if js == nil {
+		storeDirCaseConflictReadDirs.Add(1)
+		return os.ReadDir(parent)
+	}
+	cache := js.storeParentCache()
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if entries, ok := cache.entries[parent]; ok {
+		return entries, nil
+	}
+	storeDirCaseConflictReadDirs.Add(1)
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		return nil, err
+	}
+	cache.entries[parent] = entries
+	return entries, nil
+}
+
+func (js *jetStream) storeParentCache() *storeParentCache {
+	js.dirCacheOnce.Do(func() {
+		js.parentDirs = &storeParentCache{entries: make(map[string][]os.DirEntry)}
+	})
+	return js.parentDirs
+}
+
+// invalidateStoreParent drops a cached listing of dir's parent.
+func (js *jetStream) invalidateStoreParent(dir string) {
+	if js == nil || dir == _EMPTY_ {
+		return
+	}
+	cache := js.storeParentCache()
+	cache.mu.Lock()
+	delete(cache.entries, filepath.Dir(dir))
+	cache.mu.Unlock()
+}
+
+// storeDirHasExactName reports whether dir is absent or its directory entry uses
+// the requested base name, including an exact-name symlink. A case-folded alias
+// of another entry is not exact: removing it would delete that other asset.
+func storeDirHasExactName(dir string) (bool, error) {
+	base := filepath.Base(dir)
+	if base == _EMPTY_ || base == "." || base == string(os.PathSeparator) {
+		return false, nil
+	}
+	lst, err := os.Lstat(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return true, nil
+		}
+		return false, err
+	}
+	entries, err := os.ReadDir(filepath.Dir(dir))
+	if err != nil {
+		return false, err
+	}
+	for _, e := range entries {
+		if e.Name() == base {
+			return true, nil
+		}
+	}
+	for _, e := range entries {
+		if !namesDifferOnlyByCase(e.Name(), base) {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		if os.SameFile(lst, info) {
+			return false, nil
+		}
+	}
+	// The path resolved, but not to an entry we can prove is this name.
+	return false, nil
+}
+
+// removeJetStreamStoreDir removes dir only when its preserved entry name matches.
+// removed is false when the directory was kept because it aliases another asset.
+func removeJetStreamStoreDir(js *jetStream, dir string) (bool, error) {
+	if dir == _EMPTY_ {
+		return false, nil
+	}
+	exact, err := storeDirHasExactName(dir)
+	if err != nil {
+		return false, err
+	}
+	if !exact {
+		return false, nil
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return false, err
+	}
+	if js != nil {
+		js.invalidateStoreParent(dir)
+	}
+	return true, nil
 }
 
 // caseFoldedStreamConflictLocked returns a stream in this account whose name

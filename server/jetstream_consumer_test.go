@@ -14645,6 +14645,49 @@ func TestJetStreamConsumerCaseSensitiveNamesUnchanged(t *testing.T) {
 	require_True(t, mset.lookupConsumer("cons1") != mset.lookupConsumer("CONS1"))
 }
 
+func TestJetStreamConsumerCaseConflictDeleteDoesNotRemoveLiveConsumer(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	js := s.getJetStream()
+	require_NotNil(t, js)
+	js.caseInsensitiveStore.Store(true)
+
+	nc, njs := jsClientConnect(t, s)
+	defer nc.Close()
+	_, err := njs.AddStream(&nats.StreamConfig{Name: "C1", Subjects: []string{"c1.>"}, Storage: nats.FileStorage})
+	require_NoError(t, err)
+	_, err = njs.AddConsumer("C1", &nats.ConsumerConfig{Durable: "cons1", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+
+	mset, err := s.GlobalAccount().lookupStream("C1")
+	require_NoError(t, err)
+	o := mset.lookupConsumer("cons1")
+	require_NotNil(t, o)
+	cfs, ok := o.store.(*consumerFileStore)
+	require_True(t, ok)
+	metaBefore, err := os.ReadFile(filepath.Join(cfs.odir, JetStreamMetaFile))
+	require_NoError(t, err)
+
+	js.processClusterDeleteConsumer(&consumerAssignment{
+		Stream:  "C1",
+		Name:    "CONS1",
+		Client:  &ClientInfo{Account: globalAccountName},
+		Group:   &raftGroup{Name: "case-cleanup-consumer"},
+		Created: time.Now().UTC(),
+	}, false)
+
+	require_Equal(t, o, mset.lookupConsumer("cons1"))
+	require_True(t, mset.lookupConsumer("CONS1") == nil)
+	metaAfter, err := os.ReadFile(filepath.Join(cfs.odir, JetStreamMetaFile))
+	require_NoError(t, err)
+	require_True(t, bytes.Equal(metaBefore, metaAfter))
+
+	odir := cfs.odir
+	require_NoError(t, njs.DeleteConsumer("C1", "cons1"))
+	_, err = os.Stat(odir)
+	require_True(t, os.IsNotExist(err))
+}
+
 func TestJetStreamConsumerFailedRecoverStateDoesNotLeakInternalClients(t *testing.T) {
 	s := RunBasicJetStreamServer(t)
 	defer s.Shutdown()

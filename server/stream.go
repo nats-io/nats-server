@@ -1168,7 +1168,7 @@ func (a *Account) addStreamWithAssignmentAndMode(config *StreamConfig, fsConfig 
 		// Resources have not been reserved, and an existing directory may contain recovery data.
 		mset.stop(false, false)
 		if removeStoreDir {
-			os.RemoveAll(storeDir)
+			_, _ = removeJetStreamStoreDir(mset.js, storeDir)
 		}
 		return nil, NewJSStreamStoreFailedError(err)
 	}
@@ -9006,7 +9006,7 @@ func (mset *stream) stop(deleteFlag, advisory bool) error {
 		} else {
 			accDir := filepath.Join(js.config.StoreDir, accName)
 			streamDir := filepath.Join(accDir, streamsDir)
-			os.RemoveAll(filepath.Join(streamDir, name))
+			_, _ = removeJetStreamStoreDir(js, filepath.Join(streamDir, name))
 		}
 		// Release any resources.
 		js.releaseStreamResources(&mset.cfg)
