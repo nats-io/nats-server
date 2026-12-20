@@ -633,9 +633,9 @@ func TestSublistValidLiteralSubjects(t *testing.T) {
 	checkBool(IsValidLiteralSubject(">bar"), true, t)
 	// A literal subject still has to be a valid subject: tokens cannot
 	// contain whitespace, which the protocol uses as a separator.
-	checkBool(IsValidLiteralSubject("foo bar"), false, t)
-	checkBool(IsValidLiteralSubject("foo\tbar"), false, t)
-	checkBool(IsValidLiteralSubject("foo\nbar"), false, t)
+	require_False(t, IsValidLiteralSubject("foo bar"))
+	require_False(t, IsValidLiteralSubject("foo\tbar"))
+	require_False(t, IsValidLiteralSubject("foo\nbar"))
 }
 
 func TestSublistValidSubjects(t *testing.T) {
