@@ -2806,31 +2806,9 @@ func (ms *memStore) SyncDeleted(dbs DeleteBlocks) error {
 }
 
 func (o *consumerMemStore) Update(state *ConsumerState) error {
-	// Sanity checks.
-	if state.AckFloor.Consumer > state.Delivered.Consumer {
-		return fmt.Errorf("bad ack floor for consumer")
-	}
-	if state.AckFloor.Stream > state.Delivered.Stream {
-		return fmt.Errorf("bad ack floor for stream")
-	}
-
-	// Copy to our state.
-	var pending map[uint64]*Pending
-	var redelivered map[uint64]uint64
-	if len(state.Pending) > 0 {
-		pending = make(map[uint64]*Pending, len(state.Pending))
-		for seq, p := range state.Pending {
-			pending[seq] = &Pending{p.Sequence, p.Timestamp}
-			if seq <= state.AckFloor.Stream || seq > state.Delivered.Stream {
-				return fmt.Errorf("bad pending entry, sequence [%d] out of range", seq)
-			}
-		}
-	}
-	if len(state.Redelivered) > 0 {
-		redelivered = make(map[uint64]uint64, len(state.Redelivered))
-		for seq, dc := range state.Redelivered {
-			redelivered[seq] = dc
-		}
+	next, err := state.validatedCopy()
+	if err != nil {
+		return err
 	}
 
 	// Replace our state.
@@ -2838,54 +2816,26 @@ func (o *consumerMemStore) Update(state *ConsumerState) error {
 	defer o.mu.Unlock()
 
 	// Check to see if this is an outdated update.
-	if state.Delivered.Consumer < o.state.Delivered.Consumer || state.AckFloor.Stream < o.state.AckFloor.Stream {
+	if next.Delivered.Consumer < o.state.Delivered.Consumer || next.AckFloor.Stream < o.state.AckFloor.Stream {
 		return ErrStoreOldUpdate
 	}
 
-	o.state.Delivered = state.Delivered
-	o.state.AckFloor = state.AckFloor
-	o.state.Pending = pending
-	o.state.Redelivered = redelivered
+	o.state = next
 
 	return nil
 }
 
 func (o *consumerMemStore) ForceUpdate(state *ConsumerState) error {
-	// Sanity checks.
-	if state.AckFloor.Consumer > state.Delivered.Consumer {
-		return fmt.Errorf("bad ack floor for consumer")
-	}
-	if state.AckFloor.Stream > state.Delivered.Stream {
-		return fmt.Errorf("bad ack floor for stream")
-	}
-
-	// Copy to our state.
-	var pending map[uint64]*Pending
-	var redelivered map[uint64]uint64
-	if len(state.Pending) > 0 {
-		pending = make(map[uint64]*Pending, len(state.Pending))
-		for seq, p := range state.Pending {
-			pending[seq] = &Pending{p.Sequence, p.Timestamp}
-			if seq <= state.AckFloor.Stream || seq > state.Delivered.Stream {
-				return fmt.Errorf("bad pending entry, sequence [%d] out of range", seq)
-			}
-		}
-	}
-	if len(state.Redelivered) > 0 {
-		redelivered = make(map[uint64]uint64, len(state.Redelivered))
-		for seq, dc := range state.Redelivered {
-			redelivered[seq] = dc
-		}
+	next, err := state.validatedCopy()
+	if err != nil {
+		return err
 	}
 
 	// Replace our state.
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
-	o.state.Delivered = state.Delivered
-	o.state.AckFloor = state.AckFloor
-	o.state.Pending = pending
-	o.state.Redelivered = redelivered
+	o.state = next
 
 	return nil
 }
@@ -3144,25 +3094,7 @@ func (o *consumerMemStore) stateWithCopy(doCopy bool) (*ConsumerState, error) {
 		return nil, ErrStoreClosed
 	}
 
-	state := &ConsumerState{}
-
-	state.Delivered = o.state.Delivered
-	state.AckFloor = o.state.AckFloor
-	if len(o.state.Pending) > 0 {
-		if doCopy {
-			state.Pending = o.copyPending()
-		} else {
-			state.Pending = o.state.Pending
-		}
-	}
-	if len(o.state.Redelivered) > 0 {
-		if doCopy {
-			state.Redelivered = o.copyRedelivered()
-		} else {
-			state.Redelivered = o.state.Redelivered
-		}
-	}
-	return state, nil
+	return o.state.copy(doCopy), nil
 }
 
 // EncodedState for this consumer store.
@@ -3175,22 +3107,6 @@ func (o *consumerMemStore) EncodedState() ([]byte, error) {
 	}
 
 	return encodeConsumerState(&o.state), nil
-}
-
-func (o *consumerMemStore) copyPending() map[uint64]*Pending {
-	pending := make(map[uint64]*Pending, len(o.state.Pending))
-	for seq, p := range o.state.Pending {
-		pending[seq] = &Pending{p.Sequence, p.Timestamp}
-	}
-	return pending
-}
-
-func (o *consumerMemStore) copyRedelivered() map[uint64]uint64 {
-	redelivered := make(map[uint64]uint64, len(o.state.Redelivered))
-	for seq, dc := range o.state.Redelivered {
-		redelivered[seq] = dc
-	}
-	return redelivered
 }
 
 // Type returns the type of the underlying store.

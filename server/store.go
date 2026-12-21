@@ -479,6 +479,67 @@ type ConsumerState struct {
 	Redelivered map[uint64]uint64 `json:"redelivered,omitempty"`
 }
 
+// Hold the consumer owner's lock while using a shallow copy.
+func (s *ConsumerState) copy(deep bool) *ConsumerState {
+	state := &ConsumerState{Delivered: s.Delivered, AckFloor: s.AckFloor}
+	if len(s.Pending) > 0 {
+		if deep {
+			state.Pending = s.copyPending()
+		} else {
+			state.Pending = s.Pending
+		}
+	}
+	if len(s.Redelivered) > 0 {
+		if deep {
+			state.Redelivered = s.copyRedelivered()
+		} else {
+			state.Redelivered = s.Redelivered
+		}
+	}
+	return state
+}
+
+func (s *ConsumerState) copyPending() map[uint64]*Pending {
+	pending := make(map[uint64]*Pending, len(s.Pending))
+	for seq, p := range s.Pending {
+		pending[seq] = &Pending{p.Sequence, p.Timestamp}
+	}
+	return pending
+}
+
+func (s *ConsumerState) copyRedelivered() map[uint64]uint64 {
+	redelivered := make(map[uint64]uint64, len(s.Redelivered))
+	for seq, dc := range s.Redelivered {
+		redelivered[seq] = dc
+	}
+	return redelivered
+}
+
+// validatedCopy returns a deep copy if the ack floors and pending entries are valid.
+func (s *ConsumerState) validatedCopy() (ConsumerState, error) {
+	if s.AckFloor.Consumer > s.Delivered.Consumer {
+		return ConsumerState{}, fmt.Errorf("bad ack floor for consumer")
+	}
+	if s.AckFloor.Stream > s.Delivered.Stream {
+		return ConsumerState{}, fmt.Errorf("bad ack floor for stream")
+	}
+
+	next := ConsumerState{Delivered: s.Delivered, AckFloor: s.AckFloor}
+	if len(s.Pending) > 0 {
+		next.Pending = make(map[uint64]*Pending, len(s.Pending))
+		for seq, p := range s.Pending {
+			if seq <= s.AckFloor.Stream || seq > s.Delivered.Stream {
+				return ConsumerState{}, fmt.Errorf("bad pending entry, sequence [%d] out of range", seq)
+			}
+			next.Pending[seq] = &Pending{p.Sequence, p.Timestamp}
+		}
+	}
+	if len(s.Redelivered) > 0 {
+		next.Redelivered = s.copyRedelivered()
+	}
+	return next, nil
+}
+
 // Encode consumer state.
 func encodeConsumerState(state *ConsumerState) []byte {
 	var hdr [seqsHdrSize]byte
