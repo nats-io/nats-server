@@ -20,6 +20,7 @@ package server
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -136,7 +137,7 @@ func (mb *msgBlock) preallocOnLocked() bool {
 	if fs == nil || !(raftWALPrealloc && (fs.fcfg.Prealloc || preallocAllStores)) {
 		return false
 	}
-	return fs.prf == nil && mb.bek == nil && mb.cmp == NoCompression && fs.fcfg.Compression == NoCompression
+	return !mb.pdis && fs.prf == nil && mb.bek == nil && mb.cmp == NoCompression && fs.fcfg.Compression == NoCompression
 }
 
 // waitPreallocLocked waits for a running background zero-fill. The filler never takes the block
@@ -152,6 +153,11 @@ func (mb *msgBlock) waitPreallocLocked() {
 // zeroFill writes zeros to fd over [from, to).
 func (mb *msgBlock) zeroFill(fd *os.File, from, to int64) error {
 	for off := from; off < to; {
+		// Used to mock a failure part way through, with some zeros already written.
+		if mb.mockPreallocErr && off > from {
+			mb.mockPreallocErr = false
+			return errors.New("mock prealloc error")
+		}
 		n := int64(zeroFillStep)
 		if to-off < n {
 			n = to - off
@@ -265,4 +271,27 @@ func (mb *msgBlock) growPreallocLocked(wp int64) {
 // Lock should be held, with the background filler already waited for.
 func (mb *msgBlock) resetPreallocLocked() {
 	mb.psize.Store(0)
+}
+
+// abandonPreallocLocked gives up the zero tail of this block after it could not be extended, for
+// example because the disk is full. The failed fill may have used the space the pending record needs,
+// and the record is about to be written past psize, so psize can no longer be trusted. Cut the file
+// back to the data end wp and carry on as a plain block. If the cut fails the zero tail stays, which
+// readers and start-up already handle, and psize keeps marking that the file is longer than its data.
+// Lock should be held.
+func (mb *msgBlock) abandonPreallocLocked(wp int64) {
+	mb.waitPreallocLocked()
+	mb.pdis = true
+	size := wp
+	if fi, err := mb.mfd.Stat(); err == nil && fi.Size() > wp {
+		size = fi.Size()
+		if mb.mfd.Truncate(wp) == nil {
+			size = wp
+		}
+	}
+	if size > wp {
+		mb.psize.Store(size)
+		return
+	}
+	mb.resetPreallocLocked()
 }

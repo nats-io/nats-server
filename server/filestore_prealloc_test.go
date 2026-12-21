@@ -435,3 +435,56 @@ func TestFileStorePreallocLastChecksumKeepsDataSize(t *testing.T) {
 	}
 	lmb.rbytes = rbytes
 }
+
+func TestFileStorePreallocWriteFailureKeepsAckedData(t *testing.T) {
+	setPreallocForTest(t, true)
+	dir := t.TempDir()
+	fcfg := preallocWALConfig(dir, 4*1024*1024)
+	fs := openPreallocStore(t, fcfg)
+	storePreallocMsgs(t, fs, 1, 1)
+
+	fs.mu.RLock()
+	mb := fs.lmb
+	fs.mu.RUnlock()
+	mb.mu.Lock()
+	mb.waitPreallocLocked()
+	room := int(mb.psize.Load()) - mb.cache.wp
+	mb.mockPreallocErr = true
+	mb.mu.Unlock()
+	require_True(t, room > 0)
+
+	// A record that runs past the zero-filled space, so extending it fails part way.
+	big := []byte(strings.Repeat("b", room+1024))
+	_, _, err := fs.StoreMsg("wal.entry", nil, big, 0)
+	require_NoError(t, err)
+	_, _, err = fs.StoreMsg("wal.entry", nil, preallocPayload(3), 0)
+	require_NoError(t, err)
+
+	check := func(fs *fileStore) {
+		t.Helper()
+		var smv StoreMsg
+		require_Equal(t, fs.State().Msgs, 3)
+		sm, err := fs.LoadMsg(2, &smv)
+		require_NoError(t, err)
+		require_True(t, string(sm.msg) == string(big))
+		sm, err = fs.LoadMsg(3, &smv)
+		require_NoError(t, err)
+		require_True(t, string(sm.msg) == string(preallocPayload(3)))
+	}
+	check(fs)
+	require_NoError(t, fs.Stop())
+
+	// Recover from a copy: every acked message must come back.
+	copyDir := t.TempDir()
+	preallocCopyDir(t, dir, copyDir)
+	rfs := openPreallocStore(t, preallocWALConfig(copyDir, 4*1024*1024))
+	defer rfs.Stop()
+	check(rfs)
+
+	// And the failed zero-fill left no zero tail behind in the original.
+	files := blockFiles(t, dir)
+	require_Equal(t, len(files), 1)
+	for _, sz := range files {
+		require_Equal(t, sz[0], sz[1])
+	}
+}

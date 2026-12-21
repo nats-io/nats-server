@@ -291,6 +291,10 @@ type msgBlock struct {
 	// zero tail after the data, 0 otherwise. pgrow is non-nil while a background zero-fill runs.
 	psize atomic.Int64
 	pgrow chan struct{}
+	// pdis is set once extending the zero tail failed: this block carries on without one.
+	pdis bool
+	// Used to mock a zero-fill failure.
+	mockPreallocErr bool
 }
 
 // Write through caching layer that is also used on loading messages.
@@ -9147,7 +9151,11 @@ func (mb *msgBlock) flushPendingMsgsLocked() (*LostStreamData, error) {
 
 	// With a zero-filled tail the write below only overwrites existing, durable blocks, so a
 	// sync can use fdatasync. If the tail cannot be made ready, fall back to the plain path.
-	prealloc := mb.preallocOnLocked() && mb.ensurePreallocLocked(wp+int64(lob)) == nil
+	prealloc := mb.preallocOnLocked()
+	if prealloc && mb.ensurePreallocLocked(wp+int64(lob)) != nil {
+		mb.abandonPreallocLocked(wp)
+		prealloc = false
+	}
 
 	// Append new data to the message block file.
 	for lbb := lob; lbb > 0; lbb = len(buf) {
