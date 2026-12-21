@@ -20365,3 +20365,180 @@ func TestFileStoreWriteFullStateConcurrentWithSyncBlocks(t *testing.T) {
 	require_Equal(t, recovered.State().Msgs, 51)
 	require_NoError(t, recovered.recoverFullState())
 }
+
+func TestFileStoreIndexAtomicNoStaleResurrectionAcrossCompactPurgeAndReset(t *testing.T) {
+	sd := t.TempDir()
+	cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+	fs, err := newFileStore(FileStoreConfig{StoreDir: sd, SyncAlways: true}, cfg)
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	for i := 1; i <= 20; i++ {
+		_, _, err = fs.StoreMsg("foo", nil, []byte("payload"), 0)
+		require_NoError(t, err)
+	}
+
+	stopCh := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stopCh:
+				return
+			default:
+				_ = fs.forceWriteFullState()
+			}
+		}
+	}()
+
+	for seq := uint64(2); seq <= 15; seq++ {
+		_, err = fs.Compact(seq)
+		require_NoError(t, err)
+	}
+	_, err = fs.Purge()
+	require_NoError(t, err)
+	for i := 1; i <= 5; i++ {
+		_, _, err = fs.StoreMsg("foo", nil, []byte("post-purge"), 0)
+		require_NoError(t, err)
+	}
+	require_NoError(t, fs.Truncate(0)) // exercises reset() + wfsGen++ + index.db removal
+	close(stopCh)
+	wg.Wait()
+
+	// Simulate abrupt crash without Stop()'s final forceWriteFullState:
+	// if an index.db exists after reset() + background writer, it must reflect 0 msgs.
+	indexPath := filepath.Join(sd, msgDir, streamStreamStateFile)
+	_, statErr := os.Stat(indexPath + ".tmp")
+	require_True(t, os.IsNotExist(statErr))
+	if buf, err := os.ReadFile(indexPath); err == nil {
+		crashDir := t.TempDir()
+		require_NoError(t, os.MkdirAll(filepath.Join(crashDir, msgDir), defaultDirPerms))
+		require_NoError(t, os.WriteFile(filepath.Join(crashDir, msgDir, streamStreamStateFile), buf, defaultFilePerms))
+		recovered, err := newFileStore(FileStoreConfig{StoreDir: crashDir}, cfg)
+		require_NoError(t, err)
+		defer recovered.Stop()
+		require_Equal(t, recovered.State().Msgs, uint64(0))
+	}
+}
+
+func TestFileStoreIndexAtomicConcurrentDeleteDrainsWriter(t *testing.T) {
+	// 1. Deterministic barrier check: even a second Delete() observing isClosed()
+	// must wait for an in-flight _writeFullState (wfsmu) before removing StoreDir.
+	{
+		sd := t.TempDir()
+		cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+		fs, err := newFileStore(FileStoreConfig{StoreDir: sd, SyncAlways: true}, cfg)
+		require_NoError(t, err)
+
+		_, _, err = fs.StoreMsg("foo", nil, []byte("msg"), 0)
+		require_NoError(t, err)
+
+		fs.wfsmu.Lock()
+		unlocked := false
+		defer func() {
+			if !unlocked {
+				fs.wfsmu.Unlock()
+			}
+		}()
+
+		del1Done := make(chan error, 1)
+		go func() {
+			del1Done <- fs.Delete(true)
+		}()
+
+		// Wait until first Delete has marked the store closed and is blocked on wfsmu.
+		checkFor(t, 2*time.Second, 5*time.Millisecond, func() error {
+			if !fs.isClosed() {
+				return errors.New("not closed yet")
+			}
+			return nil
+		})
+
+		del2Done := make(chan error, 1)
+		go func() {
+			del2Done <- fs.Delete(true)
+		}()
+
+		// While wfsmu is held, neither Delete() may remove StoreDir.
+		time.Sleep(30 * time.Millisecond)
+		_, statErr := os.Stat(sd)
+		require_NoError(t, statErr)
+
+		unlocked = true
+		fs.wfsmu.Unlock()
+
+		require_NoError(t, <-del1Done)
+		_ = <-del2Done
+		_, statErr = os.Stat(sd)
+		require_True(t, os.IsNotExist(statErr))
+	}
+
+	// 2. Concurrent race stress: Delete() vs active forceWriteFullState().
+	for iter := 0; iter < 30; iter++ {
+		sd := t.TempDir()
+		cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+		fs, err := newFileStore(FileStoreConfig{StoreDir: sd, SyncAlways: true}, cfg)
+		require_NoError(t, err)
+
+		for i := 0; i < 8; i++ {
+			_, _, err = fs.StoreMsg("foo", nil, []byte("msg"), 0)
+			require_NoError(t, err)
+		}
+
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			_ = fs.forceWriteFullState()
+		}()
+		go func() {
+			defer wg.Done()
+			_ = fs.Delete(true)
+		}()
+		go func() {
+			defer wg.Done()
+			_ = fs.Delete(true)
+		}()
+		wg.Wait()
+
+		_, statErr := os.Stat(sd)
+		require_True(t, os.IsNotExist(statErr))
+	}
+}
+
+func TestFileStoreIndexAtomicDynamicSyncUpgrade(t *testing.T) {
+	sd := t.TempDir()
+	cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+	fs, err := newFileStore(FileStoreConfig{StoreDir: sd, SyncAlways: false, SyncInterval: time.Hour}, cfg)
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			_, _, _ = fs.StoreMsg("foo", nil, []byte("dyn"), 0)
+			_ = fs.forceWriteFullState()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			fs.mu.Lock()
+			fs.syncAlways.Store(i%2 == 0)
+			fs.mu.Unlock()
+			fs.syncBlocks()
+		}
+		fs.mu.Lock()
+		fs.syncAlways.Store(true)
+		fs.mu.Unlock()
+	}()
+	wg.Wait()
+
+	require_NoError(t, fs.forceWriteFullState())
+	_, err = os.Stat(filepath.Join(sd, msgDir, streamStreamStateFile+".tmp"))
+	require_True(t, os.IsNotExist(err))
+}
