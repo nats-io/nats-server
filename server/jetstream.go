@@ -2638,8 +2638,9 @@ func (js *jetStream) checkAllLimits(selected *JetStreamAccountLimits, tier strin
 // Check if a new proposed msg set while exceed our account limits.
 // Lock should be held.
 func (js *jetStream) checkLimits(selected *JetStreamAccountLimits, tier string, config *StreamConfig, checkServer bool, currentRes, maxBytesOffset int64) error {
-	// Check MaxConsumers
-	if config.MaxConsumers > 0 && selected.MaxConsumers > 0 && config.MaxConsumers > selected.MaxConsumers {
+	// Check MaxConsumers against the account's own limit, which caps all of a stream's consumers.
+	// A tier's limit only caps the consumers in that tier, so it isn't a ceiling for the stream's limit.
+	if tier == _EMPTY_ && config.MaxConsumers > 0 && selected.MaxConsumers > 0 && config.MaxConsumers > selected.MaxConsumers {
 		return NewJSMaximumConsumersLimitError()
 	}
 	// stream limit is checked separately on stream create only!

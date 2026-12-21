@@ -7137,6 +7137,36 @@ func TestJetStreamStreamFileTrackingAndLimits(t *testing.T) {
 	}
 }
 
+func TestJetStreamStreamMaxConsumersAboveTierLimit(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	// The account's own limit caps all of a stream's consumers, so a stream can't set a higher limit.
+	gacc := s.GlobalAccount()
+	require_NoError(t, gacc.UpdateJetStreamLimits(map[string]JetStreamAccountLimits{
+		_EMPTY_: {MaxMemory: -1, MaxStore: -1, MaxStreams: -1, MaxConsumers: 1},
+	}))
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, MaxConsumers: 2})
+	require_Error(t, err, NewJSMaximumConsumersLimitError())
+	_, err = js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, MaxConsumers: 1})
+	require_NoError(t, err)
+	_, err = js.UpdateStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, MaxConsumers: 2})
+	require_Error(t, err, NewJSMaximumConsumersLimitError())
+	require_NoError(t, js.DeleteStream("TEST"))
+
+	// A tier's limit only caps the consumers in that tier, so it isn't a ceiling for the stream's limit.
+	require_NoError(t, gacc.UpdateJetStreamLimits(map[string]JetStreamAccountLimits{
+		"R1": {MaxMemory: -1, MaxStore: -1, MaxStreams: -1, MaxConsumers: 1},
+	}))
+	_, err = js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, MaxConsumers: 2})
+	require_NoError(t, err)
+	_, err = js.UpdateStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, MaxConsumers: 3})
+	require_NoError(t, err)
+}
+
 func TestJetStreamTieredLimits(t *testing.T) {
 	s := RunBasicJetStreamServer(t)
 	defer s.Shutdown()
