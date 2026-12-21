@@ -2168,6 +2168,10 @@ func (o *consumer) setCreatedTime(created time.Time) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.created = created
+	// The initial info may already have been snapshotted with the old time.
+	if o.ici != nil {
+		o.ici.Created = created
+	}
 	if fs, ok := o.store.(*consumerFileStore); ok {
 		fs.setCreatedTime(created)
 	}

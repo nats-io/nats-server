@@ -30005,3 +30005,79 @@ func TestJetStreamDirectGetGenHeader(t *testing.T) {
 		require_Equal(t, string(hdr), string(orig))
 	}
 }
+
+func TestJetStreamFileConsumerCreatedTimePreservedOnCreateAfterRestart(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer func() { s.Shutdown() }()
+
+	nc, js := jsClientConnect(t, s)
+	defer func() { nc.Close() }()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Storage: nats.FileStorage})
+	require_NoError(t, err)
+
+	ci, err := js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "DUR", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+	created := ci.Created
+
+	sd := s.JetStreamConfig().StoreDir
+	nc.Close()
+	s.Shutdown()
+	time.Sleep(10 * time.Millisecond)
+
+	s = RunJetStreamServerOnPort(-1, sd)
+	nc, _ = jsClientConnect(t, s)
+
+	// Re-declaring with the same config after a restart must report the original time.
+	req, err := json.Marshal(&CreateConsumerRequest{Stream: "TEST", Config: ConsumerConfig{Durable: "DUR", AckPolicy: AckExplicit}})
+	require_NoError(t, err)
+	for range 2 {
+		msg, err := nc.Request(fmt.Sprintf(JSApiDurableCreateT, "TEST", "DUR"), req, time.Second)
+		require_NoError(t, err)
+		var resp JSApiConsumerCreateResponse
+		require_NoError(t, json.Unmarshal(msg.Data, &resp))
+		require_True(t, resp.Error == nil)
+		require_True(t, resp.Created.Equal(created))
+	}
+}
+
+func TestJetStreamFileConsumerCreatedTimePreservedOnCreateAfterV1Restore(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Storage: nats.FileStorage})
+	require_NoError(t, err)
+
+	ci, err := js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "DUR", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+	created := ci.Created
+
+	// Only v1 archives carry the created time, and the API only creates v2, so snapshot the store directly.
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	scfg := mset.config()
+	sr, err := mset.store.(*fileStore).Snapshot(5*time.Second, false, true)
+	require_NoError(t, err)
+	snapshot, err := io.ReadAll(sr.Reader)
+	require_NoError(t, err)
+
+	require_NoError(t, js.DeleteStream("TEST"))
+	time.Sleep(10 * time.Millisecond)
+	_, err = s.globalAccount().RestoreStream(&scfg, bytes.NewReader(snapshot))
+	require_NoError(t, err)
+
+	// Re-declaring with the same config after a restore must report the original time.
+	req, err := json.Marshal(&CreateConsumerRequest{Stream: "TEST", Config: ConsumerConfig{Durable: "DUR", AckPolicy: AckExplicit}})
+	require_NoError(t, err)
+	for range 2 {
+		msg, err := nc.Request(fmt.Sprintf(JSApiDurableCreateT, "TEST", "DUR"), req, time.Second)
+		require_NoError(t, err)
+		var resp JSApiConsumerCreateResponse
+		require_NoError(t, json.Unmarshal(msg.Data, &resp))
+		require_True(t, resp.Error == nil)
+		require_True(t, resp.Created.Equal(created))
+	}
+}
