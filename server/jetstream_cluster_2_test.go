@@ -2121,6 +2121,46 @@ func TestJetStreamClusterMaxConsumers(t *testing.T) {
 	}
 }
 
+func TestJetStreamClusterTieredMaxConsumersDuringInflightStreamScaleUp(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	for _, s := range c.servers {
+		require_NoError(t, s.GlobalAccount().UpdateJetStreamLimits(map[string]JetStreamAccountLimits{
+			"R1": {MaxMemory: -1, MaxStore: -1, MaxStreams: -1, MaxConsumers: -1},
+			"R3": {MaxMemory: -1, MaxStore: -1, MaxStreams: -1, MaxConsumers: 2},
+		}))
+	}
+
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	// Two consumers that follow the stream's replicas, so they're in the R1 tier while the stream is R1.
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, MaxConsumers: 10})
+	require_NoError(t, err)
+	for _, name := range []string{"A", "B"} {
+		_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: name, AckPolicy: nats.AckExplicitPolicy})
+		require_NoError(t, err)
+	}
+
+	// While scaling the stream up to R3 is proposed, those consumers move to the R3 tier, which is then full.
+	ml := c.leader()
+	mjs := ml.getJetStream()
+	mjs.mu.Lock()
+	sa := mjs.streamAssignment(globalAccountName, "TEST").clone()
+	cfg, rg := *sa.Config, *sa.Group
+	cfg.Replicas, rg.Peers = 3, nil
+	for _, s := range c.servers {
+		rg.Peers = append(rg.Peers, s.NodeName())
+	}
+	sa.Config, sa.Group = &cfg, &rg
+	mjs.cluster.trackInflightStreamProposal(globalAccountName, sa, false)
+	mjs.mu.Unlock()
+
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "C", AckPolicy: nats.AckExplicitPolicy})
+	require_Error(t, err, NewJSMaximumConsumersLimitError())
+}
+
 func TestJetStreamClusterMaxConsumersMultipleConcurrentRequests(t *testing.T) {
 	c := createJetStreamClusterExplicit(t, "JSC", 3)
 	defer c.shutdown()

@@ -1937,6 +1937,50 @@ func TestJetStreamJWTClusteredTieredR3StreamWithMixedReplicaConsumers(t *testing
 	require_Equal(t, r1.Consumers, 2)
 	require_Equal(t, r3.Streams, 1)
 	require_Equal(t, r3.Consumers, 3)
+
+	// Every server's per-tier counts must match its consumer assignments.
+	requireCountsOnAllServers := func(r1, r3 int) {
+		t.Helper()
+		checkFor(t, 5*time.Second, 100*time.Millisecond, func() error {
+			for _, s := range c.servers {
+				sjs := s.getJetStream()
+				sjs.mu.RLock()
+				sa := sjs.streamAssignment(aExpPub, "TEST")
+				var counts [StreamMaxReplicas]int
+				for _, ca := range sa.consumers {
+					if r := sa.Config.consumerTier(ca); r > 0 {
+						counts[r-1]++
+					}
+				}
+				tiers := sa.consumerTiers
+				sjs.mu.RUnlock()
+				if tiers != counts || tiers[0] != r1 || tiers[2] != r3 {
+					return fmt.Errorf("%s: counts %v, assignments %v", s.Name(), tiers, counts)
+				}
+			}
+			return nil
+		})
+	}
+	requireCountsOnAllServers(2, 3)
+
+	// Deleting and scaling consumers moves them out of and between tiers.
+	require_NoError(t, js.DeleteConsumer("TEST", "R1-1"))
+	require_NoError(t, js.DeleteConsumer("TEST", "R3-1"))
+	requireCountsOnAllServers(1, 2)
+	_, err = js.UpdateConsumer("TEST", &nats.ConsumerConfig{
+		Name:      "R1-2",
+		AckPolicy: nats.AckExplicitPolicy,
+		Replicas:  3,
+	})
+	require_NoError(t, err)
+	requireCountsOnAllServers(0, 3)
+
+	// A restarted server counts the consumers it recovers.
+	s := c.randomNonLeader()
+	s.Shutdown()
+	s = c.restartServer(s)
+	c.waitOnServerCurrent(s)
+	requireCountsOnAllServers(0, 3)
 }
 
 func TestJetStreamJWTClusteredMaxConsumersLimits(t *testing.T) {

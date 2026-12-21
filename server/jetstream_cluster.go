@@ -510,6 +510,9 @@ type streamAssignment struct {
 	resetting   bool // i.e. there was an error, and we're stopping and starting the stream
 	err         error
 	unsupported *unsupportedStreamAssignment
+	// The consumers limited by MaxConsumers per replica count, R1 at index 0.
+	// Kept up to date by setConsumer, deleteConsumer and setConsumers, which must be used to change consumers.
+	consumerTiers [StreamMaxReplicas]int
 }
 
 func (sa *streamAssignment) hasResponded() bool {
@@ -548,6 +551,7 @@ func (sa *streamAssignment) clone() *streamAssignment {
 		err:         sa.err,
 		unsupported: sa.unsupported,
 	}
+	csa.consumerTiers = sa.consumerTiers
 	csa.responded.Store(sa.responded.Load())
 	return csa
 }
@@ -559,6 +563,14 @@ func (cfg *StreamConfig) consumerTier(ca *consumerAssignment) int {
 		return 0
 	}
 	return min(max(1, ca.Config.replicas(cfg)), StreamMaxReplicas)
+}
+
+// countConsumer adds delta to the count of the consumer's tier, if the MaxConsumers limits count it.
+// Lock should be held.
+func (sa *streamAssignment) countConsumer(ca *consumerAssignment, delta int) {
+	if r := sa.Config.consumerTier(ca); r > 0 {
+		sa.consumerTiers[r-1] += delta
+	}
 }
 
 // maxConsumersLimitReached reports whether the MaxConsumers limits leave no room for another consumer with these replicas
@@ -581,9 +593,35 @@ func (js *jetStream) maxConsumersLimitReached(jsa *jsAccount, stream string, str
 
 	// Count the consumers per tier, R1 at index 0. Direct/sourcing consumers aren't limited.
 	var counts [StreamMaxReplicas]int
-	for ca := range js.consumerAssignmentsOrInflightSeq(jsa.account.Name, stream) {
+	count := func(ca *consumerAssignment, delta int) {
 		if r := strCfg.consumerTier(ca); r > 0 {
-			counts[r-1]++
+			counts[r-1] += delta
+		}
+	}
+	account := jsa.account.Name
+	sa := js.streamAssignmentUnlessDeleted(account, stream)
+	if sa != nil {
+		// The counts follow the applied stream config. A proposed config with other replicas or retention
+		// can move consumers that follow the stream to another tier, so count those by the request's config.
+		if sa.Config.Replicas == strCfg.Replicas && sa.Config.Retention == strCfg.Retention {
+			counts = sa.consumerTiers
+		} else {
+			for _, ca := range sa.consumers {
+				count(ca, 1)
+			}
+		}
+	}
+	// A consumer being proposed replaces the applied one with the same name.
+	if cc := js.cluster; cc != nil {
+		for name, i := range cc.inflightConsumers[account][stream] {
+			if sa != nil {
+				if oca := sa.consumers[name]; oca != nil {
+					count(oca, -1)
+				}
+			}
+			if !i.deleted && i.consumerAssignment != nil {
+				count(i.consumerAssignment, 1)
+			}
 		}
 	}
 	var total int
@@ -614,6 +652,39 @@ func (js *jetStream) maxConsumersLimitReached(jsa *jsAccount, stream string, str
 		}
 	}
 	return shared >= defaultMaxc
+}
+
+// setConsumer stores a consumer assignment, replacing the one with the same name.
+// Lock should be held.
+func (sa *streamAssignment) setConsumer(ca *consumerAssignment) {
+	if sa.consumers == nil {
+		sa.consumers = make(map[string]*consumerAssignment)
+	}
+	if oca := sa.consumers[ca.Name]; oca != nil {
+		sa.countConsumer(oca, -1)
+	}
+	sa.consumers[ca.Name] = ca
+	sa.countConsumer(ca, 1)
+}
+
+// deleteConsumer removes the consumer assignment with this name.
+// Lock should be held.
+func (sa *streamAssignment) deleteConsumer(name string) {
+	if oca := sa.consumers[name]; oca != nil {
+		sa.countConsumer(oca, -1)
+		delete(sa.consumers, name)
+	}
+}
+
+// setConsumers replaces all consumer assignments, such as those of the assignment this one replaces.
+// Recounts them, since this assignment's config decides the tier of consumers that follow the stream.
+// Lock should be held.
+func (sa *streamAssignment) setConsumers(consumers map[string]*consumerAssignment) {
+	sa.consumers = consumers
+	sa.consumerTiers = [StreamMaxReplicas]int{}
+	for _, ca := range consumers {
+		sa.countConsumer(ca, 1)
+	}
 }
 
 type unsupportedStreamAssignment struct {
@@ -2861,7 +2932,7 @@ func (js *jetStream) applyMetaSnapshot(buf []byte, ru *recoveryUpdates, isRecove
 		if isRecovering {
 			// Since we're recovering and storing up changes, we'll need to clear out these consumers.
 			// Some might be removed, and we'll recover those later, must not be able to remember them.
-			sa.consumers = nil
+			sa.setConsumers(nil)
 			ru.addStream(sa)
 		} else {
 			js.processStreamAssignment(sa)
@@ -2954,7 +3025,6 @@ func (js *jetStream) decodeMetaSnapshot(buf []byte) (map[string]map[string]*stre
 			return nil, err
 		}
 		if len(wsa.Consumers) > 0 {
-			sa.consumers = make(map[string]*consumerAssignment)
 			for _, wca := range wsa.Consumers {
 				if wca.Stream == _EMPTY_ {
 					wca.Stream = sa.Config.Name // Rehydrate from the stream name.
@@ -2963,7 +3033,7 @@ func (js *jetStream) decodeMetaSnapshot(buf []byte) (map[string]map[string]*stre
 				if err := decodeConsumerAssignmentConfig(ca); err != nil {
 					return nil, err
 				}
-				sa.consumers[ca.Name] = ca
+				sa.setConsumer(ca)
 			}
 		}
 		as[sa.Config.Name] = sa
@@ -3112,7 +3182,7 @@ func (js *jetStream) collectStreamAndConsumerChanges(c RaftNodeCheckpoint, strea
 		for _, ca := range cas {
 			if asa, ok := streams[ca.Client.serviceAccount()]; ok {
 				if sa, ok := asa[ca.Stream]; ok {
-					delete(sa.consumers, ca.Name)
+					sa.deleteConsumer(ca.Name)
 				}
 			}
 		}
@@ -3130,7 +3200,7 @@ func (js *jetStream) collectStreamAndConsumerChanges(c RaftNodeCheckpoint, strea
 		}
 		// Preserve consumers from the previous assignment.
 		if osa := as[sa.Config.Name]; osa != nil {
-			sa.consumers = osa.consumers
+			sa.setConsumers(osa.consumers)
 		}
 		as[sa.Config.Name] = sa
 	}
@@ -3138,10 +3208,7 @@ func (js *jetStream) collectStreamAndConsumerChanges(c RaftNodeCheckpoint, strea
 		for _, ca := range cas {
 			if asa, ok := streams[ca.Client.serviceAccount()]; ok {
 				if sa, ok := asa[ca.Stream]; ok {
-					if sa.consumers == nil {
-						sa.consumers = make(map[string]*consumerAssignment)
-					}
-					sa.consumers[ca.Name] = ca
+					sa.setConsumer(ca)
 				}
 			}
 		}
@@ -6834,7 +6901,7 @@ func (js *jetStream) processStreamAssignment(sa *streamAssignment) {
 					node.SetScaleUp(false)
 				}
 			}
-			sa.consumers = osa.consumers
+			sa.setConsumers(osa.consumers)
 			if osa.hasResponded() {
 				sa.markResponded()
 			}
@@ -6962,7 +7029,7 @@ func (js *jetStream) processUpdateStreamAssignment(sa *streamAssignment) {
 			node.SetScaleUp(false)
 		}
 	}
-	sa.consumers = osa.consumers
+	sa.setConsumers(osa.consumers)
 	sa.err = osa.err
 
 	// If we detect we are scaling down to 1, non-clustered, and we had a previous node, clear it here.
@@ -7541,7 +7608,7 @@ func (js *jetStream) processStreamRemoval(sa *streamAssignment) {
 			}
 		}
 		// Carry over the consumers only the stored assignment knows.
-		sa.consumers = osa.consumers
+		sa.setConsumers(osa.consumers)
 		// Carry over the running node, the decoded assignment doesn't have it.
 		if sa.Group != nil && osa.Group != nil {
 			sa.Group.node = osa.Group.node
@@ -7753,7 +7820,7 @@ func (js *jetStream) processConsumerAssignment(ca *consumerAssignment) {
 
 	// Place into our internal map under the stream assignment.
 	// Ok to replace an existing one, we check on process call below.
-	sa.consumers[ca.Name] = ca
+	sa.setConsumer(ca)
 	cc.removeInflightConsumerProposal(accName, stream, consumerName)
 
 	// If this consumer just finished converging and it was the last one the stream's
@@ -7879,7 +7946,7 @@ func (js *jetStream) processConsumerRemoval(ca *consumerAssignment) {
 			// Make sure this removal is for what we have, otherwise ignore.
 			if ca.Group != nil && oca.Group != nil && (ca.Group.Name == oca.Group.Name || (!ca.Created.IsZero() && ca.Created.Equal(oca.Created))) {
 				needDelete = true
-				delete(sa.consumers, ca.Name)
+				sa.deleteConsumer(ca.Name)
 				// A consumer dropped during a stream migration could be the last one
 				// the stream was waiting on, the stream monitor needs to know right away.
 				nudgeStream = sa.consumersConverged()
