@@ -261,6 +261,7 @@ type msgBlock struct {
 	hh          *highwayhash.Digest64
 	ecache      elastic.Pointer[cache]
 	cache       *cache
+	ridx        *recordIndex
 	cloads      uint64
 	cexp        time.Duration
 	fexp        time.Duration
@@ -294,6 +295,15 @@ type cache struct {
 	// When GC collects this cache due to it being a weak pointer,
 	// recycle the buf back into the block buffer pools.
 	clean runtime.Cleanup
+}
+
+// Record offsets of a block that are kept after its cache is released, for as long as
+// its fss is kept, so removing a message only needs to read that message's record.
+// Only kept for blocks that are no longer written to and are stored as is on disk.
+type recordIndex struct {
+	idx  []uint32 // Offset of each record, dbit if deleted at the time of indexing.
+	fseq uint64   // Sequence of the first record in idx.
+	end  uint32   // Length of the block at the time of indexing.
 }
 
 type msgId struct {
@@ -6486,17 +6496,32 @@ func (fs *fileStore) removeMsgFromBlock(mb *msgBlock, seq uint64, secure, viaLim
 	isLastBlock := mb == fs.lmb
 	isEmpty := mb.msgs == 1 // ... about to be zero though.
 
+	var (
+		smv        StoreMsg
+		sm         *StoreMsg
+		err        error
+		subj       string
+		ts         int64
+		lhdr, lmsg int
+		ttl        int64
+	)
+
 	// We used to not have to load in the messages except with callbacks or the filtered subject state (which is now always on).
 	// Only load from disk if the cache is not already in memory, cacheNotLoaded will also revive a weakly held cache.
-	// TODO(dlc) - Figure out a way not to have to load it in, we need subject tracking outside main data block.
+	// If we kept the record offsets of this block, and its subject state is still loaded, only read this message's record.
 	needsCleanup := mb.cache == nil
 	if mb.cacheNotLoaded() {
-		if err := mb.loadMsgsWithLock(); err != nil {
-			if needsCleanup {
-				mb.finishedWithCache()
+		if !secure && !isLastBlock && !mb.fssNotLoaded() {
+			sm = mb.readIndexedRecord(seq, &smv)
+		}
+		if sm == nil {
+			if err := mb.loadMsgsWithLock(); err != nil {
+				if needsCleanup {
+					mb.finishedWithCache()
+				}
+				mb.mu.Unlock()
+				return false, err
 			}
-			mb.mu.Unlock()
-			return false, err
 		}
 	}
 	finishedWithCache := func() {
@@ -6505,14 +6530,12 @@ func (fs *fileStore) removeMsgFromBlock(mb *msgBlock, seq uint64, secure, viaLim
 		}
 	}
 
-	var (
-		smv        StoreMsg
-		subj       string
-		ts         int64
-		lhdr, lmsg int
-		ttl        int64
-	)
-	sm, err := mb.cacheLookupNoCopy(seq, &smv)
+	if sm == nil {
+		sm, err = mb.cacheLookupNoCopy(seq, &smv)
+		if err == nil && !isLastBlock {
+			mb.keepRecordIndex()
+		}
+	}
 	if err != nil {
 		finishedWithCache()
 		mb.mu.Unlock()
@@ -7280,6 +7303,9 @@ func (mb *msgBlock) selectNextFirst() {
 	var smv StoreMsg
 	sm, _ := mb.cacheLookupNoCopy(seq, &smv)
 	if sm == nil {
+		sm = mb.readIndexedRecord(seq, &smv)
+	}
+	if sm == nil {
 		// Slow path, cache not loaded.
 		sm, _, _ = mb.fetchMsgNoCopyLocked(seq, &smv)
 		mb.finishedWithCache()
@@ -7351,6 +7377,8 @@ func (mb *msgBlock) startCacheExpireTimer() {
 func (mb *msgBlock) clearCacheAndOffset() {
 	// Reset linear scan tracker.
 	mb.llseq = 0
+	// The block may have been rewritten, so the record offsets can't be trusted anymore.
+	mb.ridx = nil
 	mb.clearCache()
 }
 
@@ -7361,6 +7389,7 @@ func (mb *msgBlock) clearCache() {
 		if mb.fss == nil || tsla > mb.fexp {
 			// Force
 			mb.fss = nil
+			mb.ridx = nil
 			mb.ctmr.Stop()
 			mb.ctmr = nil
 		} else {
@@ -8322,6 +8351,8 @@ func (mb *msgBlock) recompressOnDiskIfNeeded() error {
 
 // Lock should be held.
 func (mb *msgBlock) atomicOverwriteFile(buf []byte, allowCompress bool) error {
+	// Record offsets change once the block is rewritten or compressed.
+	mb.ridx = nil
 	if mb.mfd != nil {
 		mb.closeFDsLockedNoCheck()
 		defer mb.enableForWriting(mb.fs.fip)
@@ -9585,6 +9616,70 @@ func (mb *msgBlock) cacheLookupEx(seq uint64, sm *StoreMsg, doCopy bool) (*Store
 	}
 
 	return fsm, nil
+}
+
+// Keeps the record offsets of the loaded cache, so later removals from this block
+// don't need to load it again while its fss is kept.
+// Lock should be held.
+func (mb *msgBlock) keepRecordIndex() {
+	if mb.ridx != nil || mb.fs.prf != nil || mb.bek != nil || mb.cmp != NoCompression ||
+		mb.pendingWriteSizeLocked() > 0 || !mb.cacheAlreadyLoaded() {
+		return
+	}
+	idx := make([]uint32, len(mb.cache.idx))
+	for i, bi := range mb.cache.idx {
+		idx[i] = bi &^ cbit
+	}
+	mb.ridx = &recordIndex{idx: idx, fseq: mb.cache.fseq, end: uint32(len(mb.cache.buf))}
+}
+
+// Reads a single message from disk using the kept record offsets, without loading the block.
+// Returns nil if that's not possible, in which case the caller should load the block.
+// The returned message references a newly allocated buffer, not the block cache.
+// Lock should be held.
+func (mb *msgBlock) readIndexedRecord(seq uint64, sm *StoreMsg) *StoreMsg {
+	ri := mb.ridx
+	if ri == nil || seq < ri.fseq || seq-ri.fseq >= uint64(len(ri.idx)) || mb.dmap.Exists(seq) {
+		return nil
+	}
+	slot := int(seq - ri.fseq)
+	start, end := ri.idx[slot], ri.end
+	if start == dbit {
+		return nil
+	}
+	for _, next := range ri.idx[slot+1:] {
+		if next != dbit {
+			end = next
+			break
+		}
+	}
+	if end <= start || end-start < emptyRecordLen || end-start > rlBadThresh {
+		mb.ridx = nil
+		return nil
+	}
+
+	f := mb.mfd
+	if f == nil {
+		var err error
+		if f, err = mb.openBlock(); err != nil {
+			return nil
+		}
+		defer f.Close()
+	}
+	buf := make([]byte, end-start)
+	mb.fs.dios.acquire()
+	_, err := f.ReadAt(buf, int64(start))
+	mb.fs.dios.release()
+	if err != nil {
+		return nil
+	}
+	// Always verify the checksum, and that the record is the one we expect.
+	fsm, err := mb.msgFromBufNoCopy(buf, sm, mb.hh)
+	if err != nil || fsm == nil || fsm.seq != seq {
+		mb.ridx = nil
+		return nil
+	}
+	return fsm
 }
 
 // Used when we are checking if discarding a message due to max msgs per subject will give us

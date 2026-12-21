@@ -1479,6 +1479,242 @@ func TestFileStoreRemoveOutOfOrderRecovery(t *testing.T) {
 	})
 }
 
+// Removing messages from a block whose cache was released should only read the
+// removed messages from disk, not load the whole block again.
+func TestFileStoreRemoveMsgFromColdBlockWithoutLoad(t *testing.T) {
+	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+		fcfg.BlockSize = 4096
+		cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo.*"}, Storage: FileStorage}
+		created := time.Now()
+		fs, err := newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		msg := bytes.Repeat([]byte("Z"), 100)
+		for i := 0; fs.numMsgBlocks() < 4; i++ {
+			_, _, err = fs.StoreMsg(fmt.Sprintf("foo.%d", i%3), nil, msg, 0)
+			require_NoError(t, err)
+		}
+		require_NoError(t, fs.FlushAllPending())
+
+		fs.mu.RLock()
+		mb := fs.blks[1]
+		fs.mu.RUnlock()
+		mb.mu.RLock()
+		first, last := mb.first.seq, mb.last.seq
+		mb.mu.RUnlock()
+		require_True(t, last-first > 6)
+
+		state := fs.State()
+		totals := fs.SubjectsTotals(">")
+		stored := make(map[uint64]*StoreMsg)
+		for seq := first; seq <= last; seq++ {
+			sm, err := fs.LoadMsg(seq, nil)
+			require_NoError(t, err)
+			stored[seq] = sm
+		}
+		remove := func(seq uint64) {
+			t.Helper()
+			sm := stored[seq]
+			mb.tryForceExpireCache()
+			removed, err := fs.RemoveMsg(seq)
+			require_NoError(t, err)
+			require_True(t, removed)
+			state.Msgs--
+			state.Bytes -= fileStoreMsgSize(sm.subj, sm.hdr, sm.msg)
+			state.NumDeleted++
+			totals[sm.subj]--
+		}
+
+		// The first remove loads the block once.
+		remove(first + 3)
+		mb.mu.Lock()
+		loads := mb.cloads
+		mb.mu.Unlock()
+
+		// The first, an interior and the last message of the block.
+		remove(first)
+		remove(first + 5)
+		remove(last)
+		mb.tryForceExpireCache()
+		removed, err := fs.RemoveMsg(first + 5)
+		require_NoError(t, err)
+		require_False(t, removed)
+
+		mb.mu.Lock()
+		cloads, fseq, fts := mb.cloads, mb.first.seq, mb.first.ts
+		mb.mu.Unlock()
+		if fcfg.Cipher == NoCipher && fcfg.Compression == NoCompression {
+			require_Equal(t, cloads, loads)
+		}
+		require_Equal(t, fseq, first+1)
+
+		sm, err := fs.LoadMsg(first+1, nil)
+		require_NoError(t, err)
+		require_Equal(t, fts, sm.ts)
+		for seq := first; seq <= last; seq++ {
+			sm, err := fs.LoadMsg(seq, nil)
+			switch seq {
+			case first, first + 3, first + 5, last:
+				require_Error(t, err, ErrStoreMsgNotFound, errDeletedMsg)
+			default:
+				require_NoError(t, err)
+				require_True(t, bytes.Equal(sm.msg, msg))
+			}
+		}
+
+		check := func() {
+			t.Helper()
+			got := fs.State()
+			require_Equal(t, got.Msgs, state.Msgs)
+			require_Equal(t, got.Bytes, state.Bytes)
+			require_Equal(t, got.FirstSeq, state.FirstSeq)
+			require_Equal(t, got.LastSeq, state.LastSeq)
+			require_Equal(t, got.NumDeleted, state.NumDeleted)
+			require_True(t, reflect.DeepEqual(fs.SubjectsTotals(">"), totals))
+		}
+		check()
+
+		// Make sure we recover the same state.
+		fs.Stop()
+		fs, err = newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer fs.Stop()
+		check()
+	})
+}
+
+func TestFileStoreRemoveMsgFromColdBlockWithTTL(t *testing.T) {
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 4096},
+		StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage, AllowMsgTTL: true})
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	hdr := genHeader(nil, JSMessageTTL, "1h")
+	msg := bytes.Repeat([]byte("Z"), 100)
+	for fs.numMsgBlocks() < 3 {
+		_, _, err = fs.StoreMsg("foo", hdr, msg, 3600)
+		require_NoError(t, err)
+	}
+	require_NoError(t, fs.FlushAllPending())
+
+	fs.mu.RLock()
+	mb := fs.blks[0]
+	ttls := fs.ttls.Count()
+	fs.mu.RUnlock()
+
+	mb.mu.RLock()
+	first := mb.first.seq
+	mb.mu.RUnlock()
+
+	remove := func(seq uint64) {
+		t.Helper()
+		mb.tryForceExpireCache()
+		removed, err := fs.RemoveMsg(seq)
+		require_NoError(t, err)
+		require_True(t, removed)
+	}
+	remove(first + 2)
+	mb.mu.RLock()
+	loads := mb.cloads
+	mb.mu.RUnlock()
+	remove(first + 4)
+	remove(first + 6)
+
+	mb.mu.RLock()
+	cloads := mb.cloads
+	mb.mu.RUnlock()
+	require_Equal(t, cloads, loads)
+
+	fs.mu.RLock()
+	count := fs.ttls.Count()
+	fs.mu.RUnlock()
+	require_Equal(t, count, ttls-3)
+}
+
+// The kept record offsets must not be trusted once the block was rewritten,
+// and a record that doesn't match must fall back to loading the block.
+func TestFileStoreRemoveMsgFromColdBlockStaleOffsets(t *testing.T) {
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 4096},
+		StreamConfig{Name: "zzz", Subjects: []string{"foo.*"}, Storage: FileStorage})
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	for i := 0; fs.numMsgBlocks() < 3; i++ {
+		_, _, err = fs.StoreMsg(fmt.Sprintf("foo.%d", i), nil, bytes.Repeat([]byte{byte(i)}, 100), 0)
+		require_NoError(t, err)
+	}
+	require_NoError(t, fs.FlushAllPending())
+
+	fs.mu.RLock()
+	mb := fs.blks[0]
+	fs.mu.RUnlock()
+	mb.mu.RLock()
+	first, last := mb.first.seq, mb.last.seq
+	mb.mu.RUnlock()
+
+	remove := func(seq uint64) {
+		t.Helper()
+		mb.tryForceExpireCache()
+		removed, err := fs.RemoveMsg(seq)
+		require_NoError(t, err)
+		require_True(t, removed)
+	}
+	loads := func() uint64 {
+		mb.mu.RLock()
+		defer mb.mu.RUnlock()
+		return mb.cloads
+	}
+
+	remove(first + 2)
+	remove(first + 4)
+
+	// Compacting rewrites the block, so the offsets are dropped.
+	mb.mu.Lock()
+	kept := mb.ridx != nil
+	err = mb.compact()
+	dropped := mb.ridx == nil
+	mb.mu.Unlock()
+	require_True(t, kept)
+	require_NoError(t, err)
+	require_True(t, dropped)
+
+	n := loads()
+	remove(first + 6)
+	require_Equal(t, loads(), n+1)
+	remove(first + 8)
+	require_Equal(t, loads(), n+1)
+
+	// An offset pointing at another record is detected and the block is loaded instead.
+	mb.mu.Lock()
+	ri := mb.ridx
+	if ri != nil {
+		slot := int(first + 10 - ri.fseq)
+		ri.idx[slot] = ri.idx[slot-1]
+	}
+	mb.mu.Unlock()
+	require_True(t, ri != nil)
+	remove(first + 10)
+	require_Equal(t, loads(), n+2)
+
+	for seq := first; seq <= last; seq++ {
+		sm, err := fs.LoadMsg(seq, nil)
+		switch seq {
+		case first + 2, first + 4, first + 6, first + 8, first + 10:
+			require_Error(t, err, ErrStoreMsgNotFound, errDeletedMsg)
+		default:
+			require_NoError(t, err)
+			i := int(seq - 1)
+			require_Equal(t, sm.subj, fmt.Sprintf("foo.%d", i))
+			require_True(t, bytes.Equal(sm.msg, bytes.Repeat([]byte{byte(i)}, 100)))
+		}
+	}
+	state := fs.State()
+	require_Equal(t, state.Msgs, state.LastSeq-5)
+}
+
 func TestFileStoreRecoveryErrorDoesNotPanic(t *testing.T) {
 	for _, test := range []struct {
 		name     string
@@ -10848,6 +11084,59 @@ func Benchmark_FileStoreLoadBlockWithHeaders(b *testing.B) {
 				if err := mb.loadMsgsWithLock(); err != nil {
 					b.Fatal(err)
 				}
+			}
+		})
+	}
+}
+
+// Removes messages in random order from blocks whose cache was released,
+// which is what interior removals from a stream much larger than memory look like.
+func Benchmark_FileStoreRemoveMsgFromColdBlock(b *testing.B) {
+	for _, msgSize := range []int{256, 4096, 16384} {
+		b.Run(fmt.Sprintf("MsgSize-%d", msgSize), func(b *testing.B) {
+			fs, err := newFileStore(
+				FileStoreConfig{StoreDir: b.TempDir(), BlockSize: defaultLargeBlockSize},
+				StreamConfig{Name: "zzz", Storage: FileStorage, Subjects: []string{"foo.*"}})
+			require_NoError(b, err)
+			defer fs.Stop()
+
+			msg := make([]byte, msgSize)
+			var seqs []uint64
+			fill := func() {
+				_, err := fs.Purge()
+				require_NoError(b, err)
+				for i := 0; fs.numMsgBlocks() <= 8; i++ {
+					_, _, err := fs.StoreMsg(fmt.Sprintf("foo.%d", i%8), nil, msg, 0)
+					require_NoError(b, err)
+				}
+				require_NoError(b, fs.FlushAllPending())
+				fs.mu.RLock()
+				first, last := fs.state.FirstSeq, fs.lmb.first.seq
+				fs.mu.RUnlock()
+				seqs = seqs[:0]
+				for seq := first; seq < last; seq++ {
+					seqs = append(seqs, seq)
+				}
+				rand.Shuffle(len(seqs), func(i, j int) { seqs[i], seqs[j] = seqs[j], seqs[i] })
+			}
+
+			b.ReportAllocs()
+			for b.Loop() {
+				b.StopTimer()
+				if len(seqs) == 0 {
+					fill()
+				}
+				seq := seqs[len(seqs)-1]
+				seqs = seqs[:len(seqs)-1]
+				fs.mu.RLock()
+				mb := fs.selectMsgBlock(seq)
+				fs.mu.RUnlock()
+				mb.tryForceExpireCache()
+				b.StartTimer()
+
+				removed, err := fs.RemoveMsg(seq)
+				require_NoError(b, err)
+				require_True(b, removed)
 			}
 		})
 	}
