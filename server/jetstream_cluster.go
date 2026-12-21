@@ -552,6 +552,70 @@ func (sa *streamAssignment) clone() *streamAssignment {
 	return csa
 }
 
+// consumerTier returns the replica count a consumer of this stream counts toward for the MaxConsumers limits,
+// from 1 to StreamMaxReplicas, or 0 if they don't count it. Consumers without their own replica count follow the stream's.
+func (cfg *StreamConfig) consumerTier(ca *consumerAssignment) int {
+	if cfg == nil || ca.unsupported != nil || ca.Config == nil || ca.Config.Direct || ca.Config.Sourcing {
+		return 0
+	}
+	return min(max(1, ca.Config.replicas(cfg)), StreamMaxReplicas)
+}
+
+// maxConsumersLimitReached reports whether the MaxConsumers limits leave no room for another consumer with these replicas
+// on a stream, counting the consumer assignments being proposed, by the stream config of the request.
+// The stream's limit caps every consumer of the stream, and so does the account's own limit, which replaces the
+// server default. In an account with tiered limits a tier's own limit caps that tier's consumers, and without a stream
+// limit the tiers without their own limit share the default. An unlimited (-1) limit counts as not set, since that is
+// also the default for accounts, so the default can't be opted out of per stream or account.
+// Lock should be held.
+func (js *jetStream) maxConsumersLimitReached(jsa *jsAccount, stream string, strCfg *StreamConfig, replicas int) bool {
+	var tierMaxc [StreamMaxReplicas]int
+	var hasTier [StreamMaxReplicas]bool
+	jsa.usageMu.RLock()
+	limits, ok := jsa.limits[_EMPTY_]
+	for i := range tierMaxc {
+		tierLimits, has := jsa.limits[tierName(i+1)]
+		tierMaxc[i], hasTier[i] = tierLimits.MaxConsumers, has
+	}
+	jsa.usageMu.RUnlock()
+
+	// Count the consumers per tier, R1 at index 0. Direct/sourcing consumers aren't limited.
+	var counts [StreamMaxReplicas]int
+	for ca := range js.consumerAssignmentsOrInflightSeq(jsa.account.Name, stream) {
+		if r := strCfg.consumerTier(ca); r > 0 {
+			counts[r-1]++
+		}
+	}
+	var total int
+	for _, n := range counts {
+		total += n
+	}
+
+	streamMaxc, defaultMaxc := strCfg.MaxConsumers, js.srv.getOpts().JetStreamLimits.DefaultMaxConsumers
+	if ok {
+		maxc := maxConsumersLimit(streamMaxc, limits.MaxConsumers, defaultMaxc)
+		return maxc > 0 && total >= maxc
+	}
+	if streamMaxc > 0 && total >= streamMaxc {
+		return true
+	}
+	tier := min(max(replicas, 1), StreamMaxReplicas) - 1
+	if maxc := tierMaxc[tier]; maxc > 0 {
+		return counts[tier] >= maxc
+	}
+	if streamMaxc > 0 || defaultMaxc <= 0 {
+		return false
+	}
+	// The tiers without their own limit share the default.
+	var shared int
+	for i, n := range counts {
+		if hasTier[i] && tierMaxc[i] <= 0 {
+			shared += n
+		}
+	}
+	return shared >= defaultMaxc
+}
+
 type unsupportedStreamAssignment struct {
 	reason  string
 	info    StreamInfo
@@ -13013,7 +13077,7 @@ func (s *Server) jsClusteredConsumerRequest(ci *ClientInfo, acc *Account, subjec
 		return
 	}
 	selectedReplicas := cfg.replicas(&streamCfg)
-	selectedLimits, selectedTier, _, apiErr := acc.selectLimits(selectedReplicas)
+	selectedLimits, _, jsa, apiErr := acc.selectLimits(selectedReplicas)
 	if apiErr != nil {
 		resp.Error = apiErr
 		s.sendAPIErrResponse(ci, acc, subject, reply, string(msg), s.jsonResponse(&resp))
@@ -13077,44 +13141,15 @@ func (s *Server) jsClusteredConsumerRequest(ci *ClientInfo, acc *Account, subjec
 	}
 
 	// Check for max consumers here to short circuit if possible.
-	// Start with limit on a stream, but if one is defined at the level of the account
-	// and is lower, use that limit.
 	if (action == ActionCreate || action == ActionCreateOrUpdate) && !cfg.Direct && !cfg.Sourcing {
-		// The stream limit caps every consumer of the stream. The account limit
-		// caps only the consumers of the selected tier, so the two need separate
-		// counts.
-		streamMaxc := sa.Config.MaxConsumers
-		tierMaxc := selectedLimits.MaxConsumers
-		// Only apply default limits if the user specified neither stream nor account limit.
-		// An unlimited (-1) stream or account limit counts as not set, since that is also
-		// the default for accounts, so the default can't be opted out of per stream or account.
-		if maxConsumers := s.getOpts().JetStreamLimits.DefaultMaxConsumers; maxConsumers > 0 && streamMaxc <= 0 && tierMaxc <= 0 {
-			streamMaxc = maxConsumers
-		}
-		if streamMaxc > 0 || tierMaxc > 0 {
-			// If the consumer name is specified and we think it already exists, then
-			// we're likely updating an existing consumer, so don't count it. Otherwise
-			// we will incorrectly return NewJSMaximumConsumersLimitError for an update.
-			if oname == _EMPTY_ || js.consumerAssignmentOrInflight(acc.Name, stream, oname) == nil {
-				// Don't count direct/sourcing consumers.
-				var total, tierTotal int
-				for ca := range js.consumerAssignmentsOrInflightSeq(acc.Name, stream) {
-					if ca.unsupported != nil {
-						continue
-					}
-					if ca.Config != nil && !ca.Config.Direct && !ca.Config.Sourcing {
-						total++
-						if selectedTier == _EMPTY_ || isSameTier(ca.Config.replicas(&streamCfg), selectedReplicas) {
-							tierTotal++
-						}
-					}
-				}
-				if (streamMaxc > 0 && total >= streamMaxc) || (tierMaxc > 0 && tierTotal >= tierMaxc) {
-					resp.Error = NewJSMaximumConsumersLimitError()
-					s.sendAPIErrResponse(ci, acc, subject, reply, string(msg), s.jsonResponse(&resp))
-					return
-				}
-			}
+		// If the consumer name is specified and we think it already exists, then
+		// we're likely updating an existing consumer, so don't count it. Otherwise
+		// we will incorrectly return NewJSMaximumConsumersLimitError for an update.
+		if (oname == _EMPTY_ || js.consumerAssignmentOrInflight(acc.Name, stream, oname) == nil) &&
+			js.maxConsumersLimitReached(jsa, stream, &streamCfg, selectedReplicas) {
+			resp.Error = NewJSMaximumConsumersLimitError()
+			s.sendAPIErrResponse(ci, acc, subject, reply, string(msg), s.jsonResponse(&resp))
+			return
 		}
 	}
 

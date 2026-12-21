@@ -9026,6 +9026,22 @@ func (mset *stream) numLimitableConsumers() int {
 	return len(mset.consumers) - mset.sourcingConsumers
 }
 
+// maxConsumersLimit returns the lowest of the stream and account limits, -1 if unlimited.
+// The server default only applies if neither sets a limit. An unlimited (-1) limit counts as not set.
+func maxConsumersLimit(streamMaxc, accountMaxc, defaultMaxc int) int {
+	maxc := streamMaxc
+	if maxc <= 0 || (accountMaxc > 0 && accountMaxc < maxc) {
+		maxc = accountMaxc
+	}
+	if maxc <= 0 {
+		maxc = defaultMaxc
+	}
+	if maxc <= 0 {
+		return -1
+	}
+	return maxc
+}
+
 // This returns all consumers that are not DIRECT.
 func (mset *stream) getPublicConsumers() []*consumer {
 	mset.clsMu.RLock()
