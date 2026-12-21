@@ -20133,6 +20133,24 @@ func TestFileStoreLoadLastSeqPropagatesErrors(t *testing.T) {
 		}
 	})
 
+	t.Run("TruncatedEmpty", func(t *testing.T) {
+		fs, err := newFileStore(
+			FileStoreConfig{StoreDir: t.TempDir()},
+			StreamConfig{Name: "zzz", Subjects: []string{"foo.*"}, Storage: FileStorage})
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		_, _, err = fs.StoreMsg("foo.a", nil, []byte("v1"), 0)
+		require_NoError(t, err)
+		require_NoError(t, fs.Truncate(0))
+
+		for _, subj := range []string{"foo.a", fwcs, _EMPTY_} {
+			seq, err := fs.LoadLastSeq(subj)
+			require_Equal(t, seq, 0)
+			require_Error(t, err, ErrStoreMsgNotFound)
+		}
+	})
+
 	t.Run("CorruptCompressedBlock", func(t *testing.T) {
 		fs, err := newFileStore(
 			FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 128, Compression: S2Compression},

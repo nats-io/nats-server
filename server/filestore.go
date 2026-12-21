@@ -9881,11 +9881,11 @@ func (fs *fileStore) loadLastLocked(subj string, sm *StoreMsg) (lsm *StoreMsg, e
 // The sequence is zero if no message matches. Subject should be non empty and not ">".
 // Lock should be held.
 func (fs *fileStore) lastSeqLocked(subj string) (*msgBlock, uint64, error) {
-	if fs.isClosed() || fs.lmb == nil {
+	if fs.isClosed() {
 		return nil, 0, ErrStoreClosed
 	}
 
-	if len(fs.blks) == 0 {
+	if len(fs.blks) == 0 || fs.lmb == nil {
 		return nil, 0, ErrStoreMsgNotFound
 	}
 
