@@ -1490,6 +1490,13 @@ func TestFileStoreRemoveMsgFromColdBlockWithoutLoad(t *testing.T) {
 		require_NoError(t, err)
 		defer fs.Stop()
 
+		l := &captureWarnLogger{warn: make(chan string, 10)}
+		s := &Server{}
+		s.SetLogger(l, false, false)
+		fs.mu.Lock()
+		fs.srv = s
+		fs.mu.Unlock()
+
 		msg := bytes.Repeat([]byte("Z"), 100)
 		for i := 0; fs.numMsgBlocks() < 4; i++ {
 			_, _, err = fs.StoreMsg(fmt.Sprintf("foo.%d", i%3), nil, msg, 0)
@@ -1540,6 +1547,7 @@ func TestFileStoreRemoveMsgFromColdBlockWithoutLoad(t *testing.T) {
 		removed, err := fs.RemoveMsg(first + 5)
 		require_NoError(t, err)
 		require_False(t, removed)
+		require_NoChanRead(t, l.warn, 10*time.Millisecond)
 
 		mb.mu.Lock()
 		cloads, fseq, fts := mb.cloads, mb.first.seq, mb.first.ts

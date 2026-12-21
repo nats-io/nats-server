@@ -7299,9 +7299,18 @@ func (mb *msgBlock) selectNextFirst() {
 	}
 
 	// Need to get the timestamp.
-	// We will try the cache direct and fallback if needed.
-	var smv StoreMsg
-	sm, _ := mb.cacheLookupNoCopy(seq, &smv)
+	// We will try the cache direct if we have one (a lookup without a cache would warn),
+	// then the kept record offsets, and fallback if needed.
+	var (
+		smv StoreMsg
+		sm  *StoreMsg
+	)
+	if mb.cache == nil {
+		mb.cache = mb.ecache.Value()
+	}
+	if mb.cache != nil {
+		sm, _ = mb.cacheLookupNoCopy(seq, &smv)
+	}
 	if sm == nil {
 		sm = mb.readIndexedRecord(seq, &smv)
 	}
