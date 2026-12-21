@@ -6643,7 +6643,7 @@ func (js *jetStream) processStreamLeaderChange(mset *stream, isLeader bool, term
 		msetCfg := js.targetStreamConfig(mset, mset.config())
 		resp.StreamInfo = &StreamInfo{
 			Created:   mset.createdTime(),
-			State:     mset.state(),
+			State:     mset.infoState(false),
 			Config:    *setDynamicStreamMetadata(&msetCfg),
 			Cluster:   js.clusterInfo(mset.raftGroup()),
 			Sources:   mset.sourcesInfo(),
@@ -7303,7 +7303,7 @@ func (js *jetStream) processClusterUpdateStream(acc *Account, osa, sa *streamAss
 	msetCfg := mset.config().atDesiredTarget(cfg)
 	si := &StreamInfo{
 		Created:   mset.createdTime(),
-		State:     mset.state(),
+		State:     mset.infoState(false),
 		Config:    *setDynamicStreamMetadata(&msetCfg),
 		Cluster:   js.clusterInfo(mset.raftGroup()),
 		Mirror:    mset.mirrorInfo(),
@@ -7385,7 +7385,7 @@ func (js *jetStream) processClusterCreateStream(acc *Account, sa *streamAssignme
 							msetCfg := js.targetStreamConfig(mset, mset.config())
 							resp.StreamInfo = &StreamInfo{
 								Created:   mset.createdTime(),
-								State:     mset.state(),
+								State:     mset.infoState(false),
 								Config:    *setDynamicStreamMetadata(&msetCfg),
 								Cluster:   js.clusterInfo(mset.raftGroup()),
 								Sources:   mset.sourcesInfo(),
@@ -14982,7 +14982,7 @@ func (mset *stream) processClusterStreamInfoRequest(reply string) {
 
 	si := &StreamInfo{
 		Created:   mset.createdTime(),
-		State:     mset.state(),
+		State:     mset.infoState(false),
 		Config:    config,
 		Cluster:   js.clusterInfo(mset.raftGroup()),
 		Sources:   mset.sourcesInfo(),

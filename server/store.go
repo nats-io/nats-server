@@ -184,6 +184,18 @@ type StreamState struct {
 	Deleted     []uint64          `json:"deleted,omitempty"`
 	Lost        *LostStreamData   `json:"lost,omitempty"`
 	Consumers   int               `json:"consumer_count"`
+	// MaxConsumers is the enforced consumer limit, which may differ from the configured one, -1 if unlimited.
+	// This is the total allowed consumers on this stream, regardless of tier.
+	MaxConsumers int `json:"max_consumers,omitempty"`
+	// If the account has tiered limits, each tier contains the amount of consumers and maximum consumers allowed for that tier.
+	Tiers map[string]StreamTierState `json:"tiers,omitempty"`
+}
+
+// StreamTierState holds a stream's consumers in one tier of an account with tiered limits.
+// Without a stream limit, the tiers without their own limit share the server default, and each reports it as its limit.
+type StreamTierState struct {
+	Consumers    int `json:"consumer_count"` // Consumers is the number of consumers in this tier, without direct/sourcing consumers.
+	MaxConsumers int `json:"max_consumers"`  // MaxConsumers is the enforced limit on this tier's consumers, -1 if unlimited, 0 if the account doesn't have this tier.
 }
 
 // SimpleState for filtered subject specific state.

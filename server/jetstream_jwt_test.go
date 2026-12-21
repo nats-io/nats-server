@@ -1877,6 +1877,21 @@ func TestJetStreamJWTClusteredTieredR3StreamWithMixedReplicaConsumers(t *testing
 	})
 	require_NoError(t, err)
 
+	// Stream info reports the limit of each tier the stream's consumers can be in, and their sum as the total.
+	requireTiers := func(r1, r3 int) {
+		t.Helper()
+		checkFor(t, 2*time.Second, 100*time.Millisecond, func() error {
+			state := streamInfo(t, nc, "TEST").State
+			if state.MaxConsumers != 5 || len(state.Tiers) != 2 ||
+				state.Tiers["R1"] != (StreamTierState{Consumers: r1, MaxConsumers: 2}) ||
+				state.Tiers["R3"] != (StreamTierState{Consumers: r3, MaxConsumers: 3}) {
+				return fmt.Errorf("unexpected limits: %d %+v", state.MaxConsumers, state.Tiers)
+			}
+			return nil
+		})
+	}
+	requireTiers(0, 0)
+
 	// Add 2 R3 consumers
 	for i := range 2 {
 		_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{
@@ -1925,6 +1940,7 @@ func TestJetStreamJWTClusteredTieredR3StreamWithMixedReplicaConsumers(t *testing
 		Replicas:  1,
 	})
 	require_Error(t, err, NewJSMaximumConsumersLimitError())
+	requireTiers(2, 3)
 
 	// Make sure each tier accounts for its own assets.
 	info, err := js.AccountInfo()
@@ -1966,6 +1982,7 @@ func TestJetStreamJWTClusteredTieredR3StreamWithMixedReplicaConsumers(t *testing
 	// Deleting and scaling consumers moves them out of and between tiers.
 	require_NoError(t, js.DeleteConsumer("TEST", "R1-1"))
 	require_NoError(t, js.DeleteConsumer("TEST", "R3-1"))
+	requireTiers(1, 2)
 	requireCountsOnAllServers(1, 2)
 	_, err = js.UpdateConsumer("TEST", &nats.ConsumerConfig{
 		Name:      "R1-2",
@@ -1973,6 +1990,7 @@ func TestJetStreamJWTClusteredTieredR3StreamWithMixedReplicaConsumers(t *testing
 		Replicas:  3,
 	})
 	require_NoError(t, err)
+	requireTiers(0, 3)
 	requireCountsOnAllServers(0, 3)
 
 	// A restarted server counts the consumers it recovers.
@@ -2150,6 +2168,25 @@ func TestJetStreamJWTClusteredMaxConsumersLimits(t *testing.T) {
 						tierMax = func(int) int { return total }
 					}
 
+					// Stream info reports the total, and for a tiered account each tier with consumers or its own limit.
+					checkLimits := func(t *testing.T, consumers map[int]int) {
+						t.Helper()
+						expectTiers := map[string]StreamTierState{}
+						for _, replicas := range []int{1, 3} {
+							if a.tiered && (consumers[replicas] > 0 || tierMaxc[replicas] > 0) {
+								expectTiers[fmt.Sprintf("R%d", replicas)] = StreamTierState{Consumers: consumers[replicas], MaxConsumers: tierMax(tierMaxc[replicas])}
+							}
+						}
+						checkFor(t, 2*time.Second, 100*time.Millisecond, func() error {
+							state := streamInfo(t, nc, name).State
+							if state.MaxConsumers != total || !maps.Equal(state.Tiers, expectTiers) {
+								return fmt.Errorf("unexpected limits: %d %+v, expected %d %+v", state.MaxConsumers, state.Tiers, total, expectTiers)
+							}
+							return nil
+						})
+					}
+					checkLimits(t, nil)
+
 					// Each tier alone, and both in either order, on the same stream: a tier first gets up to its own limit,
 					// within the total, and the next tier only gets the room left in the total, up to its own limit,
 					// and in what's left of the default when both share it.
@@ -2182,12 +2219,15 @@ func TestJetStreamJWTClusteredMaxConsumersLimits(t *testing.T) {
 								}
 								consumers[replicas] = expected
 							}
+							checkLimits(t, consumers)
+
 							// Removing the consumers frees their tier and the total again.
 							for replicas, n := range consumers {
 								for i := range n {
 									require_NoError(t, js.DeleteConsumer(name, fmt.Sprintf("R%d-%d", replicas, i)))
 								}
 							}
+							checkLimits(t, nil)
 						})
 					}
 				})
