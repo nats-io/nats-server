@@ -998,7 +998,7 @@ func TestJetStreamConsumerCheckPendingNoPanicOnRedeliveryCountOverflow(t *testin
 	o := &consumer{
 		mset:    &stream{store: &memStore{}},
 		cfg:     ConsumerConfig{AckWait: time.Second, BackOff: []time.Duration{time.Second, time.Hour}},
-		pending: map[uint64]*Pending{1: {Sequence: 1, Timestamp: time.Now().Add(-time.Minute).UnixNano()}},
+		pending: map[uint64]Pending{1: {Sequence: 1, Timestamp: time.Now().Add(-time.Minute).UnixNano()}},
 		rdc:     map[uint64]uint64{1: math.MaxInt},
 		ptmr:    time.NewTimer(time.Hour),
 	}
@@ -3220,8 +3220,8 @@ func TestJetStreamConsumerMessageDeletedDuringRedelivery(t *testing.T) {
 			for _, seq := range o.rdq {
 				o.removeFromRedeliverQueue(seq)
 			}
-			o.pending = make(map[uint64]*Pending)
-			o.pending[2] = &Pending{}
+			o.pending = make(map[uint64]Pending)
+			o.pending[2] = Pending{}
 			o.addToRedeliverQueue(2)
 
 			// Also reset delivery/ack floors to confirm they get corrected.
@@ -3803,7 +3803,7 @@ func TestJetStreamConsumerAckFloorFill(t *testing.T) {
 
 func TestJetStreamConsumerAckFloorStreamGap(t *testing.T) {
 	t.Run("ShortRemainingRange", func(t *testing.T) {
-		pending := map[uint64]*Pending{
+		pending := map[uint64]Pending{
 			9:  {Sequence: 1},
 			14: {Sequence: 3},
 			15: {Sequence: 4},
@@ -3824,7 +3824,7 @@ func TestJetStreamConsumerAckFloorStreamGap(t *testing.T) {
 		{name: "Sparse", next: 1 << 50, last: 1<<50 + 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			pending := map[uint64]*Pending{
+			pending := map[uint64]Pending{
 				test.next: {Sequence: 3},
 				test.last: {Sequence: 4},
 			}
@@ -3842,12 +3842,12 @@ func TestJetStreamConsumerAckFloorStreamGap(t *testing.T) {
 				Pending:   pending,
 			}
 
-			pending[1] = &Pending{Sequence: 1}
+			pending[1] = Pending{Sequence: 1}
 			mem := &consumerMemStore{cfg: cfg, state: state}
 			require_NoError(t, mem.UpdateAcks(1, 1, true))
 			require_Equal(t, mem.state.AckFloor, want)
 
-			pending[1] = &Pending{Sequence: 1}
+			pending[1] = Pending{Sequence: 1}
 			file := &consumerFileStore{cfg: &FileConsumerInfo{ConsumerConfig: cfg}, state: state}
 			require_NoError(t, file.UpdateAcks(1, 1, true))
 			require_Equal(t, file.state.AckFloor, want)
@@ -3876,8 +3876,8 @@ func BenchmarkJetStreamConsumerAckFloorScan(b *testing.B) {
 		{name: "HundredMillionGap/NoMatch", first: 100_000_001, last: 100_099_901, spacing: 100, searchLast: 100_000_000},
 	} {
 		b.Run(scenario.name, func(b *testing.B) {
-			pending := make(map[uint64]*Pending, pendingCount)
-			p := &Pending{Sequence: 2}
+			pending := make(map[uint64]Pending, pendingCount)
+			p := Pending{Sequence: 2}
 			for i := range uint64(pendingCount) {
 				seq := scenario.first + scenario.spacing*i
 				if seq <= scenario.last {
@@ -8034,12 +8034,12 @@ func TestJetStreamConsumerFilteredPurgeBeyondLastSeq(t *testing.T) {
 	// The consumer has replicated delivery of sequence 4 ahead of the local stream.
 	o := &consumer{
 		mset:    &stream{store: ms},
-		pending: make(map[uint64]*Pending),
+		pending: make(map[uint64]Pending),
 		sseq:    5,
 		dseq:    5,
 	}
 	for seq := uint64(1); seq <= 4; seq++ {
-		o.pending[seq] = &Pending{Sequence: seq}
+		o.pending[seq] = Pending{Sequence: seq}
 	}
 	o.leader.Store(true)
 
@@ -8048,10 +8048,10 @@ func TestJetStreamConsumerFilteredPurgeBeyondLastSeq(t *testing.T) {
 	require_Equal(t, purged, 1)
 	state := ms.State()
 	o.purge(state.FirstSeq, state.LastSeq, true)
-	require_True(t, o.pending[1] != nil)
-	require_True(t, o.pending[2] == nil)
-	require_True(t, o.pending[3] != nil)
-	require_True(t, o.pending[4] != nil)
+	require_Len(t, len(o.pending), 3)
+	for _, seq := range []uint64{1, 3, 4} {
+		require_Equal(t, o.pending[seq].Sequence, seq)
+	}
 	require_Equal(t, o.asflr, 0)
 }
 
@@ -9225,8 +9225,8 @@ func TestJetStreamConsumerDontDecrementPendingCountOnSkippedMsg(t *testing.T) {
 	o.mu.Lock()
 	o.sseq = 100
 	o.npc--
-	o.pending = make(map[uint64]*Pending)
-	o.pending[2] = &Pending{}
+	o.pending = make(map[uint64]Pending)
+	o.pending[2] = Pending{}
 	o.mu.Unlock()
 
 	// Since this message is pending we should not decrement pending count as we've done so already.

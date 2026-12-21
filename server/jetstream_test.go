@@ -4062,7 +4062,7 @@ func TestJetStreamSnapshotV2ClampsConsumerStateToStream(t *testing.T) {
 	err = o.setStoreState(&ConsumerState{
 		Delivered: SequencePair{Consumer: 3, Stream: 3},
 		AckFloor:  SequencePair{Consumer: 2, Stream: 2},
-		Pending: map[uint64]*Pending{
+		Pending: map[uint64]Pending{
 			3: {Sequence: 3, Timestamp: time.Now().UnixNano()},
 		},
 		Redelivered: map[uint64]uint64{1: 2, 3: 2},
@@ -4500,7 +4500,7 @@ func TestJetStreamRestoreV2StagesConsumerActivation(t *testing.T) {
 	o.mu.Lock()
 	err = o.setStoreState(&ConsumerState{
 		Delivered: SequencePair{Consumer: 1, Stream: 1},
-		Pending: map[uint64]*Pending{
+		Pending: map[uint64]Pending{
 			1: {Sequence: 1, Timestamp: time.Now().Add(-time.Hour).UnixNano()},
 		},
 	})

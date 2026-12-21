@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"maps"
 	"math/bits"
 	"os"
 	"strings"
@@ -474,7 +475,7 @@ type ConsumerState struct {
 	// These are both in stream sequence context.
 	// Pending is for all messages pending and the timestamp for the delivered time.
 	// This will only be present when the AckPolicy is ExplicitAck.
-	Pending map[uint64]*Pending `json:"pending,omitempty"`
+	Pending map[uint64]Pending `json:"pending,omitempty"`
 	// This is for messages that have been redelivered, so count > 1.
 	Redelivered map[uint64]uint64 `json:"redelivered,omitempty"`
 }
@@ -484,35 +485,21 @@ func (s *ConsumerState) copy(deep bool) *ConsumerState {
 	state := &ConsumerState{Delivered: s.Delivered, AckFloor: s.AckFloor}
 	if len(s.Pending) > 0 {
 		if deep {
-			state.Pending = s.copyPending()
+			state.Pending = make(map[uint64]Pending, len(s.Pending))
+			maps.Copy(state.Pending, s.Pending)
 		} else {
 			state.Pending = s.Pending
 		}
 	}
 	if len(s.Redelivered) > 0 {
 		if deep {
-			state.Redelivered = s.copyRedelivered()
+			state.Redelivered = make(map[uint64]uint64, len(s.Redelivered))
+			maps.Copy(state.Redelivered, s.Redelivered)
 		} else {
 			state.Redelivered = s.Redelivered
 		}
 	}
 	return state
-}
-
-func (s *ConsumerState) copyPending() map[uint64]*Pending {
-	pending := make(map[uint64]*Pending, len(s.Pending))
-	for seq, p := range s.Pending {
-		pending[seq] = &Pending{p.Sequence, p.Timestamp}
-	}
-	return pending
-}
-
-func (s *ConsumerState) copyRedelivered() map[uint64]uint64 {
-	redelivered := make(map[uint64]uint64, len(s.Redelivered))
-	for seq, dc := range s.Redelivered {
-		redelivered[seq] = dc
-	}
-	return redelivered
 }
 
 // validatedCopy returns a deep copy if the ack floors and pending entries are valid.
@@ -526,16 +513,17 @@ func (s *ConsumerState) validatedCopy() (ConsumerState, error) {
 
 	next := ConsumerState{Delivered: s.Delivered, AckFloor: s.AckFloor}
 	if len(s.Pending) > 0 {
-		next.Pending = make(map[uint64]*Pending, len(s.Pending))
+		next.Pending = make(map[uint64]Pending, len(s.Pending))
 		for seq, p := range s.Pending {
 			if seq <= s.AckFloor.Stream || seq > s.Delivered.Stream {
 				return ConsumerState{}, fmt.Errorf("bad pending entry, sequence [%d] out of range", seq)
 			}
-			next.Pending[seq] = &Pending{p.Sequence, p.Timestamp}
+			next.Pending[seq] = p
 		}
 	}
 	if len(s.Redelivered) > 0 {
-		next.Redelivered = s.copyRedelivered()
+		next.Redelivered = make(map[uint64]uint64, len(s.Redelivered))
+		maps.Copy(next.Redelivered, s.Redelivered)
 	}
 	return next, nil
 }
@@ -611,9 +599,9 @@ type Pending struct {
 }
 
 // nextPending returns the first pending message after sseq, up to and including last.
-func nextPending(pending map[uint64]*Pending, sseq, last uint64) (uint64, *Pending) {
+func nextPending(pending map[uint64]Pending, sseq, last uint64) (uint64, Pending) {
 	if sseq >= last {
-		return 0, nil
+		return 0, Pending{}
 	}
 	// Scan the first budget sequences. Keep scanning if the rest of the
 	// range is smaller than the map.
@@ -628,11 +616,11 @@ func nextPending(pending map[uint64]*Pending, sseq, last uint64) (uint64, *Pendi
 		}
 	}
 	if sseq == last {
-		return 0, nil
+		return 0, Pending{}
 	}
 	// Otherwise scan the map instead.
 	var next uint64
-	var p *Pending
+	var p Pending
 	for seq, entry := range pending {
 		if seq > sseq && seq <= last && (next == 0 || seq < next) {
 			next, p = seq, entry

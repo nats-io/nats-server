@@ -2896,18 +2896,18 @@ func (o *consumerMemStore) UpdateDelivered(dseq, sseq, dc uint64, ts int64) erro
 	if o.cfg.AckPolicy != AckNone {
 		// Need to create pending records here.
 		if o.state.Pending == nil {
-			o.state.Pending = make(map[uint64]*Pending)
+			o.state.Pending = make(map[uint64]Pending)
 		}
-		var p *Pending
 		// Check for an update to a message already delivered.
 		if sseq <= o.state.Delivered.Stream {
-			if p = o.state.Pending[sseq]; p != nil {
+			if p, ok := o.state.Pending[sseq]; ok {
 				// Do not update p.Sequence, that should be the original delivery sequence.
 				p.Timestamp = ts
+				o.state.Pending[sseq] = p
 			}
 		} else {
 			// Add to pending.
-			o.state.Pending[sseq] = &Pending{dseq, ts}
+			o.state.Pending[sseq] = Pending{dseq, ts}
 		}
 		// Update delivered as needed.
 		if dseq > o.state.Delivered.Consumer {
@@ -2965,7 +2965,7 @@ func (o *consumerMemStore) UpdateAcks(dseq, sseq uint64, explicit bool) error {
 		return nil
 	}
 
-	if len(o.state.Pending) == 0 || o.state.Pending[sseq] == nil {
+	if _, ok := o.state.Pending[sseq]; !ok {
 		return ErrStoreMsgNotFound
 	}
 
@@ -3019,7 +3019,7 @@ func (o *consumerMemStore) UpdateAcks(dseq, sseq uint64, explicit bool) error {
 		o.state.AckFloor.Stream = sseq
 
 		if o.state.Delivered.Consumer > dseq {
-			if ss, p := nextPending(o.state.Pending, sseq, o.state.Delivered.Stream); p != nil && p.Sequence > 0 {
+			if ss, p := nextPending(o.state.Pending, sseq, o.state.Delivered.Stream); p.Sequence > 0 {
 				o.state.AckFloor.Consumer = p.Sequence - 1
 				o.state.AckFloor.Stream = ss - 1
 			}

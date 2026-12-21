@@ -491,7 +491,7 @@ type consumer struct {
 	fcSubOld          *subscription
 	fcSub             *subscription
 	outq              *jsOutQ
-	pending           map[uint64]*Pending
+	pending           map[uint64]Pending
 	ptmr              *time.Timer
 	ptmrEnd           time.Time
 	pchkDefer         int64 // When checkPending first gave up its walk since the last full one (unix nanos), or 0.
@@ -2476,7 +2476,7 @@ func (o *consumer) hasMaxDeliveries(seq uint64) bool {
 			o.signalNewMessages()
 		}
 		// Make sure to remove from pending.
-		if p, ok := o.pending[seq]; ok && p != nil {
+		if p, ok := o.pending[seq]; ok {
 			delete(o.pending, seq)
 			// Increment by one, since the delivery count hasn't been increased above.
 			o.updateDelivered(p.Sequence, seq, dc+1, p.Timestamp)
@@ -2508,8 +2508,9 @@ func (o *consumer) forceExpirePending() {
 		// We will use an incrementing time to preserve order for any other redelivery.
 		off := time.Now().UnixNano() - o.pending[expired[0]].Timestamp
 		for _, seq := range expired {
-			if p, ok := o.pending[seq]; ok && p != nil {
+			if p, ok := o.pending[seq]; ok {
 				p.Timestamp += off
+				o.pending[seq] = p
 			}
 		}
 		o.resetPtmr(o.ackWait(0))
@@ -2950,6 +2951,7 @@ func (o *consumer) progressUpdate(seq uint64) {
 
 	if p, ok := o.pending[seq]; ok {
 		p.Timestamp = time.Now().UnixNano()
+		o.pending[seq] = p
 		// Update store system.
 		o.updateDelivered(p.Sequence, seq, 1, p.Timestamp)
 	}
@@ -3433,6 +3435,7 @@ func (o *consumer) processNak(sseq, dseq, dc uint64, nak []byte) {
 						deadline = o.cfg.BackOff[min(max(int(o.rdc[sseq]), 0), l-1)]
 					}
 					p.Timestamp = time.Now().Add(-deadline).Add(d).UnixNano()
+					o.pending[sseq] = p
 					// Update store system which will update followers as well.
 					o.updateDelivered(p.Sequence, sseq, dc, p.Timestamp)
 					// Pull the timer in to when this message is due, never push it out.
@@ -4055,7 +4058,7 @@ func (o *consumer) moveAckFloor(dseq, sseq uint64) {
 	} else if dseq == o.adflr+1 {
 		o.adflr, o.asflr = dseq, sseq
 		if sseq < o.sseq {
-			if ss, p := nextPending(o.pending, sseq, o.sseq-1); p != nil && p.Sequence > 0 {
+			if ss, p := nextPending(o.pending, sseq, o.sseq-1); p.Sequence > 0 {
 				o.adflr, o.asflr = p.Sequence-1, ss-1
 			}
 		}
@@ -4068,7 +4071,7 @@ func (o *consumer) moveAckFloor(dseq, sseq uint64) {
 func (o *consumer) needAck(sseq uint64, subj *string) bool {
 	var needAck bool
 	var asflr, osseq uint64
-	var pending map[uint64]*Pending
+	var pending map[uint64]Pending
 	var rdc map[uint64]uint64
 
 	o.mu.RLock()
@@ -5145,7 +5148,7 @@ func (o *consumer) getNextMsg() (*jsPubMsg, uint64, error) {
 				// Only send the advisory once.
 				o.notifyDeliveryExceeded(seq, dc-1)
 				// Make sure to remove from pending.
-				if p, ok := o.pending[seq]; ok && p != nil {
+				if p, ok := o.pending[seq]; ok {
 					delete(o.pending, seq)
 					// The delivery count has already been incremented once.
 					o.updateDelivered(p.Sequence, seq, dc, p.Timestamp)
@@ -5392,12 +5395,8 @@ func (o *consumer) checkAckFloor() {
 		o.mu.RLock()
 		for seq, p := range o.pending {
 			if seq < ss.FirstSeq {
-				var dseq uint64 = 1
-				if p != nil {
-					dseq = p.Sequence
-				}
 				rdc := o.deliveryCount(seq)
-				toTerm = append(toTerm, seq, dseq, rdc)
+				toTerm = append(toTerm, seq, p.Sequence, rdc)
 			}
 		}
 		o.mu.RUnlock()
@@ -6171,17 +6170,15 @@ func (o *consumer) sendFlowControl() {
 // Lock should be held.
 func (o *consumer) trackPending(sseq, dseq uint64) {
 	if o.pending == nil {
-		o.pending = make(map[uint64]*Pending)
+		o.pending = make(map[uint64]Pending)
 	}
 
 	now := time.Now()
 	if p, ok := o.pending[sseq]; ok {
-		// Update timestamp but keep original consumer delivery sequence.
-		// So do not update p.Sequence.
-		p.Timestamp = now.UnixNano()
-	} else {
-		o.pending[sseq] = &Pending{dseq, now.UnixNano()}
+		// Keep the original consumer delivery sequence on redelivery.
+		dseq = p.Sequence
 	}
+	o.pending[sseq] = Pending{dseq, now.UnixNano()}
 
 	// We could have a backoff that set a timer higher than what we need for this message.
 	// In that case, reset to lowest backoff required for a message redelivery.
@@ -6409,6 +6406,7 @@ func (o *consumer) checkPending() {
 		for _, seq := range expired {
 			if p, ok := o.pending[seq]; ok {
 				p.Timestamp += off
+				o.pending[seq] = p
 			}
 		}
 		o.signalNewMessages()
