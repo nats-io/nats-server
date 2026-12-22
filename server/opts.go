@@ -640,7 +640,7 @@ type WebsocketOpts struct {
 	Host string
 	// The server will accept websocket client connections on this port.
 	Port int
-	// The host:port to advertise to websocket clients in the cluster.
+	// The host[:port] to advertise to websocket clients in the cluster, comma-separated for several.
 	Advertise string
 
 	// If no user name is provided when a client connects, will default to the
@@ -5787,7 +5787,16 @@ func parseWebsocket(v any, o *Options, errors *[]error, warnings *[]error) error
 		case "host", "net":
 			o.Websocket.Host = mv.(string)
 		case "advertise":
-			o.Websocket.Advertise = mv.(string)
+			advs, err := parseStringArray("advertise", tk, &lt, mv, errors)
+			if err != nil {
+				continue
+			}
+			// An empty list would silently disable advertising.
+			if len(advs) == 0 {
+				*errors = append(*errors, &configErr{tk, "websocket advertise list can not be empty"})
+				continue
+			}
+			o.Websocket.Advertise = strings.Join(advs, ",")
 		case "no_tls":
 			o.Websocket.NoTLS = mv.(bool)
 		case "tls":

@@ -1582,7 +1582,8 @@ func TestWSParseOptions(t *testing.T) {
 		{"bad listen", "websocket: { listen: [] }", nil, "port or host:port"},
 		{"bad port", `websocket: { port: "abc" }`, nil, "not int64"},
 		{"bad host", `websocket: { host: 123 }`, nil, "not string"},
-		{"bad advertise type", `websocket: { advertise: 123 }`, nil, "not string"},
+		{"bad advertise type", `websocket: { advertise: 123 }`, nil, "unsupported type"},
+		{"empty advertise list", `websocket: { advertise: [] }`, nil, "list can not be empty"},
 		{"bad tls", `websocket: { tls: 123 }`, nil, "not map[string]interface {}"},
 		{"bad same origin", `websocket: { same_origin: "abc" }`, nil, "not bool"},
 		{"bad allowed origins type", `websocket: { allowed_origins: {} }`, nil, "unsupported type"},
@@ -1621,6 +1622,12 @@ func TestWSParseOptions(t *testing.T) {
 		{"advertise", `websocket { advertise: "host:1234" }`, func(wo *WebsocketOpts) error {
 			if wo.Advertise != "host:1234" {
 				return fmt.Errorf("expected %q, got %q", "host:1234", wo.Advertise)
+			}
+			return nil
+		}, ""},
+		{"advertise list", `websocket { advertise: ["host1:1234", "host2"] }`, func(wo *WebsocketOpts) error {
+			if wo.Advertise != "host1:1234,host2" {
+				return fmt.Errorf("expected %q, got %q", "host1:1234,host2", wo.Advertise)
 			}
 			return nil
 		}, ""},
@@ -2955,6 +2962,14 @@ func TestWSAdvertise(t *testing.T) {
 	s2 = RunServer(o2)
 	defer s2.Shutdown()
 	checkInfo([]string{"host1:1234", "host3:9012"})
+
+	// Restart with a list of advertise addresses
+	s2.Shutdown()
+	checkInfo([]string{"host1:1234"})
+	o2.Websocket.Advertise = "host3:9012,host4"
+	s2 = RunServer(o2)
+	defer s2.Shutdown()
+	checkInfo([]string{"host1:1234", "host3:9012", fmt.Sprintf("host4:%d", o2.Websocket.Port)})
 }
 
 func TestWSFrameOutbound(t *testing.T) {
