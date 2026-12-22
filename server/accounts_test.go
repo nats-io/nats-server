@@ -5114,6 +5114,75 @@ func TestAccountImportReloadKeepsShadowSubsRouteInterest(t *testing.T) {
 	requireRouteInterest(0, 0)
 }
 
+func TestAccountImportShadowSubsMatchImportsOnConcurrentReload(t *testing.T) {
+	conf := createConfFile(t, []byte(`
+		listen: 127.0.0.1:-1
+		cluster { name: C, listen: 127.0.0.1:-1 }
+		accounts {
+			A { users: [{user: a, password: a}], exports: [{stream: "foo"}, {stream: "bar"}] }
+			B {
+				users: [{user: b, password: b}]
+				imports: [{stream: {account: A, subject: "foo"}}, {stream: {account: A, subject: "bar"}}]
+			}
+		}
+	`))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	nc := natsConnect(t, s.ClientURL(), nats.UserInfo("b", "b"))
+	defer nc.Close()
+	cid, err := nc.GetClientID()
+	require_NoError(t, err)
+	c := s.getClient(cid)
+	require_NotNil(t, c)
+	accA, err := s.lookupAccount("A")
+	require_NoError(t, err)
+	accB, err := s.lookupAccount("B")
+	require_NoError(t, err)
+
+	imports := accB.imports.streams
+	require_Len(t, len(imports), 2)
+	setImports := func(n int) {
+		accB.mu.Lock()
+		accB.imports.streams = imports[:n]
+		accB.mu.Unlock()
+	}
+	requireShadowSubs := func(subject string, expected int) {
+		t.Helper()
+		require_Len(t, len(accA.sl.Match(subject).psubs), expected)
+		accA.mu.RLock()
+		defer accA.mu.RUnlock()
+		require_Equal(t, accA.rm["R "+subject], int64(expected))
+	}
+
+	for i := range 5000 {
+		// Change the imports and reload, while also reloading and subscribing concurrently.
+		n := i % 3
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			setImports(n)
+			c.processSubsOnConfigReload(map[string]struct{}{"B": {}})
+		}()
+		go func() {
+			defer wg.Done()
+			c.processSubsOnConfigReload(map[string]struct{}{"B": {}})
+		}()
+		sub := natsSubSync(t, nc, "*")
+		natsFlush(t, nc)
+		wg.Wait()
+
+		requireShadowSubs(imports[0].from, min(n, 1))
+		requireShadowSubs(imports[1].from, n/2)
+
+		require_NoError(t, sub.Unsubscribe())
+		natsFlush(t, nc)
+		requireShadowSubs("foo", 0)
+		requireShadowSubs("bar", 0)
+	}
+}
+
 func TestAccountImportNoShadowSubsLeakOnError(t *testing.T) {
 	s, fooAcc, barAcc := simpleAccountServer(t)
 	defer s.Shutdown()
