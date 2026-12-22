@@ -228,6 +228,10 @@ func (store *DirJWTStore) SaveAct(hash string, theJWT string) error {
 }
 
 func (store *DirJWTStore) Close() {
+	// Config check mode makes a resolver without a store, and it can call Close.
+	if store == nil {
+		return
+	}
 	store.Lock()
 	defer store.Unlock()
 	if store.expiration != nil {
