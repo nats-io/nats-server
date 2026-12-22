@@ -1605,6 +1605,51 @@ func TestMQTTJWTWithAllowedConnectionTypes(t *testing.T) {
 	}
 }
 
+func TestMQTTJWTAuthErrorLogsAccount(t *testing.T) {
+	o := testMQTTDefaultOptions()
+	syskp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
+	syspub, _ := syskp.PublicKey()
+	sysjwt, err := jwt.NewAccountClaims(syspub).Encode(oKp)
+	require_NoError(t, err)
+	mr := &MemAccResolver{}
+	require_NoError(t, mr.Store(syspub, sysjwt))
+	o.SystemAccount = syspub
+	o.AccountResolver = mr
+	setupAddTrusted(o)
+	s := testMQTTRunServer(t, o)
+	defer testMQTTShutdownServer(s)
+	l := &captureErrorLogger{errCh: make(chan string, 10)}
+	s.SetLogger(l, false, false)
+
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
+	apub, _ := akp.PublicKey()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, oKp.Algorithm())
+	uclaim := newJWTTestUserClaims()
+	uclaim.Subject, _ = ukp.PublicKey()
+	ujwt, err := uclaim.Encode(akp)
+	require_NoError(t, err)
+
+	for _, test := range []struct {
+		name   string
+		pass   string
+		suffix string
+	}{
+		{"jwt", ujwt, fmt.Sprintf(`authentication error - User "alice", Account %q`, apub)},
+		{"opaque password", "secret", `authentication error - User "alice"`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ci := &mqttConnInfo{cleanSess: true, user: "alice", pass: test.pass}
+			mc, r := testMQTTConnect(t, ci, o.MQTT.Host, o.MQTT.Port)
+			defer mc.Close()
+			testMQTTCheckConnAck(t, r, mqttConnAckRCNotAuthorized, false)
+			line := require_ChanRead(t, l.errCh, time.Second)
+			require_True(t, strings.HasSuffix(line, test.suffix))
+			line = require_ChanRead(t, l.errCh, time.Second)
+			require_Contains(t, line, "unable to connect")
+		})
+	}
+}
+
 func TestMQTTJWTUserLimits(t *testing.T) {
 	o := testMQTTDefaultOptions()
 	syskp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())

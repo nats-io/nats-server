@@ -2620,8 +2620,30 @@ func (c *client) authViolation() {
 	var s *Server
 	if s = c.srv; s != nil {
 		defer s.sendAuthErrorEvent(c, reason.String())
+		var user string
 		if c.getRawAuthUser() != _EMPTY_ {
-			c.Errorf("%v - %s", ErrAuthentication, c.getAuthUser())
+			user = c.getAuthUser()
+		}
+		ujwt := c.opts.JWT
+		// MQTT has no JWT field, clients can send it as the password instead.
+		if ujwt == _EMPTY_ && c.isMqtt() {
+			ujwt = c.opts.Password
+		}
+		// If rejected before the JWT was accepted, log what the client claims to be.
+		if c.pubKey == _EMPTY_ && ujwt != _EMPTY_ {
+			if ut, err := jwt.ParseUnverified(ujwt); err == nil && ut.Type() == jwt.UserClaim {
+				if user == _EMPTY_ {
+					user = fmt.Sprintf("JWT User %q", ut.Subject())
+				}
+				acc := ut.IssuerAccount()
+				if acc == _EMPTY_ {
+					acc = ut.Issuer()
+				}
+				user = fmt.Sprintf("%s, Account %q", user, acc)
+			}
+		}
+		if user != _EMPTY_ {
+			c.Errorf("%v - %s", ErrAuthentication, user)
 		} else {
 			c.Errorf(ErrAuthentication.Error())
 		}

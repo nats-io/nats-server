@@ -5501,6 +5501,56 @@ func TestJWTAccountFetchFailedWarningQuotesAccount(t *testing.T) {
 	require_Equal(t, warn, `Account "A\n[INF] forged" fetch failed: will only fetch valid account keys`)
 }
 
+func TestJWTAuthErrorLogsUserAndAccount(t *testing.T) {
+	conf := createConfFile(t, []byte(fmt.Sprintf(`
+		listen: 127.0.0.1:-1
+		operator: %s
+		resolver: MEMORY
+	`, ojwt)))
+	s, o := RunServerWithConfig(conf)
+	defer s.Shutdown()
+	l := &captureErrorLogger{errCh: make(chan string, 10)}
+	s.SetLogger(l, false, false)
+
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	apub, _ := akp.PublicKey()
+	skp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	upub, _ := ukp.PublicKey()
+
+	for _, test := range []struct {
+		name          string
+		signer        nkeys.KeyPair
+		issuerAccount string
+		opts          ClientOpts
+		user          string
+	}{
+		{"account key", akp, _EMPTY_, ClientOpts{}, fmt.Sprintf("JWT User %q", upub)},
+		{"signing key", skp, apub, ClientOpts{}, fmt.Sprintf("JWT User %q", upub)},
+		{"with nkey", akp, _EMPTY_, ClientOpts{Nkey: upub}, fmt.Sprintf("Nkey %q", upub)},
+		{"with username", akp, _EMPTY_, ClientOpts{Username: "alice"}, `User "alice"`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			uclaim := newJWTTestUserClaims()
+			uclaim.Subject = upub
+			uclaim.IssuerAccount = test.issuerAccount
+			ujwt, err := uclaim.Encode(test.signer)
+			require_NoError(t, err)
+			test.opts.JWT = ujwt
+			connect, err := json.Marshal(test.opts)
+			require_NoError(t, err)
+
+			c, err := net.Dial("tcp", net.JoinHostPort(o.Host, strconv.Itoa(o.Port)))
+			require_NoError(t, err)
+			defer c.Close()
+			_, err = fmt.Fprintf(c, "CONNECT %s\r\n", connect)
+			require_NoError(t, err)
+			line := require_ChanRead(t, l.errCh, time.Second)
+			require_Contains(t, line, fmt.Sprintf("authentication error - %s, Account %q", test.user, apub))
+		})
+	}
+}
+
 func TestJWTAccountOps(t *testing.T) {
 	op, _ := nkeys.CreateOperator()
 	opPk, _ := op.PublicKey()
