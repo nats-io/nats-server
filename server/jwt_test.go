@@ -7394,6 +7394,39 @@ func TestJWTOperatorPinnedAccounts(t *testing.T) {
 	connectFail(kps[1])                 // make sure the other user does not work
 }
 
+func TestJWTOperatorPinnedAccountsLogQuotesAccount(t *testing.T) {
+	_, pinned := createKey(t)
+	conf := createConfFile(t, []byte(fmt.Sprintf(`
+		listen: 127.0.0.1:-1
+		operator: %s
+		resolver: MEMORY
+		resolver_pinned_accounts: [%s]
+	`, ojwt, pinned)))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+	l := &captureDebugLogger{dbgCh: make(chan string, 100)}
+	s.SetLogger(l, true, false)
+
+	akp, _ := createKey(t)
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	seed, _ := ukp.Seed()
+	uclaim := newJWTTestUserClaims()
+	uclaim.Subject, _ = ukp.PublicKey()
+	uclaim.IssuerAccount = "A\nforged"
+	ujwt, err := uclaim.Encode(akp)
+	require_NoError(t, err)
+
+	_, err = nats.Connect(s.ClientURL(), nats.UserCredentials(genCredsFile(t, ujwt, seed)))
+	require_Error(t, err)
+	for {
+		line := require_ChanRead(t, l.dbgCh, time.Second)
+		if strings.Contains(line, "not listed as operator pinned account") {
+			require_Contains(t, line, `Account "A\nforged" not listed`)
+			return
+		}
+	}
+}
+
 func TestJWTNoSystemAccountButNatsResolver(t *testing.T) {
 	dirSrv := t.TempDir()
 	for _, resType := range []string{"full", "cache"} {

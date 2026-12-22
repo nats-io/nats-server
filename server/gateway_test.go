@@ -8074,7 +8074,7 @@ func TestGatewayLogsRemoteURL(t *testing.T) {
 	checkNoticeContains(t, l, `Creating outbound gateway connection to "B" (`+gwHost+")")
 
 	s2.Shutdown()
-	checkNoticeContains(t, l, "Gateway connection closed: "+ClientClosed.String()+" - Remote: "+s2.Name()+", Host: "+gwHost)
+	checkNoticeContains(t, l, fmt.Sprintf("Gateway connection closed: %s - Remote: %q, Host: %s", ClientClosed, s2.Name(), gwHost))
 	s1.Shutdown()
 	checkNoticeNotContains(t, l, remoteURLLogUser, remoteURLLogPassword)
 }

@@ -12005,6 +12005,22 @@ func TestMQTTQoS2RetainPubCompPipeline(t *testing.T) {
 	}
 }
 
+func TestMQTTTraceQuotesClientValues(t *testing.T) {
+	o := testMQTTDefaultOptions()
+	o.MaxTracedMsgLen = 8
+	s, err := NewServer(o)
+	require_NoError(t, err)
+	l := &DummyLogger{}
+	s.SetLogger(l, true, true)
+
+	c := &client{srv: s, kind: CLIENT, mqtt: &mqtt{cid: "cid"}}
+	c.opts.Username = "a\nforged"
+	require_Equal(t, c.mqttConnectTrace(&mqttConnectProto{}), `clientID=cid username="a\nforged"`)
+
+	c.mqttTraceMsg([]byte("a\nforged payload"))
+	l.CheckContent(t, `<<- MSG_PAYLOAD: ["a\nforged..."]`)
+}
+
 func TestMQTTQoS0RetainSynchronous(t *testing.T) {
 	o := testMQTTDefaultOptions()
 	s := testMQTTRunServer(t, o)
