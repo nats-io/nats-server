@@ -3489,7 +3489,7 @@ func (c *client) canSubscribeInternal(subject string, filter bool, optQueue ...s
 		if filter {
 			r = c.perms.sub.allow.MatchFilter(subject)
 		} else {
-			r = c.perms.sub.allow.Match(subject)
+			r = c.perms.sub.allow.match(subject, true, true)
 		}
 		allowed = len(r.psubs) > 0
 		if queue != _EMPTY_ && len(r.qsubs) > 0 {
@@ -3509,7 +3509,7 @@ func (c *client) canSubscribeInternal(subject string, filter bool, optQueue ...s
 		if filter {
 			r = c.perms.sub.deny.MatchFilter(subject)
 		} else {
-			r = c.perms.sub.deny.Match(subject)
+			r = c.perms.sub.deny.match(subject, true, true)
 		}
 		allowed = len(r.psubs) == 0
 
