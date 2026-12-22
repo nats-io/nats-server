@@ -2056,6 +2056,34 @@ func TestStoreSourcesOnlyTracksConfiguredSources(t *testing.T) {
 	)
 }
 
+func TestStoreConsumerPendingTimestamp(t *testing.T) {
+	testAllStoreAllPermutations(t, false, StreamConfig{Name: "TEST", Subjects: []string{"foo"}}, func(t *testing.T, fs StreamStore) {
+		cfg := ConsumerConfig{AckPolicy: AckExplicit, AckWait: time.Hour}
+		store, err := fs.ConsumerStore("o", time.Time{}, &cfg)
+		require_NoError(t, err)
+		defer store.Stop()
+
+		original := Pending{Sequence: 1, Timestamp: time.Now().Add(-time.Minute).UnixNano()}
+		o := &consumer{cfg: cfg, store: store, sseq: 8, dseq: 2, pending: map[uint64]Pending{7: original}}
+		require_NoError(t, o.writeStoreState())
+		before, err := store.State()
+		require_NoError(t, err)
+
+		o.progressUpdate(7)
+		after, err := store.State()
+		require_NoError(t, err)
+		require_True(t, o.pending[7].Timestamp > original.Timestamp)
+		require_Equal(t, after.Pending[7], o.pending[7])
+		require_Equal(t, before.Pending[7], original)
+
+		o.mu.Lock()
+		o.trackPending(7, 2)
+		o.ptmr.Stop()
+		o.mu.Unlock()
+		require_Equal(t, o.pending[7].Sequence, original.Sequence)
+	})
+}
+
 func TestStoreConsumerAckAllWithRedeliveredDeliverySequence(t *testing.T) {
 	testAllStoreAllPermutations(
 		t, false,
@@ -2084,7 +2112,7 @@ func TestStoreConsumerAckAllWithRedeliveredDeliverySequence(t *testing.T) {
 			require_NoError(t, o.Update(&ConsumerState{
 				Delivered: SequencePair{Consumer: 4, Stream: 3},
 				AckFloor:  SequencePair{Consumer: 4, Stream: 1},
-				Pending:   map[uint64]*Pending{2: {2, ts}, 3: {3, ts}},
+				Pending:   map[uint64]Pending{2: {2, ts}, 3: {3, ts}},
 			}))
 
 			// Acking the last one must still ack all, and move the floor up to the last delivered.

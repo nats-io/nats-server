@@ -10200,10 +10200,10 @@ func TestJetStreamClusterConsumerAssignmentCreateCompressedAPI(t *testing.T) {
 	state := &ConsumerState{
 		Delivered: SequencePair{Consumer: 1000, Stream: 1000},
 		AckFloor:  SequencePair{Consumer: 1, Stream: 1},
-		Pending:   make(map[uint64]*Pending, 1000),
+		Pending:   make(map[uint64]Pending, 1000),
 	}
 	for i := uint64(2); i <= 1000; i++ {
-		state.Pending[i] = &Pending{Sequence: i, Timestamp: int64(i)}
+		state.Pending[i] = Pending{Sequence: i, Timestamp: int64(i)}
 	}
 
 	s := c.randomServer()
@@ -13438,7 +13438,8 @@ func TestJetStreamClusterSwitchToReplicatedSendsSnapshotAfterDrainingLog(t *test
 	}))
 	require_NoError(t, err)
 	require_Len(t, len(state.Pending), 2)
-	require_True(t, state.Pending[2] == nil)
+	_, pending := state.Pending[2]
+	require_False(t, pending)
 }
 
 func TestJetStreamClusterR1StreamWriteErrFailsHealthz(t *testing.T) {

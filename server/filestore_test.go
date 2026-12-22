@@ -2900,23 +2900,23 @@ func TestFileStoreConsumer(t *testing.T) {
 
 		// We should sanity check pending here as well, so will check if a pending value is below
 		// ack floor or above delivered.
-		state.Pending = map[uint64]*Pending{70: {70, tn}}
+		state.Pending = map[uint64]Pending{70: {70, tn}}
 		shouldFail()
-		state.Pending = map[uint64]*Pending{140: {140, tn}}
+		state.Pending = map[uint64]Pending{140: {140, tn}}
 		shouldFail()
-		state.Pending = map[uint64]*Pending{72: {72, tn}} // exact on floor should fail
+		state.Pending = map[uint64]Pending{72: {72, tn}} // exact on floor should fail
 		shouldFail()
 
 		// Put timestamps a second apart.
 		// We will downsample to second resolution to save space. So setup our times
 		// to reflect that.
 		ago := time.Now().Add(-30 * time.Second).Truncate(time.Second)
-		nt := func() *Pending {
+		nt := func() Pending {
 			ago = ago.Add(time.Second)
-			return &Pending{0, ago.UnixNano()}
+			return Pending{0, ago.UnixNano()}
 		}
 		// Should succeed.
-		state.Pending = map[uint64]*Pending{75: nt(), 80: nt(), 83: nt(), 90: nt(), 111: nt()}
+		state.Pending = map[uint64]Pending{75: nt(), 80: nt(), 83: nt(), 90: nt(), 111: nt()}
 		updateAndCheck()
 
 		// Now do redlivery, but first with no pending.
@@ -2925,7 +2925,7 @@ func TestFileStoreConsumer(t *testing.T) {
 		updateAndCheck()
 
 		// All together.
-		state.Pending = map[uint64]*Pending{75: nt(), 80: nt(), 83: nt(), 90: nt(), 111: nt()}
+		state.Pending = map[uint64]Pending{75: nt(), 80: nt(), 83: nt(), 90: nt(), 111: nt()}
 		updateAndCheck()
 
 		// Large one
@@ -2934,7 +2934,7 @@ func TestFileStoreConsumer(t *testing.T) {
 		state.AckFloor.Consumer = 100
 		state.AckFloor.Stream = 100
 		// Generate 8k pending.
-		state.Pending = make(map[uint64]*Pending)
+		state.Pending = make(map[uint64]Pending)
 		for len(state.Pending) < 8192 {
 			seq := uint64(rand.IntN(9890) + 101)
 			if _, ok := state.Pending[seq]; !ok {
@@ -2979,7 +2979,7 @@ func TestFileStoreConsumerEncodeDecodePendingBelowStreamAckFloor(t *testing.T) {
 	state.AckFloor.Stream = 10815
 
 	now := time.Now().Round(time.Second).Add(-10 * time.Second).UnixNano()
-	state.Pending = map[uint64]*Pending{
+	state.Pending = map[uint64]Pending{
 		10782: {1190, now},
 		10810: {1191, now + int64(time.Second)},
 		10815: {1192, now + int64(2*time.Second)},
@@ -19960,7 +19960,7 @@ func TestFileStoreCompactionPreservesRedelivery(t *testing.T) {
 			dseq:      2,
 			asflr:     seq - 1,
 			maxdc:     10,
-			pending:   map[uint64]*Pending{seq: {Sequence: 1, Timestamp: time.Now().Add(-time.Minute).UnixNano()}},
+			pending:   map[uint64]Pending{seq: {Sequence: 1, Timestamp: time.Now().Add(-time.Minute).UnixNano()}},
 		}
 		o.addToRedeliverQueue(seq)
 		o.mu.Lock()
