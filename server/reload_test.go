@@ -2193,6 +2193,13 @@ func TestConfigReloadClientAdvertise(t *testing.T) {
 	`)
 	verify("me", orgPort)
 
+	// Update config with a list, the first address is used
+	reloadUpdateConfig(t, s, conf, `
+	listen: "0.0.0.0:-1"
+	client_advertise: ["me1:1", "me2:2"]
+	`)
+	verify("me1", 1)
+
 	// Now remove ClientAdvertise to check that original values
 	// are restored.
 	reloadUpdateConfig(t, s, conf, `listen: "0.0.0.0:-1"`)

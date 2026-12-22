@@ -1206,7 +1206,16 @@ func (o *Options) processConfigFileLine(k string, v any, errors *[]error, warnin
 		o.Host = hp.host
 		o.Port = hp.port
 	case "client_advertise":
-		o.ClientAdvertise = v.(string)
+		advs, err := parseStringArray("client_advertise", tk, &lt, v, errors)
+		if err != nil {
+			return
+		}
+		// An empty list would silently disable advertising.
+		if len(advs) == 0 {
+			*errors = append(*errors, &configErr{tk, "client_advertise list can not be empty"})
+			return
+		}
+		o.ClientAdvertise = strings.Join(advs, ",")
 	case "port":
 		o.Port = int(v.(int64))
 	case "server_name":
@@ -6539,7 +6548,7 @@ func ConfigureOptions(fs *flag.FlagSet, args []string, printVersion, printHelp, 
 	fs.StringVar(&opts.Host, "addr", _EMPTY_, "Network host to listen on.")
 	fs.StringVar(&opts.Host, "a", _EMPTY_, "Network host to listen on.")
 	fs.StringVar(&opts.Host, "net", _EMPTY_, "Network host to listen on.")
-	fs.StringVar(&opts.ClientAdvertise, "client_advertise", _EMPTY_, "Client URL to advertise to other servers.")
+	fs.StringVar(&opts.ClientAdvertise, "client_advertise", _EMPTY_, "Client host[:port] to advertise to other servers, comma-separated for several.")
 	fs.BoolVar(&opts.Debug, "D", false, "Enable Debug logging.")
 	fs.BoolVar(&opts.Debug, "debug", false, "Enable Debug logging.")
 	fs.BoolVar(&opts.Trace, "V", false, "Enable Trace logging.")

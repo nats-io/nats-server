@@ -2442,7 +2442,7 @@ func diffOptions(s *Server, oldOpts, newOpts *Options) ([]option, error) {
 			cliAdv := newValue.(string)
 			if cliAdv != "" {
 				// Validate ClientAdvertise syntax
-				if _, _, err := parseHostPort(cliAdv, 0); err != nil {
+				if _, err := parseHostPorts(cliAdv, 0); err != nil {
 					return nil, fmt.Errorf("invalid ClientAdvertise value of %s, err=%v", cliAdv, err)
 				}
 			}
