@@ -31,7 +31,7 @@ A good pull request includes:
 
 ### AI Policy
 
-We are happy to accept high-quality AI-assisted contributions, but we are not happy to talk to your AI agent during the process. When submitting an issue or a pull request, communicate with us in your own words and [do not meat-proxy](https://nomeatproxy.com). If we wanted to talk to an AI, we can do it ourselves!
+We are happy to accept high-quality AI-assisted contributions. However, when submitting an issue or a pull request, please be considerate of the maintainers, communicate with us in your own words and [do not meat-proxy](https://nomeatproxy.com).
 
 If you are submitting code, we expect you to understand how the code works and that it has been appropriately tested, even if an AI has written or reviewed it. We **will close PRs** that feel in any way sloppy, poorly understood or poorly communicated.
 
