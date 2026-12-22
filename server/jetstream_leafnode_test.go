@@ -134,7 +134,7 @@ func TestJetStreamLeafNodeUniqueServerNameCrossJSDomain(t *testing.T) {
 
 func TestJetStreamLeafNodeJwtPermsAndJSDomains(t *testing.T) {
 	createAcc := func(js bool) (string, string, nkeys.KeyPair) {
-		kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
+		kp, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, oKp.Algorithm())
 		aPub, _ := kp.PublicKey()
 		claim := jwt.NewAccountClaims(aPub)
 		if js {
@@ -748,7 +748,7 @@ leafnodes:{
 		     {url:nats://s1:s1@127.0.0.1:20125, account: SYS, credentials: '%s', deny_imports: foo, deny_exports: bar}]
 }
 `
-	akp, err := nkeys.CreateAccount()
+	akp, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	creds := createUserWithLimit(t, akp, time.Time{}, func(pl *jwt.UserPermissionLimits) {
 		pl.Pub.Deny.Add(jsAllAPI)

@@ -7986,7 +7986,7 @@ func TestGatewayConfigureWriteTimeoutPolicy(t *testing.T) {
 
 func TestGatewayProcessRSubNoBlockingAccountFetch(t *testing.T) {
 	createAccountPubKey := func() string {
-		kp, err := nkeys.CreateAccount()
+		kp, err := nkeys.CreateAccount(nkeys.AlgEd25519)
 		require_NoError(t, err)
 		pubkey, err := kp.ID()
 		require_NoError(t, err)

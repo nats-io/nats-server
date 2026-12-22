@@ -2682,10 +2682,10 @@ func (l *captureRMsgTrace) Tracef(format string, args ...any) {
 
 func TestRoutePerAccount(t *testing.T) {
 
-	akp1, _ := nkeys.CreateAccount()
+	akp1, _ := nkeys.CreateAccount(nkeys.AlgEd25519)
 	acc1, _ := akp1.PublicKey()
 
-	akp2, _ := nkeys.CreateAccount()
+	akp2, _ := nkeys.CreateAccount(nkeys.AlgEd25519)
 	acc2, _ := akp2.PublicKey()
 
 	tmpl := `

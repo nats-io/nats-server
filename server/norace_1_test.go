@@ -765,7 +765,7 @@ func TestNoRaceFetchAccountDoesNotRegisterAccountTwice(t *testing.T) {
 
 	// Let's create a user account.
 	okp, _ := nkeys.FromSeed(oSeed)
-	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
+	akp, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, okp.Algorithm())
 	pub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(pub)
 	jwt, _ := nac.Encode(okp)
@@ -8203,7 +8203,7 @@ func testNoRaceRoutePerAccount(t *testing.T, useWildCard bool) {
 
 	accounts := make([]string, 5)
 	for i := 0; i < 5; i++ {
-		akp, _ := nkeys.CreateAccount()
+		akp, _ := nkeys.CreateAccount(nkeys.AlgEd25519)
 		pub, _ := akp.PublicKey()
 		accounts[i] = pub
 	}

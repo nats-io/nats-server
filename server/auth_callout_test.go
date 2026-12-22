@@ -561,7 +561,7 @@ func TestAuthCalloutMQTTJwtPassedInConnectOptions(t *testing.T) {
 		}
 	`, storeDir)
 
-	ukp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	ukp, err := nkeys.CreatePair(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	upub, err := ukp.PublicKey()
 	require_NoError(t, err)
@@ -1255,7 +1255,7 @@ func TestAuthCalloutVerifiedUserCalloutsWithSig(t *testing.T) {
 // For creating the authorized users in operator mode.
 func createAuthServiceUser(t *testing.T, accKp nkeys.KeyPair) (pub, creds string) {
 	t.Helper()
-	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, accKp.Algorithm())
+	ukp, _ := nkeys.CreatePair(nkeys.PrefixByteUser, accKp.Algorithm())
 	seed, _ := ukp.Seed()
 	upub, _ := ukp.PublicKey()
 	uclaim := newJWTTestUserClaims()
@@ -1279,7 +1279,7 @@ func createBasicAccountLeaf(t *testing.T, accKp nkeys.KeyPair) (creds string) {
 
 func createBasicAccountBearer(t *testing.T, accKp nkeys.KeyPair) string {
 	t.Helper()
-	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, accKp.Algorithm())
+	ukp, _ := nkeys.CreatePair(nkeys.PrefixByteUser, accKp.Algorithm())
 	upub, _ := ukp.PublicKey()
 	uclaim := newJWTTestUserClaims()
 	uclaim.Name = "default_sentinel"
@@ -1299,7 +1299,7 @@ func createBasicAccountBearer(t *testing.T, accKp nkeys.KeyPair) string {
 
 func createBasicAccount(t *testing.T, name string, accKp nkeys.KeyPair, addDeny bool) (creds string) {
 	t.Helper()
-	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, accKp.Algorithm())
+	ukp, _ := nkeys.CreatePair(nkeys.PrefixByteUser, accKp.Algorithm())
 	seed, _ := ukp.Seed()
 	upub, _ := ukp.PublicKey()
 	uclaim := newJWTTestUserClaims()
@@ -1332,7 +1332,7 @@ func TestAuthCalloutOperatorModeInvalidSentinelDoesNotCallout(t *testing.T) {
 	authJWT, err := authClaim.Encode(oKp)
 	require_NoError(t, err)
 
-	sentinel, err := nkeys.CreateUser()
+	sentinel, err := nkeys.CreateUser(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	sentinelPub, err := sentinel.PublicKey()
 	require_NoError(t, err)
@@ -1386,7 +1386,7 @@ func TestAuthCalloutOperatorModeInvalidSentinelDoesNotCallout(t *testing.T) {
 
 func createScopedUser(t *testing.T, accKp nkeys.KeyPair, sk nkeys.KeyPair) (creds string) {
 	t.Helper()
-	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, sk.Algorithm())
+	ukp, _ := nkeys.CreatePair(nkeys.PrefixByteUser, sk.Algorithm())
 	seed, _ := ukp.Seed()
 	upub, _ := ukp.PublicKey()
 	uclaim := newJWTTestUserClaims()
@@ -1634,7 +1634,7 @@ func TestAuthCalloutOperatorModeBasics(t *testing.T) {
 
 	// this provides no sentinel (ie. default sentinel used), allowing to provide a nkey that will be used in the nonce challenge
 	// we make sure that the nkey is not rejected, and the connection should succeed if nonce challenge can be verified.
-	nkUsr, err := nkeys.CreateUser()
+	nkUsr, err := nkeys.CreateUser(nkeys.AlgEd25519)
 	require_NoError(t, err)
 	nkPub, err := nkUsr.PublicKey()
 	require_NoError(t, err)
@@ -2781,7 +2781,7 @@ func TestAuthCalloutOperatorModeAuthUserNkeyInjectionDoesNotSkipCallout(t *testi
 	defer ac.Cleanup()
 
 	// An ordinary user in the AUTH account, which must go through the callout.
-	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
+	ukp, _ := nkeys.CreatePair(nkeys.PrefixByteUser, akp.Algorithm())
 	upubOrdinary, _ := ukp.PublicKey()
 	uclaim := newJWTTestUserClaims()
 	uclaim.Name = "ordinary"
@@ -3170,7 +3170,7 @@ func TestAuthCalloutBadServer(t *testing.T) {
 
 	handler := func(m *nats.Msg) {
 		user, _, _, _, _ := decodeAuthRequest(t, m.Data)
-		skp, err := nkeys.CreateServer()
+		skp, err := nkeys.CreateServer(nkeys.AlgEd25519)
 		require_NoError(t, err)
 		spk, err := skp.PublicKey()
 		require_NoError(t, err)
@@ -3221,7 +3221,7 @@ func TestAuthCalloutBadUser(t *testing.T) {
 
 	handler := func(m *nats.Msg) {
 		_, si, _, _, _ := decodeAuthRequest(t, m.Data)
-		kp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+		kp, err := nkeys.CreatePair(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 		require_NoError(t, err)
 		upk, err := kp.PublicKey()
 		require_NoError(t, err)
@@ -4233,7 +4233,7 @@ func TestAuthCalloutOperatorModeMismatchedCalloutCreds(t *testing.T) {
 
 	// Create mismatched creds for the auth service user:
 	// JWT with the auth user's public key, but a different seed.
-	ukpBad, _ := nkeys.CreateUser()
+	ukpBad, _ := nkeys.CreateUser(nkeys.AlgEd25519)
 	seedBad, _ := ukpBad.Seed()
 
 	uclaim := newJWTTestUserClaims()
@@ -4508,10 +4508,10 @@ func TestAuthCalloutLeafNodeOperatorModeMismatchedCreds(t *testing.T) {
 
 	// Now create a leaf with mismatched JWT/seed - JWT from one user,
 	// seed from another. This should not crash the server.
-	ukp1, _ := nkeys.CreateUser()
+	ukp1, _ := nkeys.CreateUser(nkeys.AlgEd25519)
 	seed1, _ := ukp1.Seed()
 
-	ukp2, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, ckp.Algorithm())
+	ukp2, _ := nkeys.CreatePair(nkeys.PrefixByteUser, ckp.Algorithm())
 	upub2, _ := ukp2.PublicKey()
 
 	// Create JWT for user2 but pair with seed from user1.
@@ -5354,10 +5354,10 @@ func (lingerDialer) Dial(network, address string) (net.Conn, error) {
 }
 
 func TestAuthCalloutPQDualXKeyAndCutover(t *testing.T) {
-	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opPQ, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	opPQPub, _ := opPQ.PublicKey()
-	sysKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	sysKP, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	sysPub, _ := sysKP.PublicKey()
 	sysID, _ := sysKP.ID()
 	oc := jwt.NewOperatorClaims(opPQPub)
@@ -5371,25 +5371,25 @@ func TestAuthCalloutPQDualXKeyAndCutover(t *testing.T) {
 	require_NoError(t, err)
 
 	// Migrated callout account: immutable sub = A_old, PQ principal = P1, A_old temporarily in SigningKeys, plus PQ SK & scoped SK.
-	accOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	accOld, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	accOldPub, _ := accOld.PublicKey()
-	accP1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accP1, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	accP1Pub, _ := accP1.PublicKey()
-	accSK, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accSK, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	accSKPub, _ := accSK.PublicKey()
-	accScopedSK, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accScopedSK, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	accScopedSKPub, _ := accScopedSK.PublicKey()
 
 	// Auth service users: one classical Ed25519 + one PQ ML-DSA-44.
-	svcEd, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	svcEd, _ := nkeys.CreatePair(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	svcEdPub, _ := svcEd.PublicKey()
-	svcPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	svcPQ, _ := nkeys.CreatePair(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
 	svcPQPub, _ := svcPQ.PublicKey()
 	svcPQID, _ := svcPQ.ID()
 	svcPQSeed, _ := svcPQ.Seed()
 
 	// Sentinel user for unauthenticated clients to trigger callout.
-	sentKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	sentKP, _ := nkeys.CreatePair(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	sentPub, _ := sentKP.PublicKey()
 	sentUC := jwt.NewUserClaims(sentPub)
 	sentUC.BearerToken = true
@@ -5397,7 +5397,7 @@ func TestAuthCalloutPQDualXKeyAndCutover(t *testing.T) {
 	sentJWT, err := sentUC.Encode(accSK)
 	require_NoError(t, err)
 
-	xwingKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteCurve, nkeys.AlgXWingMLDSA44)
+	xwingKP, err := nkeys.CreatePair(nkeys.PrefixByteCurve, nkeys.AlgXWingMLDSA44)
 	require_NoError(t, err)
 	xwingPub, _ := xwingKP.PublicKey()
 
@@ -5660,14 +5660,14 @@ func TestAuthCalloutNegativeSignerChecks(t *testing.T) {
 			if alg.encrypted && fips140.Enabled() {
 				t.Skip("server xkeys are disabled under strict FIPS 140-3")
 			}
-			opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, alg.alg)
+			opKP, err := nkeys.CreatePair(nkeys.PrefixByteOperator, alg.alg)
 			require_NoError(t, err)
 			opPub, _ := opKP.PublicKey()
-			opSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, alg.alg)
+			opSK, err := nkeys.CreatePair(nkeys.PrefixByteOperator, alg.alg)
 			require_NoError(t, err)
 			opSKPub, _ := opSK.PublicKey()
 
-			sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, alg.alg)
+			sysKP, err := nkeys.CreatePair(nkeys.PrefixByteAccount, alg.alg)
 			require_NoError(t, err)
 			sysPub, _ := sysKP.PublicKey()
 			sysID, _ := sysKP.ID()
@@ -5685,23 +5685,23 @@ func TestAuthCalloutNegativeSignerChecks(t *testing.T) {
 			sysJWT, err := sysAC.Encode(opSK)
 			require_NoError(t, err)
 
-			accKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, alg.alg)
+			accKP, err := nkeys.CreatePair(nkeys.PrefixByteAccount, alg.alg)
 			require_NoError(t, err)
 			accPub, _ := accKP.PublicKey()
 			accID, _ := accKP.ID()
 
-			unscopedSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, alg.alg)
+			unscopedSK, err := nkeys.CreatePair(nkeys.PrefixByteAccount, alg.alg)
 			require_NoError(t, err)
 			unscopedSKPub, _ := unscopedSK.PublicKey()
 
-			scopedSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, alg.alg)
+			scopedSK, err := nkeys.CreatePair(nkeys.PrefixByteAccount, alg.alg)
 			require_NoError(t, err)
 			scopedSKPub, _ := scopedSK.PublicKey()
 
-			unknownKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, alg.alg)
+			unknownKP, err := nkeys.CreatePair(nkeys.PrefixByteAccount, alg.alg)
 			require_NoError(t, err)
 
-			svcUser, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, alg.alg)
+			svcUser, err := nkeys.CreatePair(nkeys.PrefixByteUser, alg.alg)
 			require_NoError(t, err)
 			svcUserPub, _ := svcUser.PublicKey()
 			svcUserID, _ := svcUser.ID()
@@ -5710,7 +5710,7 @@ func TestAuthCalloutNegativeSignerChecks(t *testing.T) {
 			var xkp nkeys.KeyPair
 			var xpub string
 			if alg.encrypted {
-				xkp, err = nkeys.CreatePairWithAlg(nkeys.PrefixByteCurve, alg.xkeyAlg)
+				xkp, err = nkeys.CreatePair(nkeys.PrefixByteCurve, alg.xkeyAlg)
 				require_NoError(t, err)
 				xpub, _ = xkp.PublicKey()
 			}
@@ -5745,7 +5745,7 @@ func TestAuthCalloutNegativeSignerChecks(t *testing.T) {
 			require_NoError(t, os.WriteFile(svcFile, svcCreds, 0600))
 
 			// Sentinel bearer user.
-			sentKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, alg.alg)
+			sentKP, err := nkeys.CreatePair(nkeys.PrefixByteUser, alg.alg)
 			require_NoError(t, err)
 			sentPub, _ := sentKP.PublicKey()
 			sentUC := jwt.NewUserClaims(sentPub)
@@ -5873,12 +5873,12 @@ func TestAuthCalloutNegativeSignerChecks(t *testing.T) {
 		if fips140.Enabled() {
 			t.Skip("server xkeys are disabled under strict FIPS 140-3")
 		}
-		issuerKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+		issuerKP, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 		require_NoError(t, err)
 		issuerPub, _ := issuerKP.PublicKey()
-		otherKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+		otherKP, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 		require_NoError(t, err)
-		xkp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteCurve, nkeys.AlgX25519)
+		xkp, err := nkeys.CreatePair(nkeys.PrefixByteCurve, nkeys.AlgX25519)
 		require_NoError(t, err)
 		xpub, _ := xkp.PublicKey()
 
@@ -5971,11 +5971,11 @@ func TestAuthCalloutAltServerIDSystemRequests(t *testing.T) {
 	// PQ operator -> server primary ID is ML-DSA-44 (NPQ...).
 	// Classical Ed25519 callout account -> server signs callout request with legacy Ed25519 key (N... != s.ID()).
 	// Verify $SYS.REQ.SERVER.<req.Server.ID>.IDZ, VARZ, and KICK all work via the alternate server ID.
-	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	opPQ, err := nkeys.CreatePair(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	opPQPub, _ := opPQ.PublicKey()
 
-	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	sysKP, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	sysPub, _ := sysKP.PublicKey()
 	sysID, _ := sysKP.ID()
@@ -5991,7 +5991,7 @@ func TestAuthCalloutAltServerIDSystemRequests(t *testing.T) {
 	sysJWT, err := sysAC.Encode(opPQ)
 	require_NoError(t, err)
 
-	sysUser, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	sysUser, err := nkeys.CreatePair(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	sysUserPub, _ := sysUser.PublicKey()
 	sysUserSeed, _ := sysUser.Seed()
@@ -6003,10 +6003,10 @@ func TestAuthCalloutAltServerIDSystemRequests(t *testing.T) {
 	require_NoError(t, os.WriteFile(sysFile, sysCreds, 0600))
 
 	// Classical Ed25519 callout account.
-	accEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	accEd, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	accEdPub, _ := accEd.PublicKey()
-	svcEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	svcEd, err := nkeys.CreatePair(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	svcEdPub, _ := svcEd.PublicKey()
 	svcEdSeed, _ := svcEd.Seed()
@@ -6024,7 +6024,7 @@ func TestAuthCalloutAltServerIDSystemRequests(t *testing.T) {
 	acJWT, err := ac.Encode(opPQ)
 	require_NoError(t, err)
 
-	sentEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	sentEd, err := nkeys.CreatePair(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	sentEdPub, _ := sentEd.PublicKey()
 	sentUC := jwt.NewUserClaims(sentEdPub)
@@ -6125,7 +6125,7 @@ func TestAuthCalloutAltServerIDSystemRequests(t *testing.T) {
 
 func TestAuthCalloutAltServerIDSystemRequestsPQIssuerConfigMode(t *testing.T) {
 	// Classical server, ML-DSA-44 config-mode issuer: the request is signed with the server's PQ alt key.
-	issuerKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	issuerKP, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
 	require_NoError(t, err)
 	issuerPub, _ := issuerKP.PublicKey()
 
@@ -6298,7 +6298,7 @@ func TestAuthCalloutPQServerKeyReplacedKeepsServerID(t *testing.T) {
 }
 
 func TestAuthCalloutConfigModeIssuerDisallowedByAllowedAlgorithms(t *testing.T) {
-	issuerEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	issuerEd, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	issuerEdPub, _ := issuerEd.PublicKey()
 
@@ -6362,10 +6362,10 @@ func TestAuthCalloutConfigModeIssuerDisallowedByAllowedAlgorithms(t *testing.T) 
 }
 
 func TestAuthCalloutConfigModeXWingXKeyDisallowedByAllowedAlgorithms(t *testing.T) {
-	issuerEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	issuerEd, err := nkeys.CreatePair(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	issuerEdPub, _ := issuerEd.PublicKey()
-	xkp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteCurve, nkeys.AlgXWingMLDSA44)
+	xkp, err := nkeys.CreatePair(nkeys.PrefixByteCurve, nkeys.AlgXWingMLDSA44)
 	require_NoError(t, err)
 	xpub, _ := xkp.PublicKey()
 

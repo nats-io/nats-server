@@ -159,7 +159,7 @@ func publicKeyFromKeyPair(t *testing.T, pair nkeys.KeyPair) (pkey string) {
 func createAccountForOperatorKey(t *testing.T, s *server.Server, seed []byte) nkeys.KeyPair {
 	t.Helper()
 	okp, _ := nkeys.FromSeed(seed)
-	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
+	akp, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, okp.Algorithm())
 	pub, _ := akp.PublicKey()
 	id, _ := akp.ID()
 	nac := jwt.NewAccountClaims(pub)
@@ -189,7 +189,7 @@ func createUserCreds(t *testing.T, s *server.Server, akp nkeys.KeyPair) nats.Opt
 
 func createUserCredsOption(t *testing.T, s *server.Server, akp nkeys.KeyPair) (nats.Option, string) {
 	t.Helper()
-	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
+	kp, _ := nkeys.CreatePair(nkeys.PrefixByteUser, akp.Algorithm())
 	pub, _ := kp.PublicKey()
 	nuc := jwt.NewUserClaims(pub)
 	ujwt, err := nuc.Encode(akp)
@@ -223,7 +223,7 @@ func TestOperatorServer(t *testing.T) {
 	nc.Close()
 
 	// Now create an account from another operator, this should fail.
-	okp, _ := nkeys.CreateOperator()
+	okp, _ := nkeys.CreateOperator(nkeys.AlgEd25519)
 	seed, _ := okp.Seed()
 	akp = createAccountForOperatorKey(t, s, seed)
 	_, err = nats.Connect(url, createUserCreds(t, s, akp))
@@ -241,7 +241,7 @@ func TestOperatorSystemAccount(t *testing.T) {
 	defer s.Shutdown()
 
 	// Create an account from another operator, this should fail if used as a system account.
-	okp, _ := nkeys.CreateOperator()
+	okp, _ := nkeys.CreateOperator(nkeys.AlgEd25519)
 	seed, _ := okp.Seed()
 	akp := createAccountForOperatorKey(t, s, seed)
 	if err := s.SetSystemAccount(publicKeyFromKeyPair(t, akp)); err == nil {
@@ -318,7 +318,7 @@ func TestOperatorConfigReloadDoesntKillNonce(t *testing.T) {
 func createAccountForConfig(t *testing.T) (string, nkeys.KeyPair) {
 	t.Helper()
 	okp, _ := nkeys.FromSeed(oSeed)
-	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
+	akp, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, okp.Algorithm())
 	pub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(pub)
 	jwt, _ := nac.Encode(okp)
@@ -543,7 +543,7 @@ func TestReloadFailsWithBadAccountsWithMemoryResolver(t *testing.T) {
 	// with expired or otherwise accounts with validation issues.
 	okp, _ := nkeys.FromSeed(oSeed)
 
-	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
+	akp, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, okp.Algorithm())
 	apub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(apub)
 	nac.IssuedAt = time.Now().Add(-10 * time.Second).Unix()
@@ -611,7 +611,7 @@ func TestConnsRequestDoesNotLoadAccountCheckingConnLimits(t *testing.T) {
 
 	// Do this account by hand to add in connection limits
 	okp, _ := nkeys.FromSeed(oSeed)
-	accKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
+	accKP, _ := nkeys.CreatePair(nkeys.PrefixByteAccount, okp.Algorithm())
 	accPub, _ := accKP.PublicKey()
 	nac := jwt.NewAccountClaims(accPub)
 	nac.Limits.Conn = 10
