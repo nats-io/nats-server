@@ -2874,13 +2874,14 @@ func (s *Server) fetchRawAccountClaims(name string) (string, error) {
 	start := time.Now()
 	claimJWT, err := fetchAccount(accResolver, name)
 	fetchTime := time.Since(start)
+	// Quote the name, it can come from a user JWT that isn't verified yet.
 	if fetchTime > time.Second {
-		s.Warnf("Account [%s] fetch took %v", name, fetchTime)
+		s.Warnf("Account %q fetch took %v", name, fetchTime)
 	} else {
-		s.Debugf("Account [%s] fetch took %v", name, fetchTime)
+		s.Debugf("Account %q fetch took %v", name, fetchTime)
 	}
 	if err != nil {
-		s.Warnf("Account fetch failed: %v", err)
+		s.Warnf("Account %q fetch failed: %v", name, err)
 		return "", err
 	}
 	return claimJWT, nil

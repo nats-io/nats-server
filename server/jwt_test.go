@@ -5456,6 +5456,8 @@ func TestJWTAccountFetchTimeout(t *testing.T) {
 			srv, _ := RunServerWithConfig(conf)
 			defer srv.Shutdown()
 			updateJwt(t, srv.ClientURL(), sysCreds, sysjwt, 1) // update system account jwt
+			l := &captureWarnLogger{warn: make(chan string, 10)}
+			srv.SetLogger(l, false, false)
 			start := time.Now()
 			nc, err := nats.Connect(srv.ClientURL(), nats.UserCredentials(aCreds1))
 			if err == nil {
@@ -5467,8 +5469,36 @@ func TestJWTAccountFetchTimeout(t *testing.T) {
 				t.Fatal("expected timeout earlier")
 			}
 			defer nc.Close()
+			warn := require_ChanRead(t, l.warn, time.Second)
+			require_Equal(t, warn, fmt.Sprintf("Account %q fetch failed: fetching jwt timed out", apub))
 		})
 	}
+}
+
+func TestJWTAccountFetchFailedWarningQuotesAccount(t *testing.T) {
+	conf := createConfFile(t, []byte(fmt.Sprintf(`
+		listen: 127.0.0.1:-1
+		operator: %s
+		resolver: MEMORY
+	`, ojwt)))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+	l := &captureWarnLogger{warn: make(chan string, 10)}
+	s.SetLogger(l, false, false)
+
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	seed, _ := ukp.Seed()
+	uclaim := newJWTTestUserClaims()
+	uclaim.Subject, _ = ukp.PublicKey()
+	uclaim.IssuerAccount = "A\n[INF] forged"
+	ujwt, err := uclaim.Encode(akp)
+	require_NoError(t, err)
+
+	_, err = nats.Connect(s.ClientURL(), nats.UserCredentials(genCredsFile(t, ujwt, seed)))
+	require_Error(t, err)
+	warn := require_ChanRead(t, l.warn, time.Second)
+	require_Equal(t, warn, `Account "A\n[INF] forged" fetch failed: will only fetch valid account keys`)
 }
 
 func TestJWTAccountOps(t *testing.T) {
