@@ -2918,8 +2918,9 @@ func (c *client) processPong() {
 	srv := c.srv
 	reorderGWs := c.kind == GATEWAY && c.gw.outbound
 	var ri *routeInfo
-	// For a route with pooling, we may be instructed to start a new route.
-	if c.kind == ROUTER && c.route != nil && c.route.startNewRoute != nil {
+	if c.kind == ROUTER && c.route != nil {
+		c.route.accepted = true
+		// For a route with pooling, we may be instructed to start a new route.
 		ri = c.route.startNewRoute
 		c.route.startNewRoute = nil
 	}
@@ -6831,7 +6832,16 @@ func (c *client) reconnect() {
 		rurl := c.route.url
 		accName := string(c.route.accName)
 		checkRID := accName == _EMPTY_ && srv.getOpts().Cluster.PoolSize < 1 && rid != _EMPTY_
+		accepted := c.route.accepted
 		c.mu.Unlock()
+
+		// If the peer never accepted the route, move on to the route's next address,
+		// which follows rurl as routeAddrs starts with the given one.
+		if rtype == Explicit && !accepted {
+			if addrs := routeAddrs(srv.getOpts(), rurl); len(addrs) > 1 {
+				rurl = addrs[1]
+			}
+		}
 
 		// It is possible that the server is being shutdown.
 		// If so, don't try to reconnect

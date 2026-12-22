@@ -1592,7 +1592,7 @@ func (s *Server) isRouterAuthorized(c *client) bool {
 				return _EMPTY_, false
 			}
 			if opts.Cluster.TLSCheckKnownURLs && isDNSAltName {
-				if dnsAltNameMatches(dnsAltNameLabels(user), opts.Routes) {
+				if dnsAltNameMatches(dnsAltNameLabels(user), allRouteURLs(opts)) {
 					return _EMPTY_, true
 				}
 			}

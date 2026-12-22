@@ -6304,3 +6304,215 @@ func TestRouteAndLeafQueueUnsubCloseRace(t *testing.T) {
 		})
 	}
 }
+
+// routeAddrSwitch has a server B with a route that lists two addresses of A, each of which can be taken down.
+type routeAddrSwitch struct {
+	optsA, optsB         *Options
+	srvA, srvB           *Server
+	addr1, addr2         string
+	addr1Down, addr2Down atomic.Bool
+	dials                atomic.Int32
+}
+
+// startRouteAddrSwitch starts B while A's first address is down, so its routes go through the second.
+func startRouteAddrSwitch(t *testing.T) *routeAddrSwitch {
+	t.Helper()
+	ras := &routeAddrSwitch{optsA: DefaultOptions(), optsB: DefaultOptions()}
+	t.Cleanup(func() {
+		ras.srvB.Shutdown()
+		ras.srvA.Shutdown()
+	})
+	ras.srvA = RunServer(ras.optsA)
+	ras.addr1 = fmt.Sprintf("127.0.0.1:%d", ras.optsA.Cluster.Port)
+	ras.addr2 = fmt.Sprintf("127.0.0.2:%d", ras.optsA.Cluster.Port)
+	ras.addr1Down.Store(true)
+	addRouteAddrs(ras.optsB, ras.addr1, ras.addr2)
+	ras.optsB.Cluster.dialer = ras.dial
+	ras.srvB = RunServer(ras.optsB)
+	checkClusterFormed(t, ras.srvA, ras.srvB)
+	checkRoutesThrough(t, ras.srvB, ras.addr2)
+	return ras
+}
+
+// reloadB reloads B with a route that lists the given addresses, or no route without any.
+func (ras *routeAddrSwitch) reloadB(t *testing.T, addrs ...string) {
+	t.Helper()
+	newOpts := ras.optsB.Clone()
+	newOpts.Routes, newOpts.RouteAlternates = nil, nil
+	if len(addrs) > 0 {
+		addRouteAddrs(newOpts, addrs...)
+	}
+	require_NoError(t, ras.srvB.ReloadOptions(newOpts))
+}
+
+// dial redirects the second address to the first, as A only listens on that one.
+func (ras *routeAddrSwitch) dial(network, address string, timeout time.Duration) (net.Conn, error) {
+	ras.dials.Add(1)
+	switch {
+	case address == ras.addr1 && ras.addr1Down.Load(), address == ras.addr2 && ras.addr2Down.Load():
+		return nil, fmt.Errorf("network down")
+	case address == ras.addr2:
+		address = ras.addr1
+	}
+	return net.DialTimeout(network, address, timeout)
+}
+
+// addRouteAddrs adds a route to o that lists the given addresses.
+func addRouteAddrs(o *Options, addrs ...string) {
+	urls := RoutesFromStr("nats://" + strings.Join(addrs, ",nats://"))
+	o.Routes = append(o.Routes, urls[0])
+	if len(urls) > 1 {
+		if o.RouteAlternates == nil {
+			o.RouteAlternates = make(map[string][]*url.URL)
+		}
+		o.RouteAlternates[urls[0].String()] = urls[1:]
+	}
+}
+
+func clusterRoutes(s *Server) (routes []*client) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	s.forEachRoute(func(r *client) { routes = append(routes, r) })
+	return routes
+}
+
+// checkRoutesThrough waits for s to have all its routes to a peer through host.
+func checkRoutesThrough(t *testing.T, s *Server, host string) {
+	t.Helper()
+	checkFor(t, 5*time.Second, 15*time.Millisecond, func() error {
+		var n int
+		for _, r := range clusterRoutes(s) {
+			r.mu.Lock()
+			if r.route.url != nil && r.route.url.Host == host {
+				n++
+			}
+			r.mu.Unlock()
+		}
+		if n != DEFAULT_ROUTE_POOL_SIZE+1 {
+			return fmt.Errorf("Expected %d routes through %s, got %d", DEFAULT_ROUTE_POOL_SIZE+1, host, n)
+		}
+		return nil
+	})
+}
+
+func TestRouteReconnectThroughRouteAddressList(t *testing.T) {
+	ras := startRouteAddrSwitch(t)
+
+	// The second address goes down, every lost route must reconnect through the first.
+	ras.addr1Down.Store(false)
+	ras.addr2Down.Store(true)
+	for _, r := range clusterRoutes(ras.srvB) {
+		r.closeConnection(ClientClosed)
+	}
+	checkRoutesThrough(t, ras.srvB, ras.addr1)
+	checkClusterFormed(t, ras.srvA, ras.srvB)
+}
+
+func TestRouteTriesNextAddressWhenNotAccepted(t *testing.T) {
+	optsA := DefaultOptions()
+	srvA := RunServer(optsA)
+	defer srvA.Shutdown()
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require_NoError(t, err)
+	defer l.Close()
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			conn.Close()
+		}
+	}()
+	closes := l.Addr().String()
+
+	optsC := DefaultOptions()
+	optsC.Cluster.Name = "other"
+	srvC := RunServer(optsC)
+	defer srvC.Shutdown()
+	otherCluster := fmt.Sprintf("127.0.0.1:%d", optsC.Cluster.Port)
+
+	// Rejecting credentials happens after exchanging INFOs, which is when compression is negotiated.
+	optsD := DefaultOptions()
+	optsD.Cluster.Username, optsD.Cluster.Password = "user", "pwd"
+	srvD := RunServer(optsD)
+	defer srvD.Shutdown()
+	rejects := fmt.Sprintf("127.0.0.1:%d", optsD.Cluster.Port)
+
+	for _, test := range []struct {
+		name        string
+		compression string
+		badAddrs    []string
+	}{
+		{"closes connections", CompressionAccept, []string{closes}},
+		{"other cluster", CompressionAccept, []string{otherCluster}},
+		{"rejects credentials", CompressionAccept, []string{rejects}},
+		{"rejects credentials with s2_auto", CompressionS2Auto, []string{rejects}},
+		{"all", CompressionAccept, []string{closes, otherCluster, rejects}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			optsB := DefaultOptions()
+			optsB.Cluster.Compression.Mode = test.compression
+			optsB.Cluster.Compression.RTTThresholds = defaultCompressionS2AutoRTTThresholds
+			addRouteAddrs(optsB, append(test.badAddrs, fmt.Sprintf("127.0.0.1:%d", optsA.Cluster.Port))...)
+			srvB := RunServer(optsB)
+			defer srvB.Shutdown()
+			checkClusterFormed(t, srvA, srvB)
+		})
+	}
+}
+
+type failingResolver struct{}
+
+func (r *failingResolver) LookupHost(ctx context.Context, host string) ([]string, error) {
+	return nil, fmt.Errorf("no such host")
+}
+
+func TestRouteAddressListTLSName(t *testing.T) {
+	type peer struct{ cert, key, host string }
+	for _, test := range []struct {
+		name  string
+		ca    string
+		peers []peer
+	}{
+		// Each certificate is only valid for its own hostname, not for the IP.
+		{"hostname per route", "sans/ca.pem", []peer{
+			{"sans/dev.pem", "sans/dev-key.pem", "app.nats.dev"},
+			{"sans/prod.pem", "sans/prod-key.pem", "app.nats.prod"},
+		}},
+		// The certificate is only valid for the IP, not for the hostname listed with it.
+		{"falls back to IP", "ca.pem", []peer{
+			{"server-iponly.pem", "server-key-iponly.pem", "a.example.com"},
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			opts := func(p peer) *Options {
+				const dir = "../test/configs/certs/"
+				tc, err := GenTLSConfig(&TLSConfigOpts{CertFile: dir + p.cert, KeyFile: dir + p.key, CaFile: dir + test.ca, Verify: true})
+				require_NoError(t, err)
+				tc.RootCAs = tc.ClientCAs
+				o := DefaultOptions()
+				o.Cluster.TLSConfig, o.Cluster.TLSTimeout = tc, 2
+				return o
+			}
+			// The hostnames don't resolve, so B can only connect to the IPs.
+			optsB := opts(test.peers[0])
+			optsB.Cluster.resolver = &failingResolver{}
+			var ips []string
+			for _, p := range test.peers {
+				o := opts(p)
+				s := RunServer(o)
+				defer s.Shutdown()
+				ip := fmt.Sprintf("127.0.0.1:%d", o.Cluster.Port)
+				addRouteAddrs(optsB, ip, p.host+":6222")
+				ips = append(ips, ip)
+			}
+			srvB := RunServer(optsB)
+			defer srvB.Shutdown()
+			for _, ip := range ips {
+				checkRoutesThrough(t, srvB, ip)
+			}
+		})
+	}
+}
