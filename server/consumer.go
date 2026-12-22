@@ -7472,6 +7472,12 @@ func (o *consumer) checkStateForInterestStream(ss *StreamState) error {
 				if didRemove && retryAsflr == 0 {
 					retryAsflr = seq
 				}
+				// A message that reached max deliveries is kept (see needAck), so don't move the check floor past it.
+				if retryAsflr == 0 {
+					if _, ok := state.Redelivered[seq]; ok {
+						retryAsflr = seq
+					}
+				}
 			} else if seq <= dflr {
 				// Store the first entry above our ack floor, so we don't need to look it up again on retryAsflr=0.
 				if retryAsflr == 0 {
