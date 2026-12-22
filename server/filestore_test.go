@@ -2984,9 +2984,7 @@ func TestFileStoreConsumerEncodeDecodeRedeliveredAtAckFloor(t *testing.T) {
 
 	rstate, err := decodeConsumerState(buf)
 	require_NoError(t, err)
-	if !reflect.DeepEqual(state, rstate) {
-		t.Fatalf("States do not match: %+v vs %+v", state, rstate)
-	}
+	require_True(t, reflect.DeepEqual(state, rstate))
 }
 
 func TestFileStoreConsumerEncodeDecodePendingBelowStreamAckFloor(t *testing.T) {
