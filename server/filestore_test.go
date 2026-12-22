@@ -19820,34 +19820,45 @@ func TestFileStoreEraseMsgCacheExpiredDuringTombstoneWrite(t *testing.T) {
 	fs.Stop()
 }
 
-// Delete renames the store directory, but syncBlocks fsyncs outside fs.mu, so
-// stopping the store must wait for an in-flight sync before the directory can
-// be moved away underneath it.
+// Delete renames the store directory, but syncBlocks and _writeFullState perform
+// file I/O outside fs.mu, so stopping the store must wait for them before the
+// directory can be moved away underneath them.
 func TestFileStoreStopWaitsForInflightSync(t *testing.T) {
-	fs, err := newFileStore(
-		FileStoreConfig{StoreDir: t.TempDir(), SyncInterval: time.Hour},
-		StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage})
-	require_NoError(t, err)
-	defer fs.Delete(true)
+	for _, tc := range []struct {
+		name string
+		lock func(*fileStore) *sync.Mutex
+	}{
+		{"syncBlocks", func(fs *fileStore) *sync.Mutex { return &fs.syncMu }},
+		{"writeFullState", func(fs *fileStore) *sync.Mutex { return &fs.wfsmu }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, err := newFileStore(
+				FileStoreConfig{StoreDir: t.TempDir(), SyncInterval: time.Hour},
+				StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage})
+			require_NoError(t, err)
+			defer fs.Delete(true)
 
-	_, _, err = fs.StoreMsg("foo", nil, []byte("Hello World"), 0)
-	require_NoError(t, err)
+			_, _, err = fs.StoreMsg("foo", nil, []byte("Hello World"), 0)
+			require_NoError(t, err)
 
-	// Stand in for a running syncBlocks.
-	fs.syncMu.Lock()
-	deleteDone := make(chan error, 1)
-	go func() { deleteDone <- fs.Delete(true) }()
+			// Stand in for a running syncBlocks or _writeFullState.
+			mu := tc.lock(fs)
+			mu.Lock()
+			deleteDone := make(chan error, 1)
+			go func() { deleteDone <- fs.Delete(true) }()
 
-	select {
-	case <-deleteDone:
-		t.Fatal("Delete did not wait for the in-flight sync")
-	case <-time.After(100 * time.Millisecond):
+			select {
+			case <-deleteDone:
+				t.Fatalf("Delete did not wait for in-flight %s", tc.name)
+			case <-time.After(100 * time.Millisecond):
+			}
+			_, err = os.Stat(fs.fcfg.StoreDir)
+			require_NoError(t, err)
+
+			mu.Unlock()
+			require_NoError(t, <-deleteDone)
+		})
 	}
-	_, err = os.Stat(fs.fcfg.StoreDir)
-	require_NoError(t, err)
-
-	fs.syncMu.Unlock()
-	require_NoError(t, <-deleteDone)
 }
 
 func testFileStoreConcurrentCompaction(t *testing.T, read func(*fileStore, uint64) error) {
@@ -20115,4 +20126,134 @@ func TestFileStoreFlushStreamStateLoopPermissionErrorNoDeadlock(t *testing.T) {
 		}
 		return nil
 	})
+}
+
+func TestFileStoreWriteFullStateAtomicPreservesExistingIndexOnFailure(t *testing.T) {
+	sd := t.TempDir()
+	cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+	fs, err := newFileStore(FileStoreConfig{StoreDir: sd}, cfg)
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	_, _, err = fs.StoreMsg("foo", nil, []byte("msg-1"), 0)
+	require_NoError(t, err)
+	require_NoError(t, fs.forceWriteFullState())
+
+	indexPath := filepath.Join(sd, msgDir, streamStreamStateFile)
+	tmpPath := indexPath + ".tmp"
+
+	origBytes, err := os.ReadFile(indexPath)
+	require_NoError(t, err)
+	require_True(t, len(origBytes) > 0)
+	_, err = os.Stat(tmpPath)
+	require_True(t, os.IsNotExist(err))
+
+	// Block temp file creation by placing a directory at index.db.tmp.
+	require_NoError(t, os.Mkdir(tmpPath, defaultDirPerms))
+	_, _, err = fs.StoreMsg("foo", nil, []byte("msg-2"), 0)
+	require_NoError(t, err)
+
+	require_Error(t, fs.forceWriteFullState())
+
+	// Existing index.db must remain intact (never truncated in place).
+	afterErrBytes, err := os.ReadFile(indexPath)
+	require_NoError(t, err)
+	require_True(t, bytes.Equal(afterErrBytes, origBytes))
+
+	// Dirty state remains pending so a subsequent retry writes the new state.
+	require_NoError(t, os.Remove(tmpPath))
+	require_NoError(t, fs.forceWriteFullState())
+	updatedBytes, err := os.ReadFile(indexPath)
+	require_NoError(t, err)
+	require_False(t, bytes.Equal(updatedBytes, origBytes))
+	_, err = os.Stat(tmpPath)
+	require_True(t, os.IsNotExist(err))
+}
+
+func TestFileStoreWriteFullStateSyncsOnWriteAndPeriodicSync(t *testing.T) {
+	if !canFsyncDirectories || os.Geteuid() == 0 {
+		t.Skip("Requires directory syncs and permission checks")
+	}
+
+	for _, tc := range []struct {
+		name        string
+		syncAlways  bool
+		syncOnFlush bool
+		expectSync  bool
+	}{
+		{"Periodic", false, false, false},
+		{"SyncAlways", true, false, true},
+		{"SyncOnFlush", true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fcfg := FileStoreConfig{
+				StoreDir:     t.TempDir(),
+				SyncAlways:   tc.syncAlways,
+				SyncOnFlush:  tc.syncOnFlush,
+				SyncInterval: time.Hour,
+			}
+			cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+			fs, err := newFileStore(fcfg, cfg)
+			require_NoError(t, err)
+			mdir := filepath.Join(fcfg.StoreDir, msgDir)
+			t.Cleanup(func() {
+				os.Chmod(mdir, defaultDirPerms)
+				fs.Stop()
+			})
+
+			_, _, err = fs.StoreMsg("foo", nil, []byte("ok"), 0)
+			require_NoError(t, err)
+			// Clear block sync flags so subsequent syncBlocks only exercises index.db.
+			fs.syncBlocks()
+
+			// Mode 0300 allows renaming/opening index.db while making syncDir(mdir) fail.
+			require_NoError(t, os.Chmod(mdir, 0o300))
+
+			err = fs.forceWriteFullState()
+			if tc.expectSync {
+				require_Error(t, err, os.ErrPermission)
+				_, statErr := os.Stat(filepath.Join(mdir, streamStreamStateFile))
+				require_NoError(t, statErr)
+
+				// Already synced on write, so periodic syncBlocks does not re-sync index.db.
+				fs.syncBlocks()
+				fs.mu.RLock()
+				werr := fs.werr
+				fs.mu.RUnlock()
+				require_NoError(t, werr)
+			} else {
+				require_NoError(t, err)
+				// Periodic syncBlocks must sync both index.db and its directory entry.
+				fs.syncBlocks()
+				fs.mu.RLock()
+				werr := fs.werr
+				fs.mu.RUnlock()
+				require_Error(t, werr, os.ErrPermission)
+			}
+		})
+	}
+}
+
+func TestFileStoreTruncateResetClearsIndex(t *testing.T) {
+	fcfg := FileStoreConfig{StoreDir: t.TempDir()}
+	cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+	fs, err := newFileStore(fcfg, cfg)
+	require_NoError(t, err)
+
+	_, err = fs.SkipMsg(0)
+	require_NoError(t, err)
+	require_NoError(t, fs.forceWriteFullState())
+	require_Equal(t, fs.State().LastSeq, 1)
+
+	require_NoError(t, fs.Truncate(0))
+	require_NoError(t, fs.Stop())
+
+	fs, err = newFileStore(fcfg, cfg)
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	require_Equal(t, fs.State().LastSeq, 0)
+	seq, _, err := fs.StoreMsg("foo", nil, nil, 0)
+	require_NoError(t, err)
+	require_Equal(t, seq, 1)
 }

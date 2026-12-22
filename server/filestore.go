@@ -204,7 +204,7 @@ type fileStore struct {
 	bim         map[uint32]*msgBlock
 	psim        *stree.SubjectTree[psi]
 	tsl         int
-	wfsmu       sync.Mutex   // Only one writeFullState at a time to protect from overwrites.
+	wfsmu       sync.Mutex   // Serializes index.db access and destructive msgs/ ops (syncMu -> wfsmu -> fs.mu).
 	wfsrun      atomic.Int64 // Is writeFullState already running? For timer check only
 	wfsadml     int          // writeFullState average dmap length, protected by wfsmu.
 	hh          *highwayhash.Digest64
@@ -8522,6 +8522,7 @@ func (fs *fileStore) syncBlocks() {
 	}
 	blks := append([]*msgBlock(nil), fs.blks...)
 	lmb, firstMoved, firstSeq := fs.lmb, fs.firstMoved, fs.state.FirstSeq
+	syncIndex := !fs.syncAlways.Load() && !fs.syncOnFlush.Load()
 	// Clear first moved.
 	fs.firstMoved = false
 	fs.mu.Unlock()
@@ -8695,36 +8696,28 @@ func (fs *fileStore) syncBlocks() {
 	if fs.isClosed() {
 		return
 	}
+	if syncIndex {
+		fs.wfsmu.Lock()
+		defer fs.wfsmu.Unlock()
+	}
 	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	fs.setSyncTimer()
+	if fs.isClosed() {
+		fs.mu.Unlock()
+		return
+	}
+	if !fs.closing {
+		fs.setSyncTimer()
+	}
 	if markDirty {
 		fs.dirty++
 	}
+	fs.mu.Unlock()
 
-	// Sync state file if we are not running with sync always.
-	if !fs.syncAlways.Load() {
+	// Sync state file and its directory entry if we are not syncing on write.
+	if syncIndex {
 		fn := filepath.Join(fs.fcfg.StoreDir, msgDir, streamStreamStateFile)
-		var fd *os.File
-		var err error
-		fs.dios.acquire()
-		fd, err = os.OpenFile(fn, os.O_RDWR, defaultFilePerms)
-		fs.dios.release()
-		if err != nil && !os.IsNotExist(err) {
-			fs.setWriteErr(err)
-			return
-		}
-		if fd != nil {
-			if err = fd.Sync(); err != nil {
-				// Close fd, but ignore its error since sync takes precedence.
-				_ = fd.Close()
-				fs.setWriteErr(err)
-				return
-			}
-			if err = fd.Close(); err != nil {
-				fs.setWriteErr(err)
-				return
-			}
+		if err := fs.syncFileAndDir(fn); err != nil {
+			storeFsWerr(err)
 		}
 	}
 }
@@ -11081,9 +11074,11 @@ func (fs *fileStore) Purge() (uint64, error) {
 }
 
 func (fs *fileStore) purge(fseq uint64) (uint64, error) {
+	fs.wfsmu.Lock()
 	fs.mu.Lock()
 	if fs.isClosed() {
 		fs.mu.Unlock()
+		fs.wfsmu.Unlock()
 		return 0, ErrStoreClosed
 	}
 	cb := fs.scb
@@ -11091,9 +11086,11 @@ func (fs *fileStore) purge(fseq uint64) (uint64, error) {
 	if err != nil {
 		fs.setWriteErr(err)
 		fs.mu.Unlock()
+		fs.wfsmu.Unlock()
 		return purged, err
 	}
 	fs.mu.Unlock()
+	fs.wfsmu.Unlock()
 
 	// Force a new index.db to be written.
 	if purged > 0 {
@@ -11296,9 +11293,11 @@ func (fs *fileStore) Compact(seq uint64) (uint64, error) {
 func (fs *fileStore) compact(seq uint64) (uint64, error) {
 	var err error
 	var purged, bytes uint64
+	fs.wfsmu.Lock()
 	fs.mu.Lock()
 	if fs.isClosed() {
 		fs.mu.Unlock()
+		fs.wfsmu.Unlock()
 		return 0, ErrStoreClosed
 	}
 	if seq == 0 || seq > fs.state.LastSeq {
@@ -11309,10 +11308,12 @@ func (fs *fileStore) compact(seq uint64) (uint64, error) {
 	if err != nil {
 		fs.setWriteErr(err)
 		fs.mu.Unlock()
+		fs.wfsmu.Unlock()
 		return purged, err
 	}
 	cb := fs.scb
 	fs.mu.Unlock()
+	fs.wfsmu.Unlock()
 
 	// Force a new index.db to be written.
 	if purged > 0 {
@@ -11585,11 +11586,14 @@ SKIP:
 
 // Will completely reset our store.
 func (fs *fileStore) reset() error {
+	fs.wfsmu.Lock()
 	fs.mu.Lock()
 	if fs.isClosed() {
 		fs.mu.Unlock()
+		fs.wfsmu.Unlock()
 		return ErrStoreClosed
 	}
+	_ = os.Remove(filepath.Join(fs.fcfg.StoreDir, msgDir, streamStreamStateFile))
 
 	var purged, bytes uint64
 	cb := fs.scb
@@ -11602,6 +11606,7 @@ func (fs *fileStore) reset() error {
 		mb.mu.Unlock()
 		if err != nil {
 			fs.mu.Unlock()
+			fs.wfsmu.Unlock()
 			return err
 		}
 	}
@@ -11629,6 +11634,7 @@ func (fs *fileStore) reset() error {
 	}
 
 	fs.mu.Unlock()
+	fs.wfsmu.Unlock()
 
 	if cb != nil {
 		cb(-int64(purged), -int64(bytes), 0, _EMPTY_)
@@ -11774,6 +11780,14 @@ func (fs *fileStore) Truncate(seq uint64) (rerr error) {
 	if seq == 0 {
 		return fs.reset()
 	}
+
+	fs.wfsmu.Lock()
+	wfsmuLocked := true
+	defer func() {
+		if wfsmuLocked {
+			fs.wfsmu.Unlock()
+		}
+	}()
 
 	fs.mu.Lock()
 	if fs.isClosed() {
@@ -12009,6 +12023,8 @@ SKIP:
 
 	cb := fs.scb
 	fs.mu.Unlock()
+	wfsmuLocked = false
+	fs.wfsmu.Unlock()
 
 	// Force a new index.db to be written.
 	if purged > 0 {
@@ -12805,7 +12821,7 @@ func (fs *fileStore) _writeFullState(force bool) error {
 
 	start := time.Now()
 	fs.mu.RLock()
-	if fs.dirty == 0 {
+	if fs.isClosed() || fs.dirty == 0 {
 		fs.mu.RUnlock()
 		return nil
 	}
@@ -12970,8 +12986,9 @@ func (fs *fileStore) _writeFullState(force bool) error {
 	hh.Write(buf)
 	buf = hh.Sum(buf)
 
-	// Snapshot prior dirty count.
+	// Snapshot prior dirty count and durability mode under fs.mu.RLock().
 	priorDirty := fs.dirty
+	syncWrite := fs.syncAlways.Load() || fs.syncOnFlush.Load()
 
 	statesEqual := trackingStatesEqual(&fs.state, &mstate)
 	// Release lock.
@@ -12994,13 +13011,8 @@ func (fs *fileStore) _writeFullState(force bool) error {
 		fs.warn("WriteFullState took %v (%d bytes)", took.Round(time.Millisecond), len(buf))
 	}
 
-	// Write our update index.db
-	// Protect with dios.
-	fs.dios.acquire()
-	err := os.WriteFile(fn, buf, defaultFilePerms)
-	// if file system is not writable isPermissionError is set to true
-	fs.dios.release()
-	if err != nil {
+	// Write our updated index.db atomically (and sync when configured).
+	if err := writeAtomically(fs.dios, fn, buf, defaultFilePerms, syncWrite); err != nil {
 		return err
 	}
 
@@ -13300,13 +13312,15 @@ func (fs *fileStore) stop(delete, writeState bool) error {
 	cb, bytes := fs.scb, int64(fs.state.Bytes)
 	fs.mu.Unlock()
 
-	// Wait for any in-flight syncBlocks to finish now that we are marked
-	// closed. This ensures a Delete can't remove or rename directories from
-	// underneath a running sync. Any sync starting after this sees closed and
-	// returns immediately. Must not hold fs.mu here, syncBlocks acquires
-	// syncMu before fs.mu.
+	// Wait for any in-flight syncBlocks or _writeFullState to finish now that
+	// we are marked closed. This ensures a Delete can't remove or rename
+	// directories from underneath them. Any starting after this see closed and
+	// return immediately. Must not hold fs.mu here, as both acquire their locks
+	// before fs.mu.
 	fs.syncMu.Lock()
 	fs.syncMu.Unlock() //nolint:staticcheck // Only waiting for in-flight syncBlocks.
+	fs.wfsmu.Lock()
+	fs.wfsmu.Unlock() //nolint:staticcheck // Only waiting for in-flight _writeFullState.
 
 	fs.cmu.Lock()
 	var _cfs [256]ConsumerStore
@@ -13450,7 +13464,11 @@ func (fs *fileStore) streamSnapshot(w io.WriteCloser, includeConsumers bool, err
 	if err := fs.forceWriteFullState(); err == nil {
 		const minLen = 32
 		sfn := filepath.Join(fs.fcfg.StoreDir, msgDir, streamStreamStateFile)
-		if buf, err := os.ReadFile(sfn); err == nil && len(buf) >= minLen {
+		// Hold wfsmu so a concurrent rename of index.db cannot collide with ReadFile on Windows.
+		fs.wfsmu.Lock()
+		buf, err := os.ReadFile(sfn)
+		fs.wfsmu.Unlock()
+		if err == nil && len(buf) >= minLen {
 			fs.mu.Lock()
 			if fs.aek != nil {
 				ns := fs.aek.NonceSize()
