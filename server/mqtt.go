@@ -4003,7 +4003,7 @@ func (c *client) mqttParseConnect(r *mqttReader, hasMappings bool) (byte, *mqttC
 		// Convert MQTT topic to NATS subject
 		cp.will.subject, err = mqttTopicToNATSPubSubject(topic)
 		if err != nil {
-			return 0, nil, err
+			return 0, nil, fmt.Errorf("invalid Will topic %q: %w", topic, err)
 		}
 		// Check for subject mapping.
 		if hasMappings {
