@@ -9881,11 +9881,11 @@ func (fs *fileStore) loadLastLocked(subj string, sm *StoreMsg) (lsm *StoreMsg, e
 // The sequence is zero if no message matches. Subject should be non empty and not ">".
 // Lock should be held.
 func (fs *fileStore) lastSeqLocked(subj string) (*msgBlock, uint64, error) {
-	if fs.isClosed() || fs.lmb == nil {
+	if fs.isClosed() {
 		return nil, 0, ErrStoreClosed
 	}
 
-	if len(fs.blks) == 0 {
+	if len(fs.blks) == 0 || fs.lmb == nil {
 		return nil, 0, ErrStoreMsgNotFound
 	}
 
@@ -10018,16 +10018,25 @@ func (fs *fileStore) LoadLastSeq(subject string) (uint64, error) {
 	// Load the message to only return it if it still exists, like LoadLastMsg.
 	if subject == _EMPTY_ || subject == fwcs {
 		var smv StoreMsg
-		sm, err := fs.LoadLastMsg(subject, &smv)
-		if sm == nil {
+		sm, err := fs.msgForSeq(fs.lastSeq(), &smv)
+		if err != nil {
+			if err == errDeletedMsg || err == ErrStoreEOF {
+				return 0, ErrStoreMsgNotFound
+			}
 			return 0, err
+		}
+		if sm == nil {
+			return 0, ErrStoreMsgNotFound
 		}
 		return sm.seq, nil
 	}
 
 	fs.mu.RLock()
-	_, seq, _ := fs.lastSeqLocked(subject)
+	_, seq, err := fs.lastSeqLocked(subject)
 	fs.mu.RUnlock()
+	if err != nil {
+		return 0, err
+	}
 	if seq == 0 {
 		return 0, ErrStoreMsgNotFound
 	}
