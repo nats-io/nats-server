@@ -5113,6 +5113,65 @@ func TestMQTTWillOnShutdown(t *testing.T) {
 	}
 }
 
+func TestMQTTOfflineMessagesOnShutdown(t *testing.T) {
+	o := testMQTTDefaultOptions()
+	s := testMQTTRunServer(t, o)
+	defer func() { s.Shutdown() }()
+
+	pub, pr := testMQTTConnect(t, &mqttConnInfo{clientID: "publisher", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
+	defer pub.Close()
+	testMQTTCheckConnAck(t, pr, mqttConnAckRCConnectionAccepted, false)
+	testMQTTSub(t, 1, pub, pr, []*mqttFilter{{filter: "other", qos: 1}}, []byte{1})
+	mset, err := s.GlobalAccount().lookupStream(mqttStreamName)
+	require_NoError(t, err)
+	consumers := mset.getConsumers()
+	require_Equal(t, len(consumers), 1)
+
+	sub := &mqttConnInfo{clientID: "offline", cleanSess: false}
+	mc, r := testMQTTConnect(t, sub, o.MQTT.Host, o.MQTT.Port)
+	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
+	testMQTTSub(t, 1, mc, r, []*mqttFilter{{filter: "data/#", qos: 1}}, []byte{1})
+	testMQTTDisconnect(t, mc, nil)
+	mc.Close()
+
+	msgs := []string{"one", "two", "three"}
+	for i, msg := range msgs {
+		testMQTTPublish(t, pub, pr, 1, false, false, "data/x", uint16(i+1), []byte(msg))
+	}
+	require_Equal(t, mset.state().Msgs, uint64(len(msgs)))
+
+	// Remove the consumer so the clean session can't delete it on disconnect.
+	clean := consumers[0]
+	mset.mu.Lock()
+	mset.removeConsumer(clean)
+	mset.mu.Unlock()
+
+	// Run the deletion after shutdown clears the consumer list but before
+	// the store closes.
+	var deleteErr error
+	mset.startMonitorWg()
+	go func() {
+		defer mset.monitorWg.Done()
+		<-mset.monitorQuitC()
+		deleteErr = mset.deleteConsumer(clean)
+	}()
+	s.Shutdown()
+	require_True(t, clean.isClosed())
+	require_NoError(t, deleteErr)
+
+	o.Port, o.MQTT.Port = -1, -1
+	s = testMQTTRunServer(t, o)
+	recovered, err := s.GlobalAccount().lookupStream(mqttStreamName)
+	require_NoError(t, err)
+	require_Equal(t, recovered.state().Msgs, uint64(len(msgs)))
+	mc, r = testMQTTConnect(t, sub, o.MQTT.Host, o.MQTT.Port)
+	defer mc.Close()
+	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, true)
+	for _, msg := range msgs {
+		testMQTTCheckPubMsg(t, mc, r, "data/x", mqttPubQos1, []byte(msg))
+	}
+}
+
 func TestMQTTLameDuckGracePeriod(t *testing.T) {
 	o := testMQTTDefaultOptions()
 	o.LameDuckGracePeriod = -250 * time.Millisecond
