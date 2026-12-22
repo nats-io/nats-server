@@ -9094,6 +9094,111 @@ func TestJetStreamClusterInterestCheckKeepsMaxDeliveredMessage(t *testing.T) {
 	}
 }
 
+func TestJetStreamClusterInterestCheckKeepsMaxDeliveredMessageAtAckFloor(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:      "TEST",
+		Subjects:  []string{"foo"},
+		Retention: nats.InterestPolicy,
+		Replicas:  3,
+	})
+	require_NoError(t, err)
+
+	sub, err := js.PullSubscribe("foo", "consumer", nats.AckWait(time.Minute), nats.MaxDeliver(1))
+	require_NoError(t, err)
+	for range 2 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	msgs := fetchMsgs(t, sub, 2, 5*time.Second)
+
+	lookup := func(s *Server) (*stream, *consumer, error) {
+		mset, err := s.globalAccount().lookupStream("TEST")
+		if err != nil {
+			return nil, nil, err
+		}
+		o := mset.lookupConsumer("consumer")
+		if o == nil {
+			return nil, nil, fmt.Errorf("%s: consumer not found", s.Name())
+		}
+		return mset, o, nil
+	}
+
+	// Message 2 reaches max deliveries and is kept, and acking message 1 moves the ack floor to it.
+	cl := c.consumerLeader(globalAccountName, "TEST", "consumer")
+	_, o, err := lookup(cl)
+	require_NoError(t, err)
+	o.mu.Lock()
+	maxed := o.hasMaxDeliveries(2)
+	o.mu.Unlock()
+	require_True(t, maxed)
+	require_NoError(t, msgs[0].AckSync())
+	checkFor(t, 5*time.Second, 100*time.Millisecond, func() error {
+		for _, s := range c.servers {
+			_, o, err := lookup(s)
+			if err != nil {
+				return err
+			}
+			state, err := o.store.State()
+			if err != nil {
+				return err
+			}
+			if _, ok := state.Redelivered[2]; !ok || state.AckFloor.Stream != 2 {
+				return fmt.Errorf("%s: ack floor %d, redelivered %v", s.Name(), state.AckFloor.Stream, state.Redelivered)
+			}
+		}
+		return nil
+	})
+
+	// A follower misses a delivery and then catches up from a snapshot of the consumer.
+	sl := c.streamLeader(globalAccountName, "TEST")
+	var f *Server
+	for _, s := range c.servers {
+		if s != cl && s != sl {
+			f = s
+			break
+		}
+	}
+	require_NotNil(t, f)
+	f.Shutdown()
+	_, err = js.Publish("foo", nil)
+	require_NoError(t, err)
+	fetchMsgs(t, sub, 1, 5*time.Second)
+	snap, err := o.store.EncodedState()
+	require_NoError(t, err)
+	require_NoError(t, o.raftNode().InstallSnapshot(snap, false))
+	f = c.restartServer(f)
+	checkFor(t, 10*time.Second, 100*time.Millisecond, func() error {
+		_, o, err := lookup(f)
+		if err != nil {
+			return err
+		}
+		state, err := o.store.State()
+		if err != nil {
+			return err
+		}
+		if state.Delivered.Stream != 3 || state.AckFloor.Stream != 2 {
+			return fmt.Errorf("delivered %d, ack floor %d", state.Delivered.Stream, state.AckFloor.Stream)
+		}
+		return nil
+	})
+
+	mset, o, err := lookup(f)
+	require_NoError(t, err)
+	state, err := o.store.State()
+	require_NoError(t, err)
+	_, ok := state.Redelivered[2]
+	require_True(t, ok)
+	mset.checkInterestState()
+	_, err = mset.store.LoadMsg(2, nil)
+	require_NoError(t, err)
+}
+
 func TestJetStreamClusterMetaRecoveryUpdatesDeletesConsumers(t *testing.T) {
 	c := createJetStreamClusterExplicit(t, "R3S", 3)
 	defer c.shutdown()

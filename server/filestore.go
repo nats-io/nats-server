@@ -14904,9 +14904,9 @@ func decodeConsumerState(buf []byte) (*ConsumerState, error) {
 			if bi == -1 {
 				return nil, errCorruptState
 			}
+			// Adjust seq back. An entry at the ack floor is encoded as 0.
+			seq += state.AckFloor.Stream
 			if seq > 0 && n > 0 {
-				// Adjust seq back.
-				seq += state.AckFloor.Stream
 				state.Redelivered[seq] = n
 			}
 		}
