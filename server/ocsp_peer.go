@@ -351,6 +351,14 @@ AFTERCACHE:
 	if !useCachedResp {
 		// CA OCSP responder callout needed
 		rawResp, err = certidp.FetchOCSPResponse(link, opts, sLogs)
+		if errors.Is(err, certidp.ErrInvalidOCSPResponse) {
+			s.Errorf(certidp.ErrCAResponseParseFailed, subj, err)
+			if opts.WarnOnly {
+				s.Warnf(certidp.MsgAllowWarnOnlyOccurred, subj)
+				return _EMPTY_, true
+			}
+			return certidp.MsgFailedOCSPResponseParse, false
+		}
 		if err != nil || rawResp == nil || len(rawResp) == 0 {
 			s.Warnf(certidp.ErrCAResponderCalloutFail, subj, err)
 			if opts.WarnOnly {

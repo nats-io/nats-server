@@ -27,6 +27,9 @@ import (
 	"golang.org/x/crypto/ocsp"
 )
 
+// ErrInvalidOCSPResponse identifies an unusable response from an OCSP responder.
+var ErrInvalidOCSPResponse = errors.New("invalid OCSP response")
+
 func FetchOCSPResponse(link *ChainLink, opts *OCSPPeerConfig, log *Log) ([]byte, error) {
 	if link == nil || link.Leaf == nil || link.Issuer == nil || opts == nil || log == nil {
 		return nil, errors.New(ErrInvalidChainlink)
@@ -80,15 +83,16 @@ func FetchOCSPResponse(link *ChainLink, opts *OCSPPeerConfig, log *Log) ([]byte,
 
 	isUsableOCSPResponse := func(raw []byte) error {
 		if len(raw) == 0 {
-			return errors.New("empty OCSP response")
+			return fmt.Errorf("%w: empty response", ErrInvalidOCSPResponse)
 		}
 		if _, err := ocsp.ParseResponseForCert(raw, link.Leaf, link.Issuer); err != nil {
-			return fmt.Errorf("invalid OCSP response: %w", err)
+			return fmt.Errorf("%w: %w", ErrInvalidOCSPResponse, err)
 		}
 		return nil
 	}
 
 	var raw []byte
+	var validationErr error
 	var reqEnc string
 	hc := &http.Client{
 		Timeout: timeout,
@@ -111,6 +115,9 @@ func FetchOCSPResponse(link *ChainLink, opts *OCSPPeerConfig, log *Log) ([]byte,
 			raw, err = postRequestBytes(postURL, reqDER, hc)
 			if err == nil {
 				err = isUsableOCSPResponse(raw)
+				if err != nil {
+					validationErr = err
+				}
 			}
 		}
 
@@ -121,6 +128,9 @@ func FetchOCSPResponse(link *ChainLink, opts *OCSPPeerConfig, log *Log) ([]byte,
 			raw, err = getRequestBytes(fmt.Sprintf("%s/%s", getURL, reqEnc), hc)
 			if err == nil {
 				err = isUsableOCSPResponse(raw)
+				if err != nil {
+					validationErr = err
+				}
 			}
 		}
 		if err == nil {
@@ -128,6 +138,9 @@ func FetchOCSPResponse(link *ChainLink, opts *OCSPPeerConfig, log *Log) ([]byte,
 		}
 	}
 	if err != nil {
+		if validationErr != nil {
+			return nil, fmt.Errorf(ErrFailedWithAllRequests, validationErr)
+		}
 		return nil, fmt.Errorf(ErrFailedWithAllRequests, err)
 	}
 

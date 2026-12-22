@@ -17,13 +17,21 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"reflect"
@@ -36,9 +44,11 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+	"golang.org/x/crypto/ocsp"
 
 	"github.com/nats-io/nats-server/v2/internal/antithesis"
 	srvlog "github.com/nats-io/nats-server/v2/logger"
+	"github.com/nats-io/nats-server/v2/server/certidp"
 )
 
 func checkForErr(totalWait, sleepDur time.Duration, f func() error) error {
@@ -2611,6 +2621,104 @@ func TestServerClientURL(t *testing.T) {
 		s, err := NewServer(o)
 		require_NoError(t, err)
 		require_Equal(t, s.ClientURL(), expected)
+	}
+}
+
+func TestOCSPPeerInvalidResponseIsNotCAUnreachable(t *testing.T) {
+	now := time.Now()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require_NoError(t, err)
+	issuerTemplate := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "issuer"},
+		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, issuerTemplate, issuerTemplate, &key.PublicKey, key)
+	require_NoError(t, err)
+	issuer, err := x509.ParseCertificate(der)
+	require_NoError(t, err)
+	leafTemplate := &x509.Certificate{
+		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "leaf"},
+		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
+	}
+	der, err = x509.CreateCertificate(rand.Reader, leafTemplate, issuer, &key.PublicKey, key)
+	require_NoError(t, err)
+	leaf, err := x509.ParseCertificate(der)
+	require_NoError(t, err)
+	otherKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require_NoError(t, err)
+	response := ocsp.Response{
+		Status: ocsp.Good, SerialNumber: leaf.SerialNumber,
+		ThisUpdate: now.Add(-time.Minute), NextUpdate: now.Add(time.Hour),
+	}
+	valid, err := ocsp.CreateResponse(issuer, issuer, response, key)
+	require_NoError(t, err)
+	response.SerialNumber = big.NewInt(3)
+	wrongSerial, err := ocsp.CreateResponse(issuer, issuer, response, key)
+	require_NoError(t, err)
+	response.SerialNumber = leaf.SerialNumber
+	badSignature, err := ocsp.CreateResponse(issuer, issuer, response, otherKey)
+	require_NoError(t, err)
+
+	for _, test := range []struct {
+		name                string
+		method              certidp.OCSPRequestMethod
+		post, get           []byte
+		second              []byte
+		secondEnabled, warn bool
+		wantValid           bool
+		wantReason          string
+	}{
+		{"wrong serial", certidp.OCSPRequestMethodAuto, nil, wrongSerial, nil, false, false, false, certidp.MsgFailedOCSPResponseParse},
+		{"bad signature", certidp.OCSPRequestMethodAuto, nil, badSignature, nil, false, false, false, certidp.MsgFailedOCSPResponseParse},
+		{"malformed", certidp.OCSPRequestMethodGet, nil, []byte("invalid"), nil, false, false, false, certidp.MsgFailedOCSPResponseParse},
+		{"empty", certidp.OCSPRequestMethodGet, nil, []byte{}, nil, false, false, false, certidp.MsgFailedOCSPResponseParse},
+		{"post only invalid", certidp.OCSPRequestMethodPost, badSignature, valid, nil, false, false, false, certidp.MsgFailedOCSPResponseParse},
+		{"invalid post then unavailable", certidp.OCSPRequestMethodAuto, wrongSerial, nil, nil, false, false, false, certidp.MsgFailedOCSPResponseParse},
+		{"invalid then next unavailable", certidp.OCSPRequestMethodAuto, nil, wrongSerial, nil, true, false, false, certidp.MsgFailedOCSPResponseParse},
+		{"unavailable", certidp.OCSPRequestMethodAuto, nil, nil, nil, true, false, true, ""},
+		{"warn only", certidp.OCSPRequestMethodAuto, nil, wrongSerial, nil, false, true, true, ""},
+		{"valid get fallback", certidp.OCSPRequestMethodAuto, wrongSerial, valid, nil, false, false, true, ""},
+		{"valid next responder", certidp.OCSPRequestMethodAuto, nil, wrongSerial, valid, true, false, true, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			serve := func(body []byte, w http.ResponseWriter) {
+				if body == nil {
+					http.Error(w, "unavailable", http.StatusServiceUnavailable)
+					return
+				}
+				_, _ = w.Write(body)
+			}
+			responder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					serve(test.post, w)
+				} else {
+					serve(test.get, w)
+				}
+			}))
+			defer responder.Close()
+			u, err := url.Parse(responder.URL)
+			require_NoError(t, err)
+			endpoints := []*url.URL{u}
+			if test.secondEnabled {
+				next := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					serve(test.second, w)
+				}))
+				defer next.Close()
+				u, err := url.Parse(next.URL)
+				require_NoError(t, err)
+				endpoints = append(endpoints, u)
+			}
+			link := &certidp.ChainLink{Leaf: leaf, Issuer: issuer, OCSPWebEndpoints: &endpoints}
+			opts := certidp.NewOCSPPeerConfig()
+			opts.RequestMethod = test.method
+			opts.AllowWhenCAUnreachable = true
+			opts.WarnOnly = test.warn
+			s := &Server{ocsprc: &NoOpCache{}}
+			reason, good := s.certOCSPGood(link, opts)
+			require_Equal(t, good, test.wantValid)
+			require_Equal(t, reason, test.wantReason)
+		})
 	}
 }
 
