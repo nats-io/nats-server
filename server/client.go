@@ -6589,9 +6589,7 @@ func (c *client) processSubsOnConfigReload(awcsti map[string]struct{}) {
 		sub.shadow = nil
 		c.mu.Unlock()
 		c.addShadowSubscriptions(acc, sub)
-		for _, nsub := range oldShadows {
-			nsub.im.acc.sl.Remove(nsub)
-		}
+		c.removeShadowSubs(oldShadows)
 	}
 
 	// Unsubscribe all that need to be removed and report back to client and logs.

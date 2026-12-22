@@ -5070,6 +5070,50 @@ func TestAccountImportNoShadowSubsLeakOnClosedSub(t *testing.T) {
 	})
 }
 
+func TestAccountImportReloadKeepsShadowSubsRouteInterest(t *testing.T) {
+	template := `
+		listen: 127.0.0.1:-1
+		cluster { name: C, listen: 127.0.0.1:-1 }
+		accounts {
+			A { users: [{user: a, password: a}], exports: [{stream: ">"}] }
+			B { users: [{user: b, password: b}], imports: [%s] }
+		}
+	`
+	const foo, bar = `{stream: {account: A, subject: "foo"}}`, `{stream: {account: A, subject: "bar"}}`
+	conf := createConfFile(t, fmt.Appendf(nil, template, foo))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	nc := natsConnect(t, s.ClientURL(), nats.UserInfo("b", "b"))
+	defer nc.Close()
+	natsSubSync(t, nc, "foo")
+	sub := natsSubSync(t, nc, "bar")
+	natsFlush(t, nc)
+
+	accA, err := s.lookupAccount("A")
+	require_NoError(t, err)
+	requireRouteInterest := func(foo, bar int64) {
+		t.Helper()
+		accA.mu.RLock()
+		defer accA.mu.RUnlock()
+		require_Equal(t, accA.rm["R foo"], foo)
+		require_Equal(t, accA.rm["R bar"], bar)
+	}
+	requireRouteInterest(1, 0)
+
+	// Still a single subscription on "foo".
+	reloadUpdateConfig(t, s, conf, fmt.Sprintf(template, foo+", "+bar))
+	requireRouteInterest(1, 1)
+
+	// Not imported anymore.
+	reloadUpdateConfig(t, s, conf, fmt.Sprintf(template, bar))
+	requireRouteInterest(0, 1)
+
+	require_NoError(t, sub.Unsubscribe())
+	natsFlush(t, nc)
+	requireRouteInterest(0, 0)
+}
+
 func TestAccountImportNoShadowSubsLeakOnError(t *testing.T) {
 	s, fooAcc, barAcc := simpleAccountServer(t)
 	defer s.Shutdown()
