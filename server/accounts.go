@@ -2896,10 +2896,6 @@ func (a *Account) setServiceExportResponseThreshold(export string, maxTime time.
 		return fmt.Errorf("no export defined for %q", export)
 	}
 	se.respThresh = maxTime
-	if se.rtmr != nil {
-		se.rtmr.Stop()
-		se.rtmr.Reset(maxTime)
-	}
 
 	var clients []*client
 	nlrt := a.lowestServiceExportResponseTime()
