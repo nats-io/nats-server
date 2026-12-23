@@ -9602,6 +9602,88 @@ func TestFileStoreMsgBlockShouldCompact(t *testing.T) {
 	require_False(t, shouldCompact)
 }
 
+func TestFileStoreSyncsMsgDirAfterFileChanges(t *testing.T) {
+	if !canFsyncDirectories || os.Geteuid() == 0 {
+		t.Skip("Requires directory syncs and permission checks")
+	}
+	for _, mode := range []string{"periodic", "always", "on_flush"} {
+		for _, op := range []string{"rollover", "erase", "empty_block", "purge_prefix", "purge_blocks", "purge", "append"} {
+			t.Run(mode+"/"+op, func(t *testing.T) {
+				// Three messages fill the first block and put it above compactMinimum.
+				msg := make([]byte, compactMinimum/3+1)
+				fcfg := FileStoreConfig{
+					StoreDir: t.TempDir(), BlockSize: 3 * fileStoreMsgSize("test", nil, msg), SyncInterval: time.Hour,
+					SyncAlways: mode != "periodic", SyncOnFlush: mode == "on_flush",
+				}
+				fs, err := newFileStore(fcfg, StreamConfig{Name: "TEST", Storage: FileStorage})
+				require_NoError(t, err)
+				defer fs.Stop()
+
+				store := func() error {
+					_, _, err := fs.StoreMsg("test", nil, msg, 0)
+					return err
+				}
+				for range 3 {
+					require_NoError(t, store())
+				}
+				if op != "rollover" {
+					require_NoError(t, store())
+				}
+				if op == "empty_block" {
+					for seq := uint64(1); seq < 3; seq++ {
+						_, err := fs.RemoveMsg(seq)
+						require_NoError(t, err)
+					}
+				}
+				// Finish any directory sync from setup before testing this operation.
+				fs.syncBlocks()
+				mdir := filepath.Join(fcfg.StoreDir, msgDir)
+				// Mode 0300 allows file changes but prevents opening the directory for fsync.
+				if op == "purge" {
+					// A full purge replaces msgs/ under the stream directory.
+					require_NoError(t, os.Chmod(fcfg.StoreDir, 0o300))
+					defer os.Chmod(fcfg.StoreDir, defaultDirPerms)
+				} else {
+					require_NoError(t, os.Chmod(mdir, 0o300))
+				}
+				defer os.Chmod(mdir, defaultDirPerms)
+				switch op {
+				case "rollover", "append":
+					err = store()
+				case "erase":
+					_, err = fs.EraseMsg(2)
+				case "empty_block":
+					_, err = fs.RemoveMsg(3)
+				case "purge_prefix":
+					_, err = fs.PurgeEx("", 3, 0)
+				case "purge_blocks":
+					_, err = fs.PurgeEx("", 4, 0)
+				case "purge":
+					_, err = fs.Purge()
+					require_NoError(t, os.Chmod(mdir, 0o300))
+				}
+				// New blocks and prefix rewrites already sync inline in these modes.
+				syncInline := mode != "periodic" && (op == "rollover" || op == "purge_prefix")
+				if !syncInline {
+					require_NoError(t, err)
+					fs.syncBlocks()
+					fs.mu.RLock()
+					err = fs.werr
+					fs.mu.RUnlock()
+				}
+				if op == "append" {
+					require_NoError(t, err)
+					return
+				}
+				require_Error(t, err, os.ErrPermission)
+				var pe *os.PathError
+				require_True(t, errors.As(err, &pe))
+				require_Equal(t, pe.Path, mdir)
+			})
+		}
+	}
+}
+
 func TestFileStoreInlineCompactionSync(t *testing.T) {
 	for _, test := range []struct {
 		name        string
@@ -9664,6 +9746,25 @@ func TestFileStoreInlineCompactionSync(t *testing.T) {
 			require_LessThan(t, newRawbytes, oldRawbytes)
 			// Durability modes should sync inline compaction.
 			require_Equal(t, needSync, test.needSync)
+
+			if canFsyncDirectories && os.Geteuid() != 0 {
+				// Files remain accessible by name, but opening msgs/ to sync it fails.
+				mdir := filepath.Join(fs.fcfg.StoreDir, msgDir)
+				require_NoError(t, os.Chmod(mdir, 0o300))
+				defer os.Chmod(mdir, defaultDirPerms)
+				fs.syncBlocks()
+				fs.mu.RLock()
+				err := fs.werr
+				fs.mu.RUnlock()
+				if test.needSync {
+					require_Error(t, err, os.ErrPermission)
+					var pathErr *os.PathError
+					require_True(t, errors.As(err, &pathErr))
+					require_Equal(t, pathErr.Path, mdir)
+				} else {
+					require_NoError(t, err)
+				}
+			}
 		})
 	}
 }
