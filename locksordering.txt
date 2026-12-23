@@ -12,6 +12,11 @@ acquiring the JetStream lock.
 
   jetStream -> prMu
 
+The "parentDirs" lock caches store-parent directory listings for case-conflict
+checks. It is a leaf lock and must not be held while acquiring any other lock.
+
+  jetStream -> parentDirs
+
 A lock to protect jetstream account's usage has been introduced: jsAccount.usageMu.
 This lock is independent and can be invoked under any other lock: jsAccount -> jsa.usageMu, stream -> jsa.usageMu, etc...
 

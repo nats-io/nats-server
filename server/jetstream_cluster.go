@@ -7551,7 +7551,14 @@ func (js *jetStream) processClusterDeleteStream(sa *streamAssignment, isMember, 
 	}
 	accDir := filepath.Join(js.config.StoreDir, sa.Client.serviceAccount())
 	streamDir := filepath.Join(accDir, streamsDir)
-	os.RemoveAll(filepath.Join(streamDir, sa.Config.Name))
+	// Removing "c1" on a case-insensitive store deletes the live "C1" directory.
+	// Only remove a directory whose preserved entry name is this stream.
+	streamStore := filepath.Join(streamDir, sa.Config.Name)
+	if removed, err := removeJetStreamStoreDir(js, streamStore); err != nil {
+		s.Warnf("JetStream error removing store directory %q: %v", streamStore, err)
+	} else if !removed {
+		s.Warnf("JetStream skipped removal of store directory %q because its preserved name aliases another asset", streamStore)
+	}
 
 	// no op if not empty
 	os.Remove(streamDir)
@@ -8281,7 +8288,13 @@ func (js *jetStream) processClusterDeleteConsumer(ca *consumerAssignment, wasLea
 
 	accDir := filepath.Join(js.config.StoreDir, ca.Client.serviceAccount())
 	consumersDir := filepath.Join(accDir, streamsDir, ca.Stream, consumerDir)
-	os.RemoveAll(filepath.Join(consumersDir, ca.Name))
+	// Removing "CONS1" on a case-insensitive store deletes the live "cons1" directory.
+	consumerStore := filepath.Join(consumersDir, ca.Name)
+	if removed, err := removeJetStreamStoreDir(js, consumerStore); err != nil {
+		s.Warnf("JetStream error removing consumer directory %q: %v", consumerStore, err)
+	} else if !removed {
+		s.Warnf("JetStream skipped removal of consumer directory %q because its preserved name aliases another asset", consumerStore)
+	}
 
 	if !wasLeader || ca.Reply == _EMPTY_ {
 		if !(offline && isMetaLeader) {
@@ -11610,6 +11623,10 @@ func (s *Server) jsClusteredStreamRequest(ci *ClientInfo, acc *Account, subject,
 		}
 		// This is an equal assignment.
 		self, rg, syncSubject = osa, osa.Group, osa.Sync
+	} else if existing := js.caseFoldedStreamAssignmentConflict(acc.Name, cfg.Name); existing != _EMPTY_ {
+		resp.Error = NewJSStreamNameCaseConflictError(existing, cfg.Name)
+		s.sendAPIErrResponse(ci, acc, subject, reply, string(rmsg), s.jsonResponse(&resp))
+		return
 	}
 
 	if cfg.Sealed {
@@ -11792,6 +11809,11 @@ func (s *Server) jsClusteredStreamUpdateRequestLocked(ci *ClientInfo, acc *Accou
 
 	osa := js.streamAssignmentOrInflight(acc.Name, cfg.Name)
 	if osa == nil {
+		if existing := js.caseFoldedStreamAssignmentConflict(acc.Name, cfg.Name); existing != _EMPTY_ {
+			resp.Error = NewJSStreamNameCaseConflictError(existing, cfg.Name)
+			s.sendAPIErrResponse(ci, acc, subject, reply, string(rmsg), s.jsonResponse(&resp))
+			return
+		}
 		resp.Error = NewJSStreamNotFoundError()
 		s.sendAPIErrResponse(ci, acc, subject, reply, string(rmsg), s.jsonResponse(&resp))
 		return
@@ -12170,6 +12192,11 @@ func (s *Server) jsClusteredStreamRestoreRequest(
 
 	if sa := js.streamAssignmentOrInflight(ci.serviceAccount(), cfg.Name); sa != nil {
 		resp.Error = NewJSStreamNameExistRestoreFailedError()
+		s.sendAPIErrResponse(ci, acc, subject, reply, string(rmsg), s.jsonResponse(&resp))
+		return
+	}
+	if existing := js.caseFoldedStreamAssignmentConflict(ci.serviceAccount(), cfg.Name); existing != _EMPTY_ {
+		resp.Error = NewJSStreamNameCaseConflictError(existing, cfg.Name)
 		s.sendAPIErrResponse(ci, acc, subject, reply, string(rmsg), s.jsonResponse(&resp))
 		return
 	}
@@ -13183,9 +13210,23 @@ func (s *Server) jsClusteredConsumerRequest(ci *ClientInfo, acc *Account, subjec
 	// If this is new consumer.
 	if ca == nil {
 		if action == ActionUpdate {
+			if oname != _EMPTY_ {
+				if existing := js.caseFoldedConsumerAssignmentConflict(acc.Name, stream, oname); existing != _EMPTY_ {
+					resp.Error = NewJSConsumerNameCaseConflictError(existing, oname)
+					s.sendAPIErrResponse(ci, acc, subject, reply, string(msg), s.jsonResponse(&resp))
+					return
+				}
+			}
 			resp.Error = NewJSConsumerDoesNotExistError()
 			s.sendAPIErrResponse(ci, acc, subject, reply, string(msg), s.jsonResponse(&resp))
 			return
+		}
+		if oname != _EMPTY_ {
+			if existing := js.caseFoldedConsumerAssignmentConflict(acc.Name, stream, oname); existing != _EMPTY_ {
+				resp.Error = NewJSConsumerNameCaseConflictError(existing, oname)
+				s.sendAPIErrResponse(ci, acc, subject, reply, string(msg), s.jsonResponse(&resp))
+				return
+			}
 		}
 		rg, err := cc.createGroupForConsumer(cfg, sa)
 		if err != nil {
@@ -13208,6 +13249,9 @@ func (s *Server) jsClusteredConsumerRequest(ci *ClientInfo, acc *Account, subjec
 				for {
 					oname = createConsumerName()
 					if js.consumerAssignmentOrInflight(acc.Name, stream, oname) != nil {
+						continue
+					}
+					if js.caseFoldedConsumerAssignmentConflict(acc.Name, stream, oname) != _EMPTY_ {
 						continue
 					}
 					break

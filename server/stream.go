@@ -931,6 +931,13 @@ func (a *Account) addStreamWithAssignmentAndMode(config *StreamConfig, fsConfig 
 			return nil, ApiErrors[JSStreamNameExistErr]
 		}
 	}
+	// Reject before any store directory is created or opened. On a case-insensitive
+	// filesystem the directory name folds onto an existing stream and recovery
+	// truncates that stream's blocks.
+	if existing := jsa.caseFoldedStreamConflictLocked(cfg.Name); existing != _EMPTY_ {
+		jsa.mu.Unlock()
+		return nil, NewJSStreamNameCaseConflictError(existing, cfg.Name)
+	}
 	jsa.usageMu.RLock()
 	selected, tier, hasTier := jsa.selectLimits(cfg.Replicas)
 	jsa.usageMu.RUnlock()
@@ -1097,7 +1104,22 @@ func (a *Account) addStreamWithAssignmentAndMode(config *StreamConfig, fsConfig 
 		mset.tr = tr
 	}
 	storeDir := filepath.Join(jsa.storeDir, streamsDir, cfg.Name)
+	// Re-check after the limits unlock above. Reserve the name so a concurrent
+	// create cannot open this directory under a different case while we do.
+	if existing := jsa.caseFoldedStreamConflictLocked(cfg.Name); existing != _EMPTY_ {
+		jsa.mu.Unlock()
+		mset.stop(false, false)
+		return nil, NewJSStreamNameCaseConflictError(existing, cfg.Name)
+	}
+	var caseReserved bool
+	if jsa.js != nil && jsa.js.caseInsensitiveStore.Load() {
+		jsa.reserveCaseFoldedStreamLocked(cfg.Name)
+		caseReserved = true
+	}
 	jsa.mu.Unlock()
+	if caseReserved {
+		defer jsa.releaseCaseFoldedStream(cfg.Name)
+	}
 
 	// Bind to the user account.
 	c.registerWithAccount(a)
@@ -1146,7 +1168,7 @@ func (a *Account) addStreamWithAssignmentAndMode(config *StreamConfig, fsConfig 
 		// Resources have not been reserved, and an existing directory may contain recovery data.
 		mset.stop(false, false)
 		if removeStoreDir {
-			os.RemoveAll(storeDir)
+			_, _ = removeJetStreamStoreDir(mset.js, storeDir)
 		}
 		return nil, NewJSStreamStoreFailedError(err)
 	}
@@ -9030,7 +9052,7 @@ func (mset *stream) stop(deleteFlag, advisory bool) error {
 		} else {
 			accDir := filepath.Join(js.config.StoreDir, accName)
 			streamDir := filepath.Join(accDir, streamsDir)
-			os.RemoveAll(filepath.Join(streamDir, name))
+			_, _ = removeJetStreamStoreDir(js, filepath.Join(streamDir, name))
 		}
 		// Release any resources.
 		js.releaseStreamResources(&mset.cfg)
@@ -9263,6 +9285,21 @@ func (mset *stream) lookupConsumer(name string) *consumer {
 	mset.clsMu.RLock()
 	defer mset.clsMu.RUnlock()
 	return mset.consumers[name]
+}
+
+// caseFoldedConsumerConflictLocked returns a consumer whose name differs from
+// name only by case when the store is case-insensitive.
+// mset.mu must be held.
+func (mset *stream) caseFoldedConsumerConflictLocked(name string) string {
+	if mset == nil || name == _EMPTY_ || mset.js == nil || !mset.js.caseInsensitiveStore.Load() {
+		return _EMPTY_
+	}
+	for existing := range mset.consumers {
+		if namesDifferOnlyByCase(existing, name) {
+			return existing
+		}
+	}
+	return _EMPTY_
 }
 
 func (mset *stream) numDirectConsumers() (num int) {

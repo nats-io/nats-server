@@ -1728,6 +1728,11 @@ func (s *Server) jsStreamUpdateRequest(sub *subscription, c *client, _ *Account,
 
 	mset, err := acc.lookupStream(streamName)
 	if err != nil {
+		if existing := acc.caseFoldedStreamConflict(streamName); existing != _EMPTY_ {
+			resp.Error = NewJSStreamNameCaseConflictError(existing, streamName)
+			s.sendAPIErrResponse(ci, acc, subject, reply, string(msg), s.jsonResponse(&resp))
+			return
+		}
 		resp.Error = NewJSStreamNotFoundError(Unless(err))
 		s.sendAPIErrResponse(ci, acc, subject, reply, string(msg), s.jsonResponse(&resp))
 		return
@@ -4447,6 +4452,11 @@ func (s *Server) jsStreamRestoreRequest(sub *subscription, c *client, _ *Account
 
 	if _, err := acc.lookupStream(stream); err == nil {
 		resp.Error = NewJSStreamNameExistRestoreFailedError()
+		s.sendAPIErrResponse(ci, acc, subject, reply, string(msg), s.jsonResponse(&resp))
+		return
+	}
+	if existing := acc.caseFoldedStreamConflict(stream); existing != _EMPTY_ {
+		resp.Error = NewJSStreamNameCaseConflictError(existing, stream)
 		s.sendAPIErrResponse(ci, acc, subject, reply, string(msg), s.jsonResponse(&resp))
 		return
 	}
