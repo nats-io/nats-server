@@ -20300,3 +20300,127 @@ func TestFileStoreLoadLastSeqKVCreateRejectsUnreadableBlock(t *testing.T) {
 	require_True(t, err != nil)
 	require_True(t, s.JetStreamEnabled())
 }
+
+func TestFileStoreCheckSkipBlockTraversalBudget(t *testing.T) {
+	const traversalBudget = 12
+	cfg := StreamConfig{Name: "zzz", Storage: FileStorage, Subjects: []string{">"}}
+	fs, err := newFileStore(FileStoreConfig{StoreDir: t.TempDir()}, cfg)
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	newBlock := func() {
+		t.Helper()
+		fs.mu.Lock()
+		_, err := fs.newMsgBlockForWrite()
+		fs.mu.Unlock()
+		require_NoError(t, err)
+	}
+
+	// Block 0: initial subject + few early matches.
+	_, _, err = fs.StoreMsg("target.hit.1", nil, nil, 0)
+	require_NoError(t, err)
+	_, _, err = fs.StoreMsg("target.hit.2", nil, nil, 0)
+	require_NoError(t, err)
+
+	// Blocks 1..3: filler subjects exceeding traversalBudget under other.*.absent / other.*.ev.
+	for b := 1; b <= 3; b++ {
+		newBlock()
+		for i := range 12 {
+			subj := fmt.Sprintf("other.%02d.ev", b*20+i)
+			_, _, err = fs.StoreMsg(subj, nil, nil, 0)
+			require_NoError(t, err)
+		}
+	}
+
+	// Block 4: late matches.
+	newBlock()
+	_, _, err = fs.StoreMsg("target.late.1", nil, nil, 0)
+	require_NoError(t, err)
+	_, _, err = fs.StoreMsg("target.late.2", nil, nil, 0)
+	require_NoError(t, err)
+
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	require_Equal(t, len(fs.blks), 5)
+	require_True(t, fs.psim.Size() > traversalBudget)
+
+	newSublist := func(filters ...string) *gsl.SimpleSublist {
+		sl := gsl.NewSublist[struct{}]()
+		for _, filter := range filters {
+			require_NoError(t, sl.Insert(filter, struct{}{}))
+		}
+		return sl
+	}
+
+	t.Run("SingleForward", func(t *testing.T) {
+		nbi, err := fs.checkSkipFirstBlockWithBudget("app.new.>", true, 0, traversalBudget)
+		require_Equal(t, err, ErrStoreEOF)
+		require_Equal(t, nbi, -1)
+
+		nbi, err = fs.checkSkipFirstBlockWithBudget("target.late.>", true, 0, traversalBudget)
+		require_NoError(t, err)
+		require_Equal(t, nbi, 4)
+
+		nbi, err = fs.checkSkipFirstBlockWithBudget("other.*.absent", true, 0, traversalBudget)
+		require_NoError(t, err)
+		require_Equal(t, nbi, 1)
+
+		nbi, err = fs.checkSkipFirstBlockWithBudget("other.*.ev", true, 0, traversalBudget)
+		require_NoError(t, err)
+		require_Equal(t, nbi, 1)
+	})
+
+	t.Run("MultiForward", func(t *testing.T) {
+		nbi, err := fs.checkSkipFirstBlockMultiWithBudget(newSublist("app.new.>"), 0, traversalBudget)
+		require_Equal(t, err, ErrStoreEOF)
+		require_Equal(t, nbi, -1)
+
+		nbi, err = fs.checkSkipFirstBlockMultiWithBudget(newSublist("target.late.>"), 0, traversalBudget)
+		require_NoError(t, err)
+		require_Equal(t, nbi, 4)
+
+		nbi, err = fs.checkSkipFirstBlockMultiWithBudget(newSublist("other.*.absent", "other.*.also_absent"), 0, traversalBudget)
+		require_NoError(t, err)
+		require_Equal(t, nbi, 1)
+
+		nbi, err = fs.checkSkipFirstBlockMultiWithBudget(newSublist("other.*.ev"), 0, traversalBudget)
+		require_NoError(t, err)
+		require_Equal(t, nbi, 1)
+	})
+
+	t.Run("SingleBackward", func(t *testing.T) {
+		nbi, err := fs.checkSkipLastBlockWithBudget("app.new.>", true, 4, traversalBudget)
+		require_Equal(t, err, ErrStoreEOF)
+		require_Equal(t, nbi, -1)
+
+		nbi, err = fs.checkSkipLastBlockWithBudget("target.hit.>", true, 4, traversalBudget)
+		require_NoError(t, err)
+		require_Equal(t, nbi, 0)
+
+		nbi, err = fs.checkSkipLastBlockWithBudget("other.*.absent", true, 4, traversalBudget)
+		require_NoError(t, err)
+		require_Equal(t, nbi, 3)
+
+		nbi, err = fs.checkSkipLastBlockWithBudget("other.*.ev", true, 4, traversalBudget)
+		require_NoError(t, err)
+		require_Equal(t, nbi, 3)
+	})
+
+	t.Run("MultiBackward", func(t *testing.T) {
+		nbi, err := fs.checkSkipLastBlockMultiWithBudget(newSublist("app.new.>"), 4, traversalBudget)
+		require_Equal(t, err, ErrStoreEOF)
+		require_Equal(t, nbi, -1)
+
+		nbi, err = fs.checkSkipLastBlockMultiWithBudget(newSublist("target.hit.>"), 4, traversalBudget)
+		require_NoError(t, err)
+		require_Equal(t, nbi, 0)
+
+		nbi, err = fs.checkSkipLastBlockMultiWithBudget(newSublist("other.*.absent", "other.*.also_absent"), 4, traversalBudget)
+		require_NoError(t, err)
+		require_Equal(t, nbi, 3)
+
+		nbi, err = fs.checkSkipLastBlockMultiWithBudget(newSublist("other.*.ev"), 4, traversalBudget)
+		require_NoError(t, err)
+		require_Equal(t, nbi, 3)
+	})
+}

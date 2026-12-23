@@ -125,7 +125,7 @@ func (t *SubjectTree[T]) Match(filter []byte, cb func(subject []byte, val *T)) {
 	var raw [32][]byte
 	parts := genParts(filter, raw[:0])
 	var _pre [256]byte
-	t.match(t.root, parts, _pre[:0], func(subject []byte, val *T) bool {
+	t.match(t.root, parts, _pre[:0], nil, func(subject []byte, val *T) bool {
 		cb(subject, val)
 		return true
 	})
@@ -143,7 +143,25 @@ func (t *SubjectTree[T]) MatchUntil(filter []byte, cb func(subject []byte, val *
 	var raw [32][]byte
 	parts := genParts(filter, raw[:0])
 	var _pre [256]byte
-	return t.match(t.root, parts, _pre[:0], cb)
+	return t.match(t.root, parts, _pre[:0], nil, cb)
+}
+
+// MatchUntilWithBudget works like MatchUntil, except when budget > 0 it stops once
+// more than budget tree nodes are inspected and reports whether the budget was exceeded.
+func (t *SubjectTree[T]) MatchUntilWithBudget(filter []byte, budget int, cb func(subject []byte, val *T) bool) (completed bool, budgetExceeded bool) {
+	if t == nil || t.root == nil || len(filter) == 0 || cb == nil {
+		return true, false
+	}
+	var raw [32][]byte
+	parts := genParts(filter, raw[:0])
+	var _pre [256]byte
+	rem := budget
+	var budgetPtr *int
+	if budget > 0 {
+		budgetPtr = &rem
+	}
+	ok := t.match(t.root, parts, _pre[:0], budgetPtr, cb)
+	return ok, budget > 0 && rem < 0
 }
 
 // IterOrdered will walk all entries in the SubjectTree lexicographically. The callback can return false to terminate the walk.
@@ -314,7 +332,7 @@ func (t *SubjectTree[T]) delete(np *node, subject []byte, si int) (*T, bool) {
 // Internal function which can be called recursively to match all leaf nodes to a given filter subject which
 // once here has been decomposed to parts. These parts only care about wildcards, both pwc and fwc.
 // Returns false if the callback requested to stop matching.
-func (t *SubjectTree[T]) match(n node, parts [][]byte, pre []byte, cb func(subject []byte, val *T) bool) bool {
+func (t *SubjectTree[T]) match(n node, parts [][]byte, pre []byte, budget *int, cb func(subject []byte, val *T) bool) bool {
 	// Capture if we are sitting on a terminal fwc.
 	var hasFWC bool
 	if lp := len(parts); lp > 0 && isFWCPart(parts[lp-1]) {
@@ -322,6 +340,13 @@ func (t *SubjectTree[T]) match(n node, parts [][]byte, pre []byte, cb func(subje
 	}
 
 	for n != nil {
+		if budget != nil {
+			if *budget <= 0 {
+				*budget = -1
+				return false
+			}
+			*budget--
+		}
 		nparts, matched := matchParts(parts, n.path())
 		// Check if we did not match.
 		if !matched {
@@ -361,6 +386,13 @@ func (t *SubjectTree[T]) match(n node, parts [][]byte, pre []byte, cb func(subje
 					continue
 				}
 				if cn.isLeaf() {
+					if budget != nil {
+						if *budget <= 0 {
+							*budget = -1
+							return false
+						}
+						*budget--
+					}
 					ln := cn.(*leaf[T])
 					if len(ln.suffix) == 0 {
 						if !cb(append(pre, ln.suffix...), &ln.value) {
@@ -373,7 +405,7 @@ func (t *SubjectTree[T]) match(n node, parts [][]byte, pre []byte, cb func(subje
 					}
 				} else if hasTermPWC {
 					// We have terminal pwc so call into match again with the child node.
-					if !t.match(cn, nparts, pre, cb) {
+					if !t.match(cn, nparts, pre, budget, cb) {
 						return false
 					}
 				}
@@ -396,7 +428,7 @@ func (t *SubjectTree[T]) match(n node, parts [][]byte, pre []byte, cb func(subje
 			// to see if we match further down.
 			for _, cn := range n.children() {
 				if cn != nil {
-					if !t.match(cn, nparts, pre, cb) {
+					if !t.match(cn, nparts, pre, budget, cb) {
 						return false
 					}
 				}
@@ -489,10 +521,27 @@ func IntersectGSL[T any, SL comparable](t *SubjectTree[T], sl *gsl.GenericSublis
 		return
 	}
 	var _pre [256]byte
-	_intersectGSL(t.root, _pre[:0], sl, cb)
+	_intersectGSL(t.root, _pre[:0], sl, nil, cb)
 }
 
-func _intersectGSL[T any, SL comparable](n node, pre []byte, sl *gsl.GenericSublist[SL], cb func(subject []byte, val *T) bool) bool {
+// IntersectGSLWithBudget works like IntersectGSL, except when budget > 0 it stops once
+// more than budget tree nodes are inspected and reports whether the budget was exceeded.
+func IntersectGSLWithBudget[T any, SL comparable](t *SubjectTree[T], sl *gsl.GenericSublist[SL], budget int, cb func(subject []byte, val *T) bool) (completed bool, budgetExceeded bool) {
+	if t == nil || t.root == nil || sl == nil {
+		return true, false
+	}
+	var _pre [256]byte
+	rem := budget
+	var budgetPtr *int
+	if budget > 0 {
+		rem--
+		budgetPtr = &rem
+	}
+	ok := _intersectGSL(t.root, _pre[:0], sl, budgetPtr, cb)
+	return ok, budget > 0 && rem < 0
+}
+
+func _intersectGSL[T any, SL comparable](n node, pre []byte, sl *gsl.GenericSublist[SL], budget *int, cb func(subject []byte, val *T) bool) bool {
 	if n.isLeaf() {
 		ln := n.(*leaf[T])
 		subj := append(pre, ln.suffix...)
@@ -507,11 +556,18 @@ func _intersectGSL[T any, SL comparable](n node, pre []byte, sl *gsl.GenericSubl
 		if cn == nil {
 			continue
 		}
+		if budget != nil {
+			if *budget <= 0 {
+				*budget = -1
+				return false
+			}
+			*budget--
+		}
 		subj := append(pre, cn.path()...)
 		if !hasInterestForTokens(sl, subj, len(pre)) {
 			continue
 		}
-		if !_intersectGSL(cn, pre, sl, cb) {
+		if !_intersectGSL(cn, pre, sl, budget, cb) {
 			return false
 		}
 	}

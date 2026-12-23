@@ -406,6 +406,8 @@ const (
 	// Above this number of subjects, index.db may not be written regularly anymore, and
 	// certain psim optimisations may not be used.
 	highCardinalityThreshold = 1_000_000
+	// Cap psim node inspections for skip-block checks once cardinality exceeds highCardinalityThreshold.
+	highCardinalitySkipBudget = 4096
 )
 
 func newFileStore(fcfg FileStoreConfig, cfg StreamConfig) (*fileStore, error) {
@@ -3762,18 +3764,31 @@ func (fs *fileStore) FilteredState(sseq uint64, subj string) (SimpleState, error
 	return ss, nil
 }
 
+func (fs *fileStore) skipBlockTraversalBudget() int {
+	if fs.psim.Size() > highCardinalityThreshold {
+		return highCardinalitySkipBudget
+	}
+	return 0
+}
+
 // filteredBlockRange returns the first and last block indexes that may contain
 // messages with subjects matching the given filter.
 // Returns (0, 0) if no subjects match. Lock should be held.
 func (fs *fileStore) filteredBlockRange(filter string, wc bool) (uint32, uint32) {
+	start, stop, _ := fs.filteredBlockRangeWithBudget(filter, wc, 0)
+	return start, stop
+}
+
+func (fs *fileStore) filteredBlockRangeWithBudget(filter string, wc bool, budget int) (uint32, uint32, bool) {
 	start, stop := uint32(math.MaxUint32), uint32(0)
 	if len(fs.blks) == 0 {
-		return 0, 0
+		return 0, 0, false
 	}
 
+	var exceeded bool
 	if wc {
 		firstBlock, lastBlock := fs.blks[0].index, fs.lmb.index
-		fs.psim.MatchUntil(stringToBytes(filter), func(_ []byte, info *psi) bool {
+		_, exceeded = fs.psim.MatchUntilWithBudget(stringToBytes(filter), budget, func(_ []byte, info *psi) bool {
 			start = min(start, info.fblk)
 			stop = max(stop, info.lblk)
 			if start <= firstBlock && stop >= lastBlock {
@@ -3781,6 +3796,9 @@ func (fs *fileStore) filteredBlockRange(filter string, wc bool) (uint32, uint32)
 			}
 			return true
 		})
+		if exceeded {
+			return 0, 0, true
+		}
 	} else {
 		if info, ok := fs.psim.Find(stringToBytes(filter)); ok {
 			start, stop = info.fblk, info.lblk
@@ -3788,22 +3806,26 @@ func (fs *fileStore) filteredBlockRange(filter string, wc bool) (uint32, uint32)
 	}
 
 	if stop == 0 {
-		return 0, 0
+		return 0, 0, false
 	}
-	return start, stop
+	return start, stop, false
 }
 
 // This is used to see if we can selectively jump start blocks based on filter subject and a starting block index.
 // Will return -1 and ErrStoreEOF if no matches at all or no more from where we are.
 func (fs *fileStore) checkSkipFirstBlock(filter string, wc bool, bi int) (int, error) {
+	return fs.checkSkipFirstBlockWithBudget(filter, wc, bi, fs.skipBlockTraversalBudget())
+}
+
+func (fs *fileStore) checkSkipFirstBlockWithBudget(filter string, wc bool, bi, budget int) (int, error) {
 	// If we match everything, just move to next blk.
 	if filter == _EMPTY_ || filter == fwcs {
 		return bi + 1, nil
 	}
-	if wc && fs.psim.Size() > highCardinalityThreshold {
+	start, stop, exceeded := fs.filteredBlockRangeWithBudget(filter, wc, budget)
+	if exceeded {
 		return bi + 1, nil
 	}
-	start, stop := fs.filteredBlockRange(filter, wc)
 	if stop == 0 {
 		return -1, ErrStoreEOF
 	}
@@ -3813,14 +3835,18 @@ func (fs *fileStore) checkSkipFirstBlock(filter string, wc bool, bi int) (int, e
 // This is used to see if we can selectively jump start blocks based on filter subjects and a starting block index.
 // Will return -1 and ErrStoreEOF if no matches at all or no more from where we are.
 func (fs *fileStore) checkSkipFirstBlockMulti(sl *gsl.SimpleSublist, bi int) (int, error) {
+	return fs.checkSkipFirstBlockMultiWithBudget(sl, bi, fs.skipBlockTraversalBudget())
+}
+
+func (fs *fileStore) checkSkipFirstBlockMultiWithBudget(sl *gsl.SimpleSublist, bi, budget int) (int, error) {
 	// Don't bother if full wildcard.
-	if sl.MatchesFullWildcard() || fs.psim.Size() > highCardinalityThreshold {
+	if sl.MatchesFullWildcard() {
 		return bi + 1, nil
 	}
 	// Move through psim to gather start and stop bounds.
 	start, stop := uint32(math.MaxUint32), uint32(0)
 	guard := fs.blks[bi].getIndex() + 1
-	stree.IntersectGSL(fs.psim, sl, func(subj []byte, psi *psi) bool {
+	_, exceeded := stree.IntersectGSLWithBudget(fs.psim, sl, budget, func(subj []byte, psi *psi) bool {
 		if psi.fblk < start {
 			start = psi.fblk
 		}
@@ -3833,7 +3859,7 @@ func (fs *fileStore) checkSkipFirstBlockMulti(sl *gsl.SimpleSublist, bi int) (in
 		}
 		return true
 	})
-	if start == guard {
+	if exceeded || start == guard {
 		return bi + 1, nil
 	}
 	// Nothing was found.
@@ -3865,14 +3891,18 @@ func (fs *fileStore) selectSkipFirstBlock(bi int, start, stop uint32) (int, erro
 // This is used to see if we can selectively jump back blocks based on filter subject and a starting block index.
 // Will return -1 and ErrStoreEOF if no matches at all or no more from where we are.
 func (fs *fileStore) checkSkipLastBlock(filter string, wc bool, bi int) (int, error) {
+	return fs.checkSkipLastBlockWithBudget(filter, wc, bi, fs.skipBlockTraversalBudget())
+}
+
+func (fs *fileStore) checkSkipLastBlockWithBudget(filter string, wc bool, bi, budget int) (int, error) {
 	// If we match everything, just move to previous blk.
 	if filter == _EMPTY_ || filter == fwcs {
 		return bi - 1, nil
 	}
-	if wc && fs.psim.Size() > highCardinalityThreshold {
+	start, stop, exceeded := fs.filteredBlockRangeWithBudget(filter, wc, budget)
+	if exceeded {
 		return bi - 1, nil
 	}
-	start, stop := fs.filteredBlockRange(filter, wc)
 	if stop == 0 {
 		return -1, ErrStoreEOF
 	}
@@ -3882,15 +3912,19 @@ func (fs *fileStore) checkSkipLastBlock(filter string, wc bool, bi int) (int, er
 // This is used to see if we can selectively jump back blocks based on filter subjects and a starting block index.
 // Will return -1 and ErrStoreEOF if no matches at all or no more from where we are.
 func (fs *fileStore) checkSkipLastBlockMulti(sl *gsl.SimpleSublist, bi int) (int, error) {
+	return fs.checkSkipLastBlockMultiWithBudget(sl, bi, fs.skipBlockTraversalBudget())
+}
+
+func (fs *fileStore) checkSkipLastBlockMultiWithBudget(sl *gsl.SimpleSublist, bi, budget int) (int, error) {
 	// Don't bother if full wildcard.
-	if sl.MatchesFullWildcard() || fs.psim.Size() > highCardinalityThreshold {
+	if sl.MatchesFullWildcard() {
 		return bi - 1, nil
 	}
 	// Move through psim to gather start and stop bounds.
 	// Only subjects with msgs before bi can move stop, since we missed searching bi.
 	mbi, guard := fs.blks[bi].getIndex(), fs.blks[bi-1].getIndex()
 	start, stop := uint32(math.MaxUint32), uint32(0)
-	stree.IntersectGSL(fs.psim, sl, func(_ []byte, psi *psi) bool {
+	_, exceeded := stree.IntersectGSLWithBudget(fs.psim, sl, budget, func(_ []byte, psi *psi) bool {
 		start = min(start, psi.fblk)
 		if psi.fblk < mbi {
 			stop = max(stop, psi.lblk)
@@ -3898,6 +3932,9 @@ func (fs *fileStore) checkSkipLastBlockMulti(sl *gsl.SimpleSublist, bi int) (int
 		// One of the subjects matches the previous block, so there's no point in carrying on trying to skip.
 		return stop < guard
 	})
+	if exceeded {
+		return bi - 1, nil
+	}
 	return fs.selectSkipLastBlock(bi, start, stop)
 }
 

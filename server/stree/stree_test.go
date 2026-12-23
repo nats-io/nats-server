@@ -2284,3 +2284,50 @@ func TestIterComplexTree(t *testing.T) {
 	})
 	require_Equal(t, count, 20)
 }
+
+func TestSubjectTreeTraversalBudget(t *testing.T) {
+	st := NewSubjectTree[int]()
+	for i := 0; i < 100; i++ {
+		st.Insert([]byte(fmt.Sprintf("tenant.%02d.event", i)), i)
+	}
+	st.Insert(b("target.hit.1"), 101)
+
+	matches := 0
+	completed, exceeded := st.MatchUntilWithBudget(b("tenant.*.absent"), 10, func(_ []byte, _ *int) bool {
+		matches++
+		return true
+	})
+	require_Equal(t, matches, 0)
+	require_False(t, completed)
+	require_True(t, exceeded)
+
+	slAbsent := gsl.NewSublist[struct{}]()
+	require_NoError(t, slAbsent.Insert("tenant.*.absent", struct{}{}))
+	require_NoError(t, slAbsent.Insert("tenant.*.also_absent", struct{}{}))
+	matches = 0
+	completed, exceeded = IntersectGSLWithBudget(st, slAbsent, 10, func(_ []byte, _ *int) bool {
+		matches++
+		return true
+	})
+	require_Equal(t, matches, 0)
+	require_False(t, completed)
+	require_True(t, exceeded)
+
+	matches = 0
+	completed, exceeded = st.MatchUntilWithBudget(b("app.new.>"), 10, func(_ []byte, _ *int) bool {
+		matches++
+		return true
+	})
+	require_Equal(t, matches, 0)
+	require_True(t, completed)
+	require_False(t, exceeded)
+
+	matches = 0
+	completed, exceeded = st.MatchUntilWithBudget(b("target.>"), 10, func(_ []byte, _ *int) bool {
+		matches++
+		return false
+	})
+	require_Equal(t, matches, 1)
+	require_False(t, completed)
+	require_False(t, exceeded)
+}
