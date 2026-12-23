@@ -7130,7 +7130,13 @@ func (o *consumer) cleanupNoInterestMessages(mset *stream, ignoreInterest bool) 
 	}
 
 	var rmseqs []uint64
-	mset.mu.RLock()
+	mset.mu.Lock()
+	// Shutdown clears the consumer list before closing the store. A late
+	// consumer deletion could otherwise purge messages needed after restart.
+	if mset.closed.Load() {
+		mset.mu.Unlock()
+		return
+	}
 
 	// If over this amount of messages to check, optimistically call to checkInterestState().
 	// It will not always do the right thing in removing messages that lost interest, but ensures
@@ -7141,8 +7147,6 @@ func (o *consumer) cleanupNoInterestMessages(mset *stream, ignoreInterest bool) 
 
 	// Check if we would be spending too much time here and defer to separate go routine.
 	if len(mset.consumers) == 0 {
-		mset.mu.RUnlock()
-		mset.mu.Lock()
 		defer mset.mu.Unlock()
 		mset.store.Purge()
 		var state StreamState
@@ -7152,13 +7156,11 @@ func (o *consumer) cleanupNoInterestMessages(mset *stream, ignoreInterest bool) 
 		mset.clearAllPreAcksBelowFloor(state.FirstSeq)
 		return
 	} else if stop-start > bailThresh {
-		mset.mu.RUnlock()
+		mset.mu.Unlock()
 		go mset.checkInterestState()
 		return
 	}
 
-	mset.mu.RUnlock()
-	mset.mu.Lock()
 	for seq := start; seq <= stop; seq++ {
 		if mset.noInterest(seq, co) {
 			rmseqs = append(rmseqs, seq)
