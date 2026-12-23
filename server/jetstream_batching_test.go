@@ -2309,61 +2309,90 @@ func TestJetStreamAtomicBatchPublishSingleServerRecovery(t *testing.T) {
 }
 
 func TestJetStreamAtomicBatchStoreReadyForCommitSyncs(t *testing.T) {
-	s := RunBasicJetStreamServer(t)
-	defer s.Shutdown()
+	test := func(t *testing.T, syncInterval string, syncAlways bool) {
+		conf := createConfFile(t, []byte(fmt.Sprintf(`
+			listen: 127.0.0.1:-1
+			jetstream: {
+				store_dir: %q
+				%s
+			}
+		`, t.TempDir(), syncInterval)))
+		s, _ := RunServerWithConfig(conf)
+		defer s.Shutdown()
 
-	nc := clientConnectToServer(t, s)
-	defer nc.Close()
+		nc := clientConnectToServer(t, s)
+		defer nc.Close()
 
-	_, err := jsStreamCreate(t, nc, &StreamConfig{
-		Name:               "TEST",
-		Subjects:           []string{"foo"},
-		Storage:            FileStorage,
-		Replicas:           1,
-		AllowAtomicPublish: true,
-	})
-	require_NoError(t, err)
+		_, err := jsStreamCreate(t, nc, &StreamConfig{
+			Name:               "TEST",
+			Subjects:           []string{"foo"},
+			Storage:            FileStorage,
+			Replicas:           1,
+			AllowAtomicPublish: true,
+		})
+		require_NoError(t, err)
 
-	mset, err := s.globalAccount().lookupStream("TEST")
-	require_NoError(t, err)
-	mset.jsa.mu.RLock()
-	storeDir := mset.jsa.storeDir
-	mset.jsa.mu.RUnlock()
+		mset, err := s.globalAccount().lookupStream("TEST")
+		require_NoError(t, err)
+		mset.jsa.mu.RLock()
+		storeDir := mset.jsa.storeDir
+		mset.jsa.mu.RUnlock()
 
-	store, err := newBatchStore(mset, "durable-staging", 1, FileStorage, storeDir, "TEST")
-	require_NoError(t, err)
-	defer store.Delete(true)
+		store, err := newBatchStore(mset, "durable-staging", 1, FileStorage, storeDir, "TEST")
+		require_NoError(t, err)
+		defer store.Delete(true)
 
-	fs := store.(*fileStore)
-	require_True(t, fs.fcfg.AsyncFlush)
-	require_True(t, fs.syncOnFlush.Load())
+		fs := store.(*fileStore)
+		require_True(t, fs.fcfg.AsyncFlush)
+		require_Equal(t, fs.syncOnFlush.Load(), syncAlways)
 
-	_, _, err = store.StoreMsg("foo", nil, []byte("payload"), 0)
-	require_NoError(t, err)
+		// Stop the flusher, so only readyForCommit can write the message.
+		fs.mu.RLock()
+		lmb := fs.lmb
+		fs.mu.RUnlock()
+		require_NotNil(t, lmb)
+		lmb.mu.Lock()
+		if lmb.qch != nil {
+			close(lmb.qch)
+			lmb.qch = nil
+		}
+		lmb.mu.Unlock()
+		checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+			lmb.mu.RLock()
+			defer lmb.mu.RUnlock()
+			if lmb.flusher {
+				return errors.New("flusher still active")
+			}
+			return nil
+		})
 
-	fs.mu.RLock()
-	blks := append([]*msgBlock(nil), fs.blks...)
-	fs.mu.RUnlock()
-	require_NotEqual(t, len(blks), 0)
+		_, _, err = store.StoreMsg("foo", nil, []byte("payload"), 0)
+		require_NoError(t, err)
+		require_NotEqual(t, lmb.pendingWriteSize(), 0)
 
-	var pendingOrDirty bool
-	for _, mb := range blks {
-		mb.mu.RLock()
-		pendingOrDirty = pendingOrDirty || mb.pendingWriteSizeLocked() > 0 || mb.needSync
-		mb.mu.RUnlock()
-	}
-	require_True(t, pendingOrDirty)
+		b := &atomicBatch{timer: time.NewTimer(time.Minute), store: store}
+		require_True(t, b.readyForCommit() == nil)
 
-	b := &atomicBatch{timer: time.NewTimer(time.Minute), store: store}
-	require_True(t, b.readyForCommit() == nil)
-
-	for _, mb := range blks {
-		mb.mu.RLock()
-		pending, needsSync := mb.pendingWriteSizeLocked(), mb.needSync
-		mb.mu.RUnlock()
+		lmb.mu.RLock()
+		pending, needsSync := lmb.pendingWriteSizeLocked(), lmb.needSync
+		lmb.mu.RUnlock()
 		require_Equal(t, pending, 0)
-		require_False(t, needsSync)
+		require_Equal(t, needsSync, !syncAlways)
+
+		// The message must be recoverable without stopping the store first.
+		fcfg := fs.fcfg
+		fcfg.StoreDir = t.TempDir()
+		require_NoError(t, copyDir(t, fcfg.StoreDir, fs.fcfg.StoreDir))
+		recovered, err := newFileStore(fcfg, fs.cfg.StreamConfig)
+		require_NoError(t, err)
+		defer recovered.Stop()
+		sm, err := recovered.LoadMsg(1, nil)
+		require_NoError(t, err)
+		require_Equal(t, string(sm.msg), "payload")
 	}
+
+	t.Run("Default", func(t *testing.T) { test(t, _EMPTY_, false) })
+	t.Run("SyncAlways", func(t *testing.T) { test(t, "sync_interval: always", true) })
 }
 
 func TestJetStreamAtomicBatchPublishFinalSyncState(t *testing.T) {

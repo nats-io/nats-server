@@ -132,8 +132,9 @@ func newBatchStore(mset *stream, batchId string, replicas int, storage StorageTy
 		bname, storeDir := getBatchStoreDir(storeDir, streamName, batchId)
 		s := mset.srv
 		fcfg := FileStoreConfig{
-			AsyncFlush:  true,
-			SyncOnFlush: true,
+			AsyncFlush: true,
+			// Only sync staged messages before the commit if the stream's writes are synced as well.
+			SyncOnFlush: s.getOpts().SyncAlways,
 			BlockSize:   defaultLargeBlockSize,
 			StoreDir:    storeDir,
 			srv:         s,
