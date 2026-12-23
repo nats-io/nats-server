@@ -2212,7 +2212,7 @@ func (s *Server) addLeafNodeConnection(c *client, srvName, clusterName string, c
 		// If domain names mismatch always deny. This applies to system accounts as well as non system accounts.
 		// Not having a system account, account or JetStream disabled is considered a mismatch as well.
 		if acc != nil && acc == sysAcc {
-			c.Noticef("System account connected from %s", srvDecorated())
+			c.Noticef("System account connected from %q", srvDecorated())
 			c.Noticef("JetStream not extended, domains differ")
 			c.mergeDenyPermissionsLocked(both, denyAllJs)
 			// When a remote with a system account is present in a server, unless otherwise disabled, the server will be
@@ -2237,7 +2237,7 @@ func (s *Server) addLeafNodeConnection(c *client, srvName, clusterName string, c
 		blockMappingOutgoing = true
 	} else if acc == sysAcc {
 		// system account and same domain
-		s.sys.client.Noticef("Extending JetStream domain %q as System Account connected from server %s",
+		s.sys.client.Noticef("Extending JetStream domain %q as System Account connected from server %q",
 			myRemoteDomain, srvDecorated())
 		// In an extension use case, pin leadership to server remotes connect to.
 		// Therefore, server with a remote that are not already in observer mode, need to be put into it.
@@ -3325,7 +3325,7 @@ func (c *client) processLeafUnsub(arg []byte) error {
 	// We store local subs by account and subject and optionally queue name.
 	// LS- will have the arg exactly as the key.
 	sub, ok := c.subs[string(arg)]
-	if !ok {
+	if !ok || sub.isClosed() {
 		// If not found, don't try to update routes/gws/leaf nodes.
 		c.mu.Unlock()
 		return nil
@@ -3336,17 +3336,18 @@ func (c *client) processLeafUnsub(arg []byte) error {
 	}
 	c.mu.Unlock()
 
-	c.unsubscribe(acc, sub, true, true)
-	if !spoke {
-		// If we are routing subtract from the route map for the associated account.
-		srv.updateRouteSubscriptionMap(acc, sub, -delta)
-		// Gateways
-		if srv.gateway.enabled {
-			srv.gatewayUpdateSubInterest(acc.Name, sub, -delta)
+	if c.unsubscribe(acc, sub, true, true) {
+		if !spoke {
+			// If we are routing subtract from the route map for the associated account.
+			srv.updateRouteSubscriptionMap(acc, sub, -delta)
+			// Gateways
+			if srv.gateway.enabled {
+				srv.gatewayUpdateSubInterest(acc.Name, sub, -delta)
+			}
 		}
+		// Now check on leafnode updates for other leaf nodes.
+		acc.updateLeafNodes(sub, -delta)
 	}
-	// Now check on leafnode updates for other leaf nodes.
-	acc.updateLeafNodes(sub, -delta)
 	return nil
 }
 

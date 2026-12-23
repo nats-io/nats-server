@@ -1075,7 +1075,8 @@ func mqttCheckRemainingLength(packetType byte, pl int) error {
 func (c *client) mqttTraceMsg(msg []byte) {
 	maxTrace := c.srv.getOpts().MaxTracedMsgLen
 	if maxTrace > 0 && len(msg) > maxTrace {
-		c.Tracef("<<- MSG_PAYLOAD: [\"%s...\"]", msg[:maxTrace])
+		tm := fmt.Sprintf("%q", msg[:maxTrace])
+		c.Tracef("<<- MSG_PAYLOAD: [\"%s...\"]", tm[1:len(tm)-1])
 	} else {
 		c.Tracef("<<- MSG_PAYLOAD: [%q]", msg)
 	}
@@ -4067,7 +4068,7 @@ func (c *client) mqttConnectTrace(cp *mqttConnectProto) string {
 		trace += " clean"
 	}
 	if c.opts.Username != _EMPTY_ {
-		trace += fmt.Sprintf(" username=%s", c.opts.Username)
+		trace += fmt.Sprintf(" username=%q", c.opts.Username)
 	}
 	if c.opts.Password != _EMPTY_ {
 		trace += " password=****"

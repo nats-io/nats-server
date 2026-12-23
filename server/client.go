@@ -806,9 +806,6 @@ func (c *client) initClient() {
 					}
 					conn = fmt.Sprintf("%s/%s", cip, conn)
 				}
-				// Now that we have extracted host and port, escape
-				// the string because it is going to be used in Sprintf
-				conn = strings.ReplaceAll(conn, "%", "%%")
 			}
 		}
 	}
@@ -2157,7 +2154,7 @@ func (c *client) markConnAsClosed(reason ClosedState) {
 				remoteURL = c.gw.connectURL
 			}
 			if remoteName != _EMPTY_ {
-				tags = append(tags, fmt.Sprintf("Remote: %s", remoteName))
+				tags = append(tags, fmt.Sprintf("Remote: %q", remoteName))
 			}
 			if remoteURL != nil {
 				tags = append(tags, fmt.Sprintf("Host: %s", remoteURL.Host))
@@ -2620,8 +2617,30 @@ func (c *client) authViolation() {
 	var s *Server
 	if s = c.srv; s != nil {
 		defer s.sendAuthErrorEvent(c, reason.String())
+		var user string
 		if c.getRawAuthUser() != _EMPTY_ {
-			c.Errorf("%v - %s", ErrAuthentication, c.getAuthUser())
+			user = c.getAuthUser()
+		}
+		ujwt := c.opts.JWT
+		// MQTT has no JWT field, clients can send it as the password instead.
+		if ujwt == _EMPTY_ && c.isMqtt() {
+			ujwt = c.opts.Password
+		}
+		// If rejected before the JWT was accepted, log what the client claims to be.
+		if c.pubKey == _EMPTY_ && ujwt != _EMPTY_ {
+			if ut, err := jwt.ParseUnverified(ujwt); err == nil && ut.Type() == jwt.UserClaim {
+				if user == _EMPTY_ {
+					user = fmt.Sprintf("JWT User %q", ut.Subject())
+				}
+				acc := ut.IssuerAccount()
+				if acc == _EMPTY_ {
+					acc = ut.Issuer()
+				}
+				user = fmt.Sprintf("%s, Account %q", user, acc)
+			}
+		}
+		if user != _EMPTY_ {
+			c.Errorf("%v - %s", ErrAuthentication, user)
 		} else {
 			c.Errorf(ErrAuthentication.Error())
 		}
@@ -2918,8 +2937,9 @@ func (c *client) processPong() {
 	srv := c.srv
 	reorderGWs := c.kind == GATEWAY && c.gw.outbound
 	var ri *routeInfo
-	// For a route with pooling, we may be instructed to start a new route.
-	if c.kind == ROUTER && c.route != nil && c.route.startNewRoute != nil {
+	if c.kind == ROUTER && c.route != nil {
+		c.route.accepted = true
+		// For a route with pooling, we may be instructed to start a new route.
 		ri = c.route.startNewRoute
 		c.route.startNewRoute = nil
 	}
@@ -3284,11 +3304,18 @@ type ime struct {
 
 // If the client's account has stream imports and there are matches for this
 // subscription's subject, then add shadow subscriptions in the other accounts
-// that export this subject.
+// that export this subject. Replaces the shadow subscriptions we already had.
 func (c *client) addShadowSubscriptions(acc *Account, sub *subscription) error {
 	if acc == nil {
 		return ErrMissingAccount
 	}
+
+retry:
+	// Must be nil while adding, so we can detect if they were added concurrently.
+	c.mu.Lock()
+	stale := sub.shadow
+	sub.shadow = nil
+	c.mu.Unlock()
 
 	var (
 		_ims           [16]ime
@@ -3378,30 +3405,61 @@ func (c *client) addShadowSubscriptions(acc *Account, sub *subscription) error {
 	}
 	acc.mu.RUnlock()
 
-	var shadow []*subscription
-
-	if len(ims) > 0 {
-		shadow = make([]*subscription, 0, len(ims))
-	}
+	// Not nil, even if there are no matches.
+	shadow := make([]*subscription, 0, len(ims))
 
 	// Now walk through collected stream imports that matched.
+	var err error
 	for i := 0; i < len(ims); i++ {
 		ime := &ims[i]
 		// We will create a shadow subscription.
-		nsub, err := c.addShadowSub(sub, ime)
-		if err != nil {
-			return err
+		var nsub *subscription
+		if nsub, err = c.addShadowSub(sub, ime); err != nil {
+			// Still track the ones we did add, so they get removed on unsubscribe.
+			break
 		}
 		shadow = append(shadow, nsub)
 	}
 
-	if shadow != nil {
-		c.mu.Lock()
-		sub.shadow = shadow
+	c.mu.Lock()
+	if sub.isClosed() {
+		// If closed in the meantime, unsubscribe can't remove these anymore.
+		stale = append(stale, shadow...)
+		for _, nsub := range stale {
+			nsub.close()
+		}
+	} else if sub.shadow != nil {
+		// Added concurrently, retry since either could have used outdated imports.
 		c.mu.Unlock()
+		c.removeShadowSubs(append(stale, shadow...))
+		goto retry
+	} else {
+		sub.shadow = shadow
 	}
+	c.mu.Unlock()
 
-	return nil
+	c.removeShadowSubs(stale)
+	return err
+}
+
+// Removes the shadow subscriptions from their accounts and updates remote interest.
+// Client lock should not be held.
+func (c *client) removeShadowSubs(shadow []*subscription) {
+	if len(shadow) == 0 {
+		return
+	}
+	isSpokeLeaf := c.isSpokeLeafNode()
+	updateRoute := !isSpokeLeaf && (c.kind == CLIENT || c.kind == SYSTEM || c.kind == LEAF || c.kind == JETSTREAM) && c.srv != nil
+	for _, nsub := range shadow {
+		if err := nsub.im.acc.sl.Remove(nsub); err != nil {
+			c.Debugf("Could not remove shadow import subscription for account %q", nsub.im.acc.Name)
+		}
+		if updateRoute {
+			c.srv.updateRemoteSubscription(nsub.im.acc, nsub, -1)
+		} else if isSpokeLeaf {
+			nsub.im.acc.updateLeafNodesEx(nsub, -1, true, nil)
+		}
+	}
 }
 
 // Add in the shadow subscription.
@@ -3489,7 +3547,7 @@ func (c *client) canSubscribeInternal(subject string, filter bool, optQueue ...s
 		if filter {
 			r = c.perms.sub.allow.MatchFilter(subject)
 		} else {
-			r = c.perms.sub.allow.Match(subject)
+			r = c.perms.sub.allow.match(subject, true, true)
 		}
 		allowed = len(r.psubs) > 0
 		if queue != _EMPTY_ && len(r.qsubs) > 0 {
@@ -3509,7 +3567,7 @@ func (c *client) canSubscribeInternal(subject string, filter bool, optQueue ...s
 		if filter {
 			r = c.perms.sub.deny.MatchFilter(subject)
 		} else {
-			r = c.perms.sub.deny.Match(subject)
+			r = c.perms.sub.deny.match(subject, true, true)
 		}
 		allowed = len(r.psubs) == 0
 
@@ -3575,17 +3633,22 @@ func queueMatches(queue string, qsubs [][]*subscription) bool {
 	return false
 }
 
-// Low level unsubscribe for a given client.
-func (c *client) unsubscribe(acc *Account, sub *subscription, force, remove bool) {
+// Low level unsubscribe for a given client. Returns true if this call
+// unsubscribed the subscription.
+func (c *client) unsubscribe(acc *Account, sub *subscription, force, remove bool) bool {
 	if s := c.srv; s != nil && s.isShuttingDown() {
-		return
+		return false
 	}
 
 	c.mu.Lock()
+	if remove && sub.isClosed() {
+		c.mu.Unlock()
+		return false
+	}
 	if !force && sub.max > 0 && sub.nm < sub.max {
 		c.Debugf("Deferring actual UNSUB(%s): %d max, %d received", sub.subject, sub.max, sub.nm)
 		c.mu.Unlock()
-		return
+		return false
 	}
 
 	if c.trace {
@@ -3602,14 +3665,8 @@ func (c *client) unsubscribe(acc *Account, sub *subscription, force, remove bool
 	}
 
 	// Check to see if we have shadow subscriptions.
-	var updateRoute bool
-	var isSpokeLeaf bool
 	shadowSubs := sub.shadow
 	sub.shadow = nil
-	if len(shadowSubs) > 0 {
-		isSpokeLeaf = c.isSpokeLeafNode()
-		updateRoute = !isSpokeLeaf && (c.kind == CLIENT || c.kind == SYSTEM || c.kind == LEAF || c.kind == JETSTREAM) && c.srv != nil
-	}
 	sub.close()
 	for _, nsub := range shadowSubs {
 		nsub.close()
@@ -3617,16 +3674,7 @@ func (c *client) unsubscribe(acc *Account, sub *subscription, force, remove bool
 	c.mu.Unlock()
 
 	// Process shadow subs if we have them.
-	for _, nsub := range shadowSubs {
-		if err := nsub.im.acc.sl.Remove(nsub); err != nil {
-			c.Debugf("Could not remove shadow import subscription for account %q", nsub.im.acc.Name)
-		}
-		if updateRoute {
-			c.srv.updateRemoteSubscription(nsub.im.acc, nsub, -1)
-		} else if isSpokeLeaf {
-			nsub.im.acc.updateLeafNodesEx(nsub, -1, true, nil)
-		}
-	}
+	c.removeShadowSubs(shadowSubs)
 
 	// Now check to see if this was part of a respMap entry for service imports.
 	// We can skip subscriptions on service import, JetStream ack and gateway routed replies.
@@ -3634,6 +3682,7 @@ func (c *client) unsubscribe(acc *Account, sub *subscription, force, remove bool
 	if acc != nil && !isServiceReply(sub.subject) && !isJSAckSubject(sub.subject) && !hasGWRoutedReplyPrefix(sub.subject) {
 		acc.checkForReverseEntry(string(sub.subject), nil, true)
 	}
+	return true
 }
 
 func (c *client) processUnsub(arg []byte) error {
@@ -3665,7 +3714,7 @@ func (c *client) processUnsub(arg []byte) error {
 	var acc *Account
 
 	updateGWs := false
-	if sub, ok = c.subs[string(sid)]; ok {
+	if sub, ok = c.subs[string(sid)]; ok && !sub.isClosed() {
 		acc = c.acc
 		if max > 0 && max > sub.nm {
 			sub.max = max
@@ -3674,7 +3723,7 @@ func (c *client) processUnsub(arg []byte) error {
 			sub.max = 0
 			unsub = true
 		}
-		updateGWs = srv.gateway.enabled
+		updateGWs = srv != nil && srv.gateway.enabled
 	}
 	c.mu.Unlock()
 
@@ -3682,9 +3731,8 @@ func (c *client) processUnsub(arg []byte) error {
 		c.sendOK()
 	}
 
-	if unsub {
-		c.unsubscribe(acc, sub, false, true)
-		if acc != nil && (kind == CLIENT || kind == SYSTEM || kind == ACCOUNT || kind == JETSTREAM) {
+	if unsub && c.unsubscribe(acc, sub, false, true) {
+		if srv != nil && acc != nil && (kind == CLIENT || kind == SYSTEM || kind == ACCOUNT || kind == JETSTREAM) {
 			srv.updateRouteSubscriptionMap(acc, sub, -1)
 			if updateGWs {
 				srv.gatewayUpdateSubInterest(acc.Name, sub, -1)
@@ -4047,19 +4095,19 @@ func (c *client) deliverMsg(prodIsMQTT bool, sub *subscription, acc *Account, su
 			// unsubscribe and drop message on the floor.
 			if sub.nm == sub.max {
 				client.Debugf("Auto-unsubscribe limit of %d reached for sid '%s'", sub.max, sub.sid)
-				// Due to defer, reverse the code order so that execution
-				// is consistent with other cases where we unsubscribe.
-				if shouldForward {
-					defer srv.updateRemoteSubscription(client.acc, sub, -1)
-				}
-				defer client.unsubscribe(client.acc, sub, true, true)
+				acc := client.acc
+				defer func() {
+					if client.unsubscribe(acc, sub, true, true) && shouldForward {
+						srv.updateRemoteSubscription(acc, sub, -1)
+					}
+				}()
 			} else if sub.nm > sub.max {
 				client.Debugf("Auto-unsubscribe limit [%d] exceeded", sub.max)
 				mt.addEgressEvent(client, sub, errMsgTraceAutoSubExceeded)
+				acc := client.acc
 				client.mu.Unlock()
-				client.unsubscribe(client.acc, sub, true, true)
-				if shouldForward {
-					srv.updateRemoteSubscription(client.acc, sub, -1)
+				if client.unsubscribe(acc, sub, true, true) && shouldForward {
+					srv.updateRemoteSubscription(acc, sub, -1)
 				}
 				return false
 			}
@@ -6561,14 +6609,7 @@ func (c *client) processSubsOnConfigReload(awcsti map[string]struct{}) {
 
 	// This list is all subs who are allowed and we need to check accounts.
 	for _, sub := range subs {
-		c.mu.Lock()
-		oldShadows := sub.shadow
-		sub.shadow = nil
-		c.mu.Unlock()
 		c.addShadowSubscriptions(acc, sub)
-		for _, nsub := range oldShadows {
-			nsub.im.acc.sl.Remove(nsub)
-		}
 	}
 
 	// Unsubscribe all that need to be removed and report back to client and logs.
@@ -6810,7 +6851,16 @@ func (c *client) reconnect() {
 		rurl := c.route.url
 		accName := string(c.route.accName)
 		checkRID := accName == _EMPTY_ && srv.getOpts().Cluster.PoolSize < 1 && rid != _EMPTY_
+		accepted := c.route.accepted
 		c.mu.Unlock()
+
+		// If the peer never accepted the route, move on to the route's next address,
+		// which follows rurl as routeAddrs starts with the given one.
+		if rtype == Explicit && !accepted {
+			if addrs := routeAddrs(srv.getOpts(), rurl); len(addrs) > 1 {
+				rurl = addrs[1]
+			}
+		}
 
 		// It is possible that the server is being shutdown.
 		// If so, don't try to reconnect
@@ -7132,7 +7182,8 @@ func (c *client) doTLSHandshake(typ string, solicit bool, url *url.URL, tlsConfi
 			for _, cert := range ve.UnverifiedCertificates {
 				fp := sha256.Sum256(cert.Raw)
 				fph := hex.EncodeToString(fp[:])
-				subjs = append(subjs, fmt.Sprintf("%s SHA-256: %s", cert.Subject.String(), fph))
+				// Quote the subject, the certificate isn't trusted.
+				subjs = append(subjs, fmt.Sprintf("%q SHA-256: %s", cert.Subject.String(), fph))
 			}
 		}
 		if len(subjs) > 0 {
@@ -7319,7 +7370,8 @@ func (c *client) isClosed() bool {
 
 func (c *client) format(format string) string {
 	if s := c.String(); s != _EMPTY_ {
-		return fmt.Sprintf("%s - %s", s, format)
+		// Escape since the client info becomes part of the format.
+		return fmt.Sprintf("%s - %s", strings.ReplaceAll(s, "%", "%%"), format)
 	} else {
 		return format
 	}
@@ -7328,7 +7380,8 @@ func (c *client) format(format string) string {
 func (c *client) formatNoClientInfo(format string) string {
 	acc := c.ncsAcc.Load()
 	if acc != nil {
-		return fmt.Sprintf("%s - Account:%s", format, acc)
+		// Escape since the account becomes part of the format.
+		return fmt.Sprintf("%s - Account:%s", format, strings.ReplaceAll(strconv.Quote(acc.(string)), "%", "%%"))
 	} else {
 		return format
 	}
@@ -7339,7 +7392,12 @@ func (c *client) formatClientSuffix() string {
 	if user == nil || user.(string) == _EMPTY_ {
 		return _EMPTY_
 	}
-	return fmt.Sprintf(" - %s", user)
+	// The label is "<type>:<value>", or only the type for tokens.
+	typ, value, ok := strings.Cut(user.(string), ":")
+	if !ok {
+		return fmt.Sprintf(" - %s", typ)
+	}
+	return fmt.Sprintf(" - %s:%q", typ, value)
 }
 
 // Logging functionality scoped to a client or route.

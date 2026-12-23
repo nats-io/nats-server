@@ -5770,6 +5770,59 @@ func (mset *stream) storeMsgIdLocked(dde *ddentry) {
 	}
 }
 
+// storeAppliedMsgIdLocked stores the msgId of an applied message.
+// mset.ddMu lock should be held.
+func (mset *stream) storeAppliedMsgIdLocked(msgId string, seq uint64, ts int64, isLeader bool) {
+	// The leader replaces the entry it staged when proposing.
+	if isLeader {
+		if dde := mset.ddmap[msgId]; dde != nil {
+			dde.seq, dde.ts = seq, ts
+			return
+		}
+	}
+	// Until caught up as leader, staged IDs are from a prior leadership, and must stay at the tail to be cleared.
+	if !mset.isLeader() {
+		mset.clearStagedMsgIdsLocked()
+		mset.storeMsgIdLocked(&ddentry{msgId, seq, ts})
+		return
+	}
+	// Otherwise they are inflight, store before them so they stay at the tail.
+	// R1 doesn't stage, so it simply appends.
+	i := len(mset.ddarr)
+	for i > mset.ddindex && mset.ddarr[i-1].seq == 0 {
+		i--
+	}
+	dde := &ddentry{msgId, seq, ts}
+	mset.storeMsgIdLocked(dde)
+	if n := len(mset.ddarr) - 1; i < n && mset.ddarr[n] == dde {
+		copy(mset.ddarr[i+1:], mset.ddarr[i:n])
+		mset.ddarr[i] = dde
+	}
+}
+
+// clearStagedMsgIdsLocked clears the staged msgIds, where seq=0, at the tail.
+// mset.ddMu lock should be held.
+func (mset *stream) clearStagedMsgIdsLocked() {
+	var removed int
+	for i := len(mset.ddarr) - 1; i >= mset.ddindex; i-- {
+		dde := mset.ddarr[i]
+		if dde.seq != 0 {
+			break
+		}
+		removed++
+		delete(mset.ddmap, dde.id)
+	}
+	if removed > 0 {
+		if len(mset.ddmap) > 0 {
+			mset.ddarr = mset.ddarr[:len(mset.ddarr)-removed]
+		} else {
+			mset.ddmap = nil
+			mset.ddarr = nil
+			mset.ddindex = 0
+		}
+	}
+}
+
 // Fast lookup of msgId.
 func getMsgId(hdr []byte) string {
 	return string(getHeader(JSMsgId, hdr))
@@ -7360,7 +7413,9 @@ func (mset *stream) processJetStreamMsgWithBatch(subject, reply string, hdr, msg
 		mset.lmsgId = msgId
 		// If we have a msgId make sure to save.
 		if msgId != _EMPTY_ {
-			mset.storeMsgId(&ddentry{msgId, mset.lseq, ts})
+			mset.ddMu.Lock()
+			mset.storeAppliedMsgIdLocked(msgId, mset.lseq, ts, isClustered && isLeader)
+			mset.ddMu.Unlock()
 		}
 		if allowRollupPurge {
 			if err = mset.processJetStreamMsgWithRollup(subject, rollupSub, rollupAll, hdr, 0); err != nil {
@@ -7518,16 +7573,7 @@ func (mset *stream) processJetStreamMsgWithBatch(subject, reply string, hdr, msg
 	// This will replace our estimate from the cluster layer if we are clustered.
 	if msgId != _EMPTY_ {
 		mset.ddMu.Lock()
-		if isClustered && isLeader && mset.ddmap != nil {
-			if dde := mset.ddmap[msgId]; dde != nil {
-				dde.seq, dde.ts = seq, ts
-			} else {
-				mset.storeMsgIdLocked(&ddentry{msgId, seq, ts})
-			}
-		} else {
-			// R1 or not leader..
-			mset.storeMsgIdLocked(&ddentry{msgId, seq, ts})
-		}
+		mset.storeAppliedMsgIdLocked(msgId, seq, ts, isClustered && isLeader)
 		mset.ddMu.Unlock()
 	}
 

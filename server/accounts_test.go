@@ -17,6 +17,7 @@ import (
 	"bufio"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -5005,4 +5006,202 @@ func TestAccountImportQueueSubUnsubscribeClosesShadowSubs(t *testing.T) {
 		return nil
 	})
 	require_True(t, stale[0].isClosed())
+}
+
+func TestAccountImportNoShadowSubsLeakOnClosedSub(t *testing.T) {
+	test := func(t *testing.T, closeSub func(nc *nats.Conn, sub *nats.Subscription)) {
+		conf := createConfFile(t, []byte(`
+			listen: 127.0.0.1:-1
+			cluster { name: C, listen: 127.0.0.1:-1 }
+			accounts {
+				A { users: [{user: a, password: a}], exports: [{stream: "foo"}] }
+				B { users: [{user: b, password: b}], imports: [{stream: {account: A, subject: "foo"}}] }
+			}
+		`))
+		s, _ := RunServerWithConfig(conf)
+		defer s.Shutdown()
+
+		nc := natsConnect(t, s.ClientURL(), nats.UserInfo("b", "b"))
+		defer nc.Close()
+		sub := natsSubSync(t, nc, "foo")
+		natsFlush(t, nc)
+
+		accA, err := s.lookupAccount("A")
+		require_NoError(t, err)
+		accB, err := s.lookupAccount("B")
+		require_NoError(t, err)
+		routeInterest := func() int64 {
+			accA.mu.RLock()
+			defer accA.mu.RUnlock()
+			return accA.rm["R foo"]
+		}
+		require_True(t, accA.sl.HasInterest("foo"))
+		require_Equal(t, routeInterest(), 1)
+		r := accB.sl.Match("foo")
+		require_Len(t, len(r.psubs), 1)
+		ssub := r.psubs[0]
+
+		closeSub(nc, sub)
+		checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+			if !ssub.isClosed() {
+				return errors.New("subscription not closed yet")
+			}
+			return nil
+		})
+
+		// A reload can still be adding shadow subscriptions when the subscription is closed.
+		require_NoError(t, ssub.client.addShadowSubscriptions(accB, ssub))
+		checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+			if accA.sl.HasInterest("foo") {
+				return errors.New("expected no shadow subscription")
+			}
+			if n := routeInterest(); n != 0 {
+				return fmt.Errorf("expected no route interest, got %d", n)
+			}
+			return nil
+		})
+	}
+
+	t.Run("Unsubscribe", func(t *testing.T) {
+		test(t, func(_ *nats.Conn, sub *nats.Subscription) { require_NoError(t, sub.Unsubscribe()) })
+	})
+	t.Run("Disconnect", func(t *testing.T) {
+		test(t, func(nc *nats.Conn, _ *nats.Subscription) { nc.Close() })
+	})
+}
+
+func TestAccountImportReloadKeepsShadowSubsRouteInterest(t *testing.T) {
+	template := `
+		listen: 127.0.0.1:-1
+		cluster { name: C, listen: 127.0.0.1:-1 }
+		accounts {
+			A { users: [{user: a, password: a}], exports: [{stream: ">"}] }
+			B { users: [{user: b, password: b}], imports: [%s] }
+		}
+	`
+	const foo, bar = `{stream: {account: A, subject: "foo"}}`, `{stream: {account: A, subject: "bar"}}`
+	conf := createConfFile(t, fmt.Appendf(nil, template, foo))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	nc := natsConnect(t, s.ClientURL(), nats.UserInfo("b", "b"))
+	defer nc.Close()
+	natsSubSync(t, nc, "foo")
+	sub := natsSubSync(t, nc, "bar")
+	natsFlush(t, nc)
+
+	accA, err := s.lookupAccount("A")
+	require_NoError(t, err)
+	requireRouteInterest := func(foo, bar int64) {
+		t.Helper()
+		accA.mu.RLock()
+		defer accA.mu.RUnlock()
+		require_Equal(t, accA.rm["R foo"], foo)
+		require_Equal(t, accA.rm["R bar"], bar)
+	}
+	requireRouteInterest(1, 0)
+
+	// Still a single subscription on "foo".
+	reloadUpdateConfig(t, s, conf, fmt.Sprintf(template, foo+", "+bar))
+	requireRouteInterest(1, 1)
+
+	// Not imported anymore.
+	reloadUpdateConfig(t, s, conf, fmt.Sprintf(template, bar))
+	requireRouteInterest(0, 1)
+
+	require_NoError(t, sub.Unsubscribe())
+	natsFlush(t, nc)
+	requireRouteInterest(0, 0)
+}
+
+func TestAccountImportShadowSubsMatchImportsOnConcurrentReload(t *testing.T) {
+	conf := createConfFile(t, []byte(`
+		listen: 127.0.0.1:-1
+		cluster { name: C, listen: 127.0.0.1:-1 }
+		accounts {
+			A { users: [{user: a, password: a}], exports: [{stream: "foo"}, {stream: "bar"}] }
+			B {
+				users: [{user: b, password: b}]
+				imports: [{stream: {account: A, subject: "foo"}}, {stream: {account: A, subject: "bar"}}]
+			}
+		}
+	`))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	nc := natsConnect(t, s.ClientURL(), nats.UserInfo("b", "b"))
+	defer nc.Close()
+	cid, err := nc.GetClientID()
+	require_NoError(t, err)
+	c := s.getClient(cid)
+	require_NotNil(t, c)
+	accA, err := s.lookupAccount("A")
+	require_NoError(t, err)
+	accB, err := s.lookupAccount("B")
+	require_NoError(t, err)
+
+	imports := accB.imports.streams
+	require_Len(t, len(imports), 2)
+	setImports := func(n int) {
+		accB.mu.Lock()
+		accB.imports.streams = imports[:n]
+		accB.mu.Unlock()
+	}
+	requireShadowSubs := func(subject string, expected int) {
+		t.Helper()
+		require_Len(t, len(accA.sl.Match(subject).psubs), expected)
+		accA.mu.RLock()
+		defer accA.mu.RUnlock()
+		require_Equal(t, accA.rm["R "+subject], int64(expected))
+	}
+
+	for i := range 5000 {
+		// Change the imports and reload, while also reloading and subscribing concurrently.
+		n := i % 3
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			setImports(n)
+			c.processSubsOnConfigReload(map[string]struct{}{"B": {}})
+		}()
+		go func() {
+			defer wg.Done()
+			c.processSubsOnConfigReload(map[string]struct{}{"B": {}})
+		}()
+		sub := natsSubSync(t, nc, "*")
+		natsFlush(t, nc)
+		wg.Wait()
+
+		requireShadowSubs(imports[0].from, min(n, 1))
+		requireShadowSubs(imports[1].from, n/2)
+
+		require_NoError(t, sub.Unsubscribe())
+		natsFlush(t, nc)
+		requireShadowSubs("foo", 0)
+		requireShadowSubs("bar", 0)
+	}
+}
+
+func TestAccountImportNoShadowSubsLeakOnError(t *testing.T) {
+	s, fooAcc, barAcc := simpleAccountServer(t)
+	defer s.Shutdown()
+
+	require_NoError(t, fooAcc.AddStreamExport(">", nil))
+	require_NoError(t, barAcc.AddStreamImport(fooAcc, "foo", _EMPTY_))
+	require_NoError(t, barAcc.AddStreamImport(fooAcc, "bar", _EMPTY_))
+	// Make adding the second shadow subscription fail.
+	barAcc.mu.Lock()
+	require_Len(t, len(barAcc.imports.streams), 2)
+	barAcc.imports.streams[1].from = "bar..baz"
+	barAcc.mu.Unlock()
+
+	c, _, _ := newClientForServer(s)
+	defer c.close()
+	require_NoError(t, c.registerWithAccount(barAcc))
+	require_NoError(t, c.parse([]byte("SUB * 1\r\n")))
+	require_Equal(t, fooAcc.sl.Count(), 1)
+
+	require_NoError(t, c.parse([]byte("UNSUB 1\r\n")))
+	require_Equal(t, fooAcc.sl.Count(), 0)
 }

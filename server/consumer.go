@@ -416,6 +416,9 @@ var (
 	AckTerm = []byte("+TERM")
 )
 
+// The longest checkPending may keep giving up its walk of pending in favor of queued acks.
+const maxPendingCheckDefer = time.Second
+
 const (
 	// reasons to supply when terminating messages using limits
 	ackTermLimitsReason        = "Message deleted by stream limits"
@@ -488,9 +491,10 @@ type consumer struct {
 	fcSubOld          *subscription
 	fcSub             *subscription
 	outq              *jsOutQ
-	pending           map[uint64]*Pending
+	pending           map[uint64]Pending
 	ptmr              *time.Timer
 	ptmrEnd           time.Time
+	pchkDefer         int64 // When checkPending first gave up its walk since the last full one (unix nanos), or 0.
 	rdq               []uint64
 	rdqi              avl.SequenceSet
 	rdc               map[uint64]uint64
@@ -1780,6 +1784,7 @@ func (o *consumer) setLeader(isLeader bool, term uint64) error {
 	o.ackMsgs.drain()
 	// Reset amount of acks that need to be processed.
 	atomic.StoreInt64(&o.awl, 0)
+	o.pchkDefer = 0
 	// Also remove any pending replies since we should not be the one to respond at this point.
 	o.replies = nil
 
@@ -2471,7 +2476,7 @@ func (o *consumer) hasMaxDeliveries(seq uint64) bool {
 			o.signalNewMessages()
 		}
 		// Make sure to remove from pending.
-		if p, ok := o.pending[seq]; ok && p != nil {
+		if p, ok := o.pending[seq]; ok {
 			delete(o.pending, seq)
 			// Increment by one, since the delivery count hasn't been increased above.
 			o.updateDelivered(p.Sequence, seq, dc+1, p.Timestamp)
@@ -2503,8 +2508,9 @@ func (o *consumer) forceExpirePending() {
 		// We will use an incrementing time to preserve order for any other redelivery.
 		off := time.Now().UnixNano() - o.pending[expired[0]].Timestamp
 		for _, seq := range expired {
-			if p, ok := o.pending[seq]; ok && p != nil {
+			if p, ok := o.pending[seq]; ok {
 				p.Timestamp += off
+				o.pending[seq] = p
 			}
 		}
 		o.resetPtmr(o.ackWait(0))
@@ -2945,6 +2951,7 @@ func (o *consumer) progressUpdate(seq uint64) {
 
 	if p, ok := o.pending[seq]; ok {
 		p.Timestamp = time.Now().UnixNano()
+		o.pending[seq] = p
 		// Update store system.
 		o.updateDelivered(p.Sequence, seq, 1, p.Timestamp)
 	}
@@ -3421,14 +3428,20 @@ func (o *consumer) processNak(sseq, dseq, dc uint64, nak []byte) {
 				// Make sure we are not on the rdq.
 				o.removeFromRedeliverQueue(sseq)
 				if p, ok := o.pending[sseq]; ok {
-					// now - ackWait is expired now, so offset from there.
-					p.Timestamp = time.Now().Add(-o.cfg.AckWait).Add(d).UnixNano()
+					// now - deadline is expired now, so offset from there.
+					// With backoff the deadline is the one checkPending uses for this delivery.
+					deadline := o.cfg.AckWait
+					if l := len(o.cfg.BackOff); l > 0 {
+						deadline = o.cfg.BackOff[min(max(int(o.rdc[sseq]), 0), l-1)]
+					}
+					p.Timestamp = time.Now().Add(-deadline).Add(d).UnixNano()
+					o.pending[sseq] = p
 					// Update store system which will update followers as well.
 					o.updateDelivered(p.Sequence, sseq, dc, p.Timestamp)
-					if o.ptmr != nil {
-						// Want checkPending to run and figure out the next timer ttl.
-						// TODO(dlc) - We could optimize this maybe a bit more and track when we expect the timer to fire.
-						o.resetPtmr(10 * time.Millisecond)
+					// Pull the timer in to when this message is due, never push it out.
+					due := max(d, 10*time.Millisecond)
+					if o.ptmr != nil && o.ptmrEnd.After(time.Now().Add(due)) {
+						o.resetPtmr(due)
 					}
 				}
 				// Nothing else for use to do now so return.
@@ -4045,7 +4058,7 @@ func (o *consumer) moveAckFloor(dseq, sseq uint64) {
 	} else if dseq == o.adflr+1 {
 		o.adflr, o.asflr = dseq, sseq
 		if sseq < o.sseq {
-			if ss, p := nextPending(o.pending, sseq, o.sseq-1); p != nil && p.Sequence > 0 {
+			if ss, p := nextPending(o.pending, sseq, o.sseq-1); p.Sequence > 0 {
 				o.adflr, o.asflr = p.Sequence-1, ss-1
 			}
 		}
@@ -4058,7 +4071,7 @@ func (o *consumer) moveAckFloor(dseq, sseq uint64) {
 func (o *consumer) needAck(sseq uint64, subj *string) bool {
 	var needAck bool
 	var asflr, osseq uint64
-	var pending map[uint64]*Pending
+	var pending map[uint64]Pending
 	var rdc map[uint64]uint64
 
 	o.mu.RLock()
@@ -5135,7 +5148,7 @@ func (o *consumer) getNextMsg() (*jsPubMsg, uint64, error) {
 				// Only send the advisory once.
 				o.notifyDeliveryExceeded(seq, dc-1)
 				// Make sure to remove from pending.
-				if p, ok := o.pending[seq]; ok && p != nil {
+				if p, ok := o.pending[seq]; ok {
 					delete(o.pending, seq)
 					// The delivery count has already been incremented once.
 					o.updateDelivered(p.Sequence, seq, dc, p.Timestamp)
@@ -5382,12 +5395,8 @@ func (o *consumer) checkAckFloor() {
 		o.mu.RLock()
 		for seq, p := range o.pending {
 			if seq < ss.FirstSeq {
-				var dseq uint64 = 1
-				if p != nil {
-					dseq = p.Sequence
-				}
 				rdc := o.deliveryCount(seq)
-				toTerm = append(toTerm, seq, dseq, rdc)
+				toTerm = append(toTerm, seq, p.Sequence, rdc)
 			}
 		}
 		o.mu.RUnlock()
@@ -6161,17 +6170,15 @@ func (o *consumer) sendFlowControl() {
 // Lock should be held.
 func (o *consumer) trackPending(sseq, dseq uint64) {
 	if o.pending == nil {
-		o.pending = make(map[uint64]*Pending)
+		o.pending = make(map[uint64]Pending)
 	}
 
 	now := time.Now()
 	if p, ok := o.pending[sseq]; ok {
-		// Update timestamp but keep original consumer delivery sequence.
-		// So do not update p.Sequence.
-		p.Timestamp = now.UnixNano()
-	} else {
-		o.pending[sseq] = &Pending{dseq, now.UnixNano()}
+		// Keep the original consumer delivery sequence on redelivery.
+		dseq = p.Sequence
 	}
+	o.pending[sseq] = Pending{dseq, now.UnixNano()}
 
 	// We could have a backoff that set a timer higher than what we need for this message.
 	// In that case, reset to lowest backoff required for a message redelivery.
@@ -6241,6 +6248,19 @@ func (o *consumer) didNotDeliver(seq uint64, subj string) {
 	o.mu.Unlock()
 
 	if checkDeliveryInterest {
+		// Queue up for redelivery once interest returns.
+		// With interest left the delivery failed for another reason, AckWait prevents retrying in a loop.
+		if !o.hasDeliveryInterest(o.hasOpenLocalInterest()) {
+			o.mu.Lock()
+			// If it can't be redelivered anymore, AckWait handles max deliveries.
+			maxed := o.maxdc > 0 && o.rdc[seq]+1 >= o.maxdc
+			if _, ok := o.pending[seq]; ok && !maxed && !o.onRedeliverQueue(seq) {
+				o.addToRedeliverQueue(seq)
+				// Interest could have returned already.
+				o.signalNewMessages()
+			}
+			o.mu.Unlock()
+		}
 		localInterest := !o.hasNoLocalInterest()
 		o.updateDeliveryInterest(localInterest)
 	}
@@ -6329,11 +6349,15 @@ func (o *consumer) checkPending() {
 	}
 
 	// Since we can update timestamps, we have to review all pending.
-	// We will now bail if we see an ack pending inbound to us via o.awl.
+	// We will now bail if we see an ack pending inbound to us via o.awl,
+	// unless we have kept bailing for longer than maxPendingCheckDefer.
 	var expired []uint64
-	check := len(o.pending) > 1024
+	check := len(o.pending) > 1024 && (o.pchkDefer == 0 || now-o.pchkDefer < int64(maxPendingCheckDefer))
 	for seq, p := range o.pending {
 		if check && atomic.LoadInt64(&o.awl) > 0 {
+			if o.pchkDefer == 0 {
+				o.pchkDefer = now
+			}
 			o.resetPtmr(100 * time.Millisecond)
 			return
 		}
@@ -6383,6 +6407,7 @@ func (o *consumer) checkPending() {
 			next = deadline - elapsed
 		}
 	}
+	o.pchkDefer = 0
 
 	if len(expired) > 0 {
 		// We need to sort.
@@ -6394,6 +6419,7 @@ func (o *consumer) checkPending() {
 		for _, seq := range expired {
 			if p, ok := o.pending[seq]; ok {
 				p.Timestamp += off
+				o.pending[seq] = p
 			}
 		}
 		o.signalNewMessages()
@@ -6793,6 +6819,27 @@ func (o *consumer) hasNoLocalInterest() bool {
 	return !interest
 }
 
+// hasOpenLocalInterest returns whether we have local interest, ignoring closed subscriptions.
+// On disconnect these are closed before they are removed, but can't be delivered to anymore.
+func (o *consumer) hasOpenLocalInterest() bool {
+	o.mu.RLock()
+	r := o.acc.sl.Match(o.cfg.DeliverSubject)
+	o.mu.RUnlock()
+	for _, sub := range r.psubs {
+		if !sub.isClosed() {
+			return true
+		}
+	}
+	for _, qsubs := range r.qsubs {
+		for _, sub := range qsubs {
+			if !sub.isClosed() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // This is when the underlying stream has been purged.
 // sseq is the new first seq for the stream after purge.
 // Consumer lock should NOT be held but the parent stream
@@ -6844,8 +6891,7 @@ func (o *consumer) purge(sseq uint64, slseq uint64, isWider bool) {
 		} else if isWider && store != nil {
 			// Our filtered subject, which could be all, is wider than the underlying purge.
 			// We need to check if the pending items left are still valid.
-			var smv StoreMsg
-			if _, err := store.LoadMsg(seq, &smv); err == errDeletedMsg || err == ErrStoreMsgNotFound {
+			if exists, err := store.Exists(seq); err == nil && !exists {
 				// The message is gone, so it will never be delivered again. Remove
 				// it with an explicit ack: only this sequence, never the ones below it.
 				delete(o.pending, seq)

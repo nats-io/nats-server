@@ -182,6 +182,20 @@ func parseHostPort(hostPort string, defaultPort int) (host string, port int, err
 	return "", -1, errors.New("no hostport specified")
 }
 
+// Parse a comma-separated list of host/port strings, using defaultPort when one has no port.
+func parseHostPorts(hostPorts string, defaultPort int) ([]hostPort, error) {
+	var hps []hostPort
+	for _, hp := range strings.Split(hostPorts, ",") {
+		// Trim first, a leading space hides the brackets of an IPv6 address.
+		host, port, err := parseHostPort(strings.TrimSpace(hp), defaultPort)
+		if err != nil {
+			return nil, err
+		}
+		hps = append(hps, hostPort{host, port})
+	}
+	return hps, nil
+}
+
 // Returns true if URL u1 represents the same URL than u2,
 // false otherwise.
 func urlsAreEqual(u1, u2 *url.URL) bool {

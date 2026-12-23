@@ -2628,6 +2628,111 @@ func TestJetStreamClusterStreamLeaderChangeDedupeCleanupRace(t *testing.T) {
 	require_Len(t, len(mset.ddarr), 0)
 }
 
+func TestJetStreamClusterStreamLeaderChangeDedupeCleanupStagedBeforeApplied(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:       "TEST",
+		Subjects:   []string{"foo"},
+		Replicas:   3,
+		Duplicates: 2 * time.Minute,
+	})
+	require_NoError(t, err)
+
+	lookup := func(s *Server) *stream {
+		t.Helper()
+		require_NotNil(t, s)
+		mset, err := s.globalAccount().lookupStream("TEST")
+		require_NoError(t, err)
+		return mset
+	}
+	follower := lookup(c.randomNonStreamLeader(globalAccountName, "TEST"))
+	leader := lookup(c.streamLeader(globalAccountName, "TEST"))
+
+	now := time.Now().UnixNano()
+	stage := func(mset *stream, id string) {
+		mset.ddMu.Lock()
+		defer mset.ddMu.Unlock()
+		mset.storeMsgIdLocked(&ddentry{id, 0, now})
+	}
+	apply := func(mset *stream, id string, seq uint64, isLeader bool) {
+		mset.ddMu.Lock()
+		defer mset.ddMu.Unlock()
+		mset.storeAppliedMsgIdLocked(id, seq, now, isLeader)
+	}
+	seqOf := func(mset *stream, id string) (uint64, bool) {
+		mset.ddMu.Lock()
+		defer mset.ddMu.Unlock()
+		if dde := mset.checkMsgId(id); dde != nil {
+			return dde.seq, true
+		}
+		return 0, false
+	}
+	ddarrLen := func(mset *stream) int {
+		mset.ddMu.Lock()
+		defer mset.ddMu.Unlock()
+		return len(mset.ddarr)
+	}
+
+	// Two staged proposals.
+	stage(follower, "applied")
+	stage(follower, "dropped")
+	// After stepping down, "applied" is applied as a follower, "dropped" was never proposed.
+	apply(follower, "applied", 42, false)
+
+	_, ok := seqOf(follower, "dropped")
+	require_False(t, ok)
+	seq, ok := seqOf(follower, "applied")
+	require_True(t, ok)
+	require_Equal(t, seq, 42)
+	require_Equal(t, ddarrLen(follower), 1)
+
+	// Staged before stepping down, and dropped.
+	stage(follower, "dropped")
+	// Re-elected, and applying a message from another leader while catching up.
+	apply(follower, "other", 43, true)
+
+	_, ok = seqOf(follower, "dropped")
+	require_False(t, ok)
+	seq, ok = seqOf(follower, "other")
+	require_True(t, ok)
+	require_Equal(t, seq, 43)
+	require_Equal(t, ddarrLen(follower), 2)
+
+	// Caught up as leader, an applied ID that is no longer staged keeps the inflight ones.
+	stage(leader, "inflight1")
+	stage(leader, "inflight2")
+	apply(leader, "purged", 44, true)
+
+	for _, id := range []string{"inflight1", "inflight2"} {
+		seq, ok = seqOf(leader, id)
+		require_True(t, ok)
+		require_Equal(t, seq, 0)
+	}
+	seq, ok = seqOf(leader, "purged")
+	require_True(t, ok)
+	require_Equal(t, seq, 44)
+	require_Equal(t, ddarrLen(leader), 3)
+
+	// Stepping down, the inflight IDs are still at the tail to be cleared.
+	leader.ddMu.Lock()
+	leader.clearStagedMsgIdsLocked()
+	leader.ddMu.Unlock()
+
+	for _, id := range []string{"inflight1", "inflight2"} {
+		_, ok = seqOf(leader, id)
+		require_False(t, ok)
+	}
+	seq, ok = seqOf(leader, "purged")
+	require_True(t, ok)
+	require_Equal(t, seq, 44)
+	require_Equal(t, ddarrLen(leader), 1)
+}
+
 func TestJetStreamClusterConsumeWithStartSequence(t *testing.T) {
 
 	const (
@@ -10095,10 +10200,10 @@ func TestJetStreamClusterConsumerAssignmentCreateCompressedAPI(t *testing.T) {
 	state := &ConsumerState{
 		Delivered: SequencePair{Consumer: 1000, Stream: 1000},
 		AckFloor:  SequencePair{Consumer: 1, Stream: 1},
-		Pending:   make(map[uint64]*Pending, 1000),
+		Pending:   make(map[uint64]Pending, 1000),
 	}
 	for i := uint64(2); i <= 1000; i++ {
-		state.Pending[i] = &Pending{Sequence: i, Timestamp: int64(i)}
+		state.Pending[i] = Pending{Sequence: i, Timestamp: int64(i)}
 	}
 
 	s := c.randomServer()
@@ -13333,7 +13438,8 @@ func TestJetStreamClusterSwitchToReplicatedSendsSnapshotAfterDrainingLog(t *test
 	}))
 	require_NoError(t, err)
 	require_Len(t, len(state.Pending), 2)
-	require_True(t, state.Pending[2] == nil)
+	_, pending := state.Pending[2]
+	require_False(t, pending)
 }
 
 func TestJetStreamClusterR1StreamWriteErrFailsHealthz(t *testing.T) {

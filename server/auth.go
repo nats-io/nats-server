@@ -1037,7 +1037,7 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options, isR
 		}
 		if pinnedAcounts != nil {
 			if _, ok := pinnedAcounts[issuer]; !ok {
-				c.Debugf("Account %s not listed as operator pinned account", issuer)
+				c.Debugf("Account %q not listed as operator pinned account", issuer)
 				atomic.AddUint64(&s.pinnedAccFail, 1)
 				return false
 			}
@@ -1592,7 +1592,7 @@ func (s *Server) isRouterAuthorized(c *client) bool {
 				return _EMPTY_, false
 			}
 			if opts.Cluster.TLSCheckKnownURLs && isDNSAltName {
-				if dnsAltNameMatches(dnsAltNameLabels(user), opts.Routes) {
+				if dnsAltNameMatches(dnsAltNameLabels(user), allRouteURLs(opts)) {
 					return _EMPTY_, true
 				}
 			}

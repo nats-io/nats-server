@@ -9851,6 +9851,28 @@ func (fs *fileStore) SubjectForSeq(seq uint64) (string, error) {
 	return _EMPTY_, ErrStoreMsgNotFound
 }
 
+func (fs *fileStore) Exists(seq uint64) (bool, error) {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	if fs.isClosed() {
+		return false, ErrStoreClosed
+	}
+	if seq > fs.state.LastSeq {
+		return false, ErrStoreEOF
+	}
+	mb := fs.selectMsgBlock(seq)
+	if mb == nil {
+		return false, nil
+	}
+	// If there's a gap between blocks, selectMsgBlock returns the next block.
+	if seq < atomic.LoadUint64(&mb.first.seq) {
+		return false, nil
+	}
+	mb.mu.RLock()
+	defer mb.mu.RUnlock()
+	return !mb.dmap.Exists(seq), nil
+}
+
 // LoadMsg will lookup the message by sequence number and return it if found.
 func (fs *fileStore) LoadMsg(seq uint64, sm *StoreMsg) (*StoreMsg, error) {
 	return fs.msgForSeq(seq, sm)
@@ -9896,11 +9918,11 @@ func (fs *fileStore) loadLastLocked(subj string, sm *StoreMsg) (lsm *StoreMsg, e
 // The sequence is zero if no message matches. Subject should be non empty and not ">".
 // Lock should be held.
 func (fs *fileStore) lastSeqLocked(subj string) (*msgBlock, uint64, error) {
-	if fs.isClosed() || fs.lmb == nil {
+	if fs.isClosed() {
 		return nil, 0, ErrStoreClosed
 	}
 
-	if len(fs.blks) == 0 {
+	if len(fs.blks) == 0 || fs.lmb == nil {
 		return nil, 0, ErrStoreMsgNotFound
 	}
 
@@ -10033,16 +10055,25 @@ func (fs *fileStore) LoadLastSeq(subject string) (uint64, error) {
 	// Load the message to only return it if it still exists, like LoadLastMsg.
 	if subject == _EMPTY_ || subject == fwcs {
 		var smv StoreMsg
-		sm, err := fs.LoadLastMsg(subject, &smv)
-		if sm == nil {
+		sm, err := fs.msgForSeq(fs.lastSeq(), &smv)
+		if err != nil {
+			if err == errDeletedMsg || err == ErrStoreEOF {
+				return 0, ErrStoreMsgNotFound
+			}
 			return 0, err
+		}
+		if sm == nil {
+			return 0, ErrStoreMsgNotFound
 		}
 		return sm.seq, nil
 	}
 
 	fs.mu.RLock()
-	_, seq, _ := fs.lastSeqLocked(subject)
+	_, seq, err := fs.lastSeqLocked(subject)
 	fs.mu.RUnlock()
+	if err != nil {
+		return 0, err
+	}
 	if seq == 0 {
 		return 0, ErrStoreMsgNotFound
 	}
@@ -14315,18 +14346,18 @@ func (o *consumerFileStore) UpdateDelivered(dseq, sseq, dc uint64, ts int64) err
 	if o.cfg.AckPolicy != AckNone {
 		// Need to create pending records here.
 		if o.state.Pending == nil {
-			o.state.Pending = make(map[uint64]*Pending)
+			o.state.Pending = make(map[uint64]Pending)
 		}
-		var p *Pending
 		// Check for an update to a message already delivered.
 		if sseq <= o.state.Delivered.Stream {
-			if p = o.state.Pending[sseq]; p != nil {
+			if p, ok := o.state.Pending[sseq]; ok {
 				// Do not update p.Sequence, that should be the original delivery sequence.
 				p.Timestamp = ts
+				o.state.Pending[sseq] = p
 			}
 		} else {
 			// Add to pending.
-			o.state.Pending[sseq] = &Pending{dseq, ts}
+			o.state.Pending[sseq] = Pending{dseq, ts}
 		}
 		// Update delivered as needed.
 		if dseq > o.state.Delivered.Consumer {
@@ -14397,7 +14428,7 @@ func (o *consumerFileStore) UpdateAcks(dseq, sseq uint64, explicit bool) error {
 		return nil
 	}
 
-	if len(o.state.Pending) == 0 || o.state.Pending[sseq] == nil {
+	if _, ok := o.state.Pending[sseq]; !ok {
 		return ErrStoreMsgNotFound
 	}
 
@@ -14453,7 +14484,7 @@ func (o *consumerFileStore) UpdateAcks(dseq, sseq uint64, explicit bool) error {
 		o.state.AckFloor.Stream = sseq
 
 		if o.state.Delivered.Consumer > dseq {
-			if ss, p := nextPending(o.state.Pending, sseq, o.state.Delivered.Stream); p != nil && p.Sequence > 0 {
+			if ss, p := nextPending(o.state.Pending, sseq, o.state.Delivered.Stream); p.Sequence > 0 {
 				o.state.AckFloor.Consumer = p.Sequence - 1
 				o.state.AckFloor.Stream = ss - 1
 			}
@@ -14526,31 +14557,9 @@ func (o *consumerFileStore) UpdateConfig(cfg *ConsumerConfig) error {
 }
 
 func (o *consumerFileStore) Update(state *ConsumerState) error {
-	// Sanity checks.
-	if state.AckFloor.Consumer > state.Delivered.Consumer {
-		return fmt.Errorf("bad ack floor for consumer")
-	}
-	if state.AckFloor.Stream > state.Delivered.Stream {
-		return fmt.Errorf("bad ack floor for stream")
-	}
-
-	// Copy to our state.
-	var pending map[uint64]*Pending
-	var redelivered map[uint64]uint64
-	if len(state.Pending) > 0 {
-		pending = make(map[uint64]*Pending, len(state.Pending))
-		for seq, p := range state.Pending {
-			pending[seq] = &Pending{p.Sequence, p.Timestamp}
-			if seq <= state.AckFloor.Stream || seq > state.Delivered.Stream {
-				return fmt.Errorf("bad pending entry, sequence [%d] out of range", seq)
-			}
-		}
-	}
-	if len(state.Redelivered) > 0 {
-		redelivered = make(map[uint64]uint64, len(state.Redelivered))
-		for seq, dc := range state.Redelivered {
-			redelivered[seq] = dc
-		}
+	next, err := state.validatedCopy()
+	if err != nil {
+		return err
 	}
 
 	// Replace our state.
@@ -14558,14 +14567,11 @@ func (o *consumerFileStore) Update(state *ConsumerState) error {
 	defer o.mu.Unlock()
 
 	// Check to see if this is an outdated update.
-	if state.Delivered.Consumer < o.state.Delivered.Consumer || state.AckFloor.Stream < o.state.AckFloor.Stream {
+	if next.Delivered.Consumer < o.state.Delivered.Consumer || next.AckFloor.Stream < o.state.AckFloor.Stream {
 		return ErrStoreOldUpdate
 	}
 
-	o.state.Delivered = state.Delivered
-	o.state.AckFloor = state.AckFloor
-	o.state.Pending = pending
-	o.state.Redelivered = redelivered
+	o.state = next
 
 	o.kickFlusher()
 
@@ -14575,40 +14581,15 @@ func (o *consumerFileStore) Update(state *ConsumerState) error {
 // ForceUpdate updates the consumer state without the backwards check.
 // This is used during recovery when we need to reset the consumer to an earlier sequence.
 func (o *consumerFileStore) ForceUpdate(state *ConsumerState) error {
-	// Sanity checks.
-	if state.AckFloor.Consumer > state.Delivered.Consumer {
-		return fmt.Errorf("bad ack floor for consumer")
-	}
-	if state.AckFloor.Stream > state.Delivered.Stream {
-		return fmt.Errorf("bad ack floor for stream")
-	}
-
-	// Copy to our state.
-	var pending map[uint64]*Pending
-	var redelivered map[uint64]uint64
-	if len(state.Pending) > 0 {
-		pending = make(map[uint64]*Pending, len(state.Pending))
-		for seq, p := range state.Pending {
-			pending[seq] = &Pending{p.Sequence, p.Timestamp}
-			if seq <= state.AckFloor.Stream || seq > state.Delivered.Stream {
-				return fmt.Errorf("bad pending entry, sequence [%d] out of range", seq)
-			}
-		}
-	}
-	if len(state.Redelivered) > 0 {
-		redelivered = make(map[uint64]uint64, len(state.Redelivered))
-		for seq, dc := range state.Redelivered {
-			redelivered[seq] = dc
-		}
+	next, err := state.validatedCopy()
+	if err != nil {
+		return err
 	}
 
 	// Replace our state.
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.state.Delivered = state.Delivered
-	o.state.AckFloor = state.AckFloor
-	o.state.Pending = pending
-	o.state.Redelivered = redelivered
+	o.state = next
 	buf, err := o.encodeState()
 	if err != nil {
 		return err
@@ -14771,22 +14752,6 @@ func checkConsumerHeader(hdr []byte) (uint8, error) {
 	return 0, fmt.Errorf("unsupported version: %d", version)
 }
 
-func (o *consumerFileStore) copyPending() map[uint64]*Pending {
-	pending := make(map[uint64]*Pending, len(o.state.Pending))
-	for seq, p := range o.state.Pending {
-		pending[seq] = &Pending{p.Sequence, p.Timestamp}
-	}
-	return pending
-}
-
-func (o *consumerFileStore) copyRedelivered() map[uint64]uint64 {
-	redelivered := make(map[uint64]uint64, len(o.state.Redelivered))
-	for seq, dc := range o.state.Redelivered {
-		redelivered[seq] = dc
-	}
-	return redelivered
-}
-
 // Type returns the type of the underlying store.
 func (o *consumerFileStore) Type() StorageType { return FileStorage }
 
@@ -14814,27 +14779,9 @@ func (o *consumerFileStore) stateWithCopyLocked(doCopy bool) (*ConsumerState, er
 		return nil, ErrStoreClosed
 	}
 
-	state := &ConsumerState{}
-
 	// See if we have a running state or if we need to read in from disk.
 	if o.state.Delivered.Consumer != 0 || o.state.Delivered.Stream != 0 {
-		state.Delivered = o.state.Delivered
-		state.AckFloor = o.state.AckFloor
-		if len(o.state.Pending) > 0 {
-			if doCopy {
-				state.Pending = o.copyPending()
-			} else {
-				state.Pending = o.state.Pending
-			}
-		}
-		if len(o.state.Redelivered) > 0 {
-			if doCopy {
-				state.Redelivered = o.copyRedelivered()
-			} else {
-				state.Redelivered = o.state.Redelivered
-			}
-		}
-		return state, nil
+		return o.state.copy(doCopy), nil
 	}
 
 	// Read the state in here from disk..
@@ -14847,7 +14794,7 @@ func (o *consumerFileStore) stateWithCopyLocked(doCopy bool) (*ConsumerState, er
 	}
 
 	if len(buf) == 0 {
-		return state, nil
+		return &ConsumerState{}, nil
 	}
 
 	// Check on encryption.
@@ -14859,35 +14806,12 @@ func (o *consumerFileStore) stateWithCopyLocked(doCopy bool) (*ConsumerState, er
 		}
 	}
 
-	state, err = decodeConsumerState(buf)
+	state, err := decodeConsumerState(buf)
 	if err != nil {
 		return nil, err
 	}
 
-	// Copy this state into our own.
-	o.state.Delivered = state.Delivered
-	o.state.AckFloor = state.AckFloor
-	if len(state.Pending) > 0 {
-		if doCopy {
-			o.state.Pending = make(map[uint64]*Pending, len(state.Pending))
-			for seq, p := range state.Pending {
-				o.state.Pending[seq] = &Pending{p.Sequence, p.Timestamp}
-			}
-		} else {
-			o.state.Pending = state.Pending
-		}
-	}
-	if len(state.Redelivered) > 0 {
-		if doCopy {
-			o.state.Redelivered = make(map[uint64]uint64, len(state.Redelivered))
-			for seq, dc := range state.Redelivered {
-				o.state.Redelivered[seq] = dc
-			}
-		} else {
-			o.state.Redelivered = state.Redelivered
-		}
-	}
-
+	o.state = *state.copy(doCopy)
 	return state, nil
 }
 
@@ -14974,7 +14898,7 @@ func decodeConsumerState(buf []byte) (*ConsumerState, error) {
 			return nil, errCorruptState
 		}
 		mints := readTimeStamp()
-		state.Pending = make(map[uint64]*Pending, numPending)
+		state.Pending = make(map[uint64]Pending, numPending)
 		for i := 0; i < int(numPending); i++ {
 			sseq := readSeq()
 			var dseq uint64
@@ -15001,7 +14925,7 @@ func decodeConsumerState(buf []byte) (*ConsumerState, error) {
 				ts = (mints - ts) * int64(time.Second)
 			}
 			// Store in pending.
-			state.Pending[sseq] = &Pending{dseq, ts}
+			state.Pending[sseq] = Pending{dseq, ts}
 		}
 	}
 

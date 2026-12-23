@@ -2900,23 +2900,23 @@ func TestFileStoreConsumer(t *testing.T) {
 
 		// We should sanity check pending here as well, so will check if a pending value is below
 		// ack floor or above delivered.
-		state.Pending = map[uint64]*Pending{70: {70, tn}}
+		state.Pending = map[uint64]Pending{70: {70, tn}}
 		shouldFail()
-		state.Pending = map[uint64]*Pending{140: {140, tn}}
+		state.Pending = map[uint64]Pending{140: {140, tn}}
 		shouldFail()
-		state.Pending = map[uint64]*Pending{72: {72, tn}} // exact on floor should fail
+		state.Pending = map[uint64]Pending{72: {72, tn}} // exact on floor should fail
 		shouldFail()
 
 		// Put timestamps a second apart.
 		// We will downsample to second resolution to save space. So setup our times
 		// to reflect that.
 		ago := time.Now().Add(-30 * time.Second).Truncate(time.Second)
-		nt := func() *Pending {
+		nt := func() Pending {
 			ago = ago.Add(time.Second)
-			return &Pending{0, ago.UnixNano()}
+			return Pending{0, ago.UnixNano()}
 		}
 		// Should succeed.
-		state.Pending = map[uint64]*Pending{75: nt(), 80: nt(), 83: nt(), 90: nt(), 111: nt()}
+		state.Pending = map[uint64]Pending{75: nt(), 80: nt(), 83: nt(), 90: nt(), 111: nt()}
 		updateAndCheck()
 
 		// Now do redlivery, but first with no pending.
@@ -2925,7 +2925,7 @@ func TestFileStoreConsumer(t *testing.T) {
 		updateAndCheck()
 
 		// All together.
-		state.Pending = map[uint64]*Pending{75: nt(), 80: nt(), 83: nt(), 90: nt(), 111: nt()}
+		state.Pending = map[uint64]Pending{75: nt(), 80: nt(), 83: nt(), 90: nt(), 111: nt()}
 		updateAndCheck()
 
 		// Large one
@@ -2934,7 +2934,7 @@ func TestFileStoreConsumer(t *testing.T) {
 		state.AckFloor.Consumer = 100
 		state.AckFloor.Stream = 100
 		// Generate 8k pending.
-		state.Pending = make(map[uint64]*Pending)
+		state.Pending = make(map[uint64]Pending)
 		for len(state.Pending) < 8192 {
 			seq := uint64(rand.IntN(9890) + 101)
 			if _, ok := state.Pending[seq]; !ok {
@@ -2979,7 +2979,7 @@ func TestFileStoreConsumerEncodeDecodePendingBelowStreamAckFloor(t *testing.T) {
 	state.AckFloor.Stream = 10815
 
 	now := time.Now().Round(time.Second).Add(-10 * time.Second).UnixNano()
-	state.Pending = map[uint64]*Pending{
+	state.Pending = map[uint64]Pending{
 		10782: {1190, now},
 		10810: {1191, now + int64(time.Second)},
 		10815: {1192, now + int64(2*time.Second)},
@@ -19960,7 +19960,7 @@ func TestFileStoreCompactionPreservesRedelivery(t *testing.T) {
 			dseq:      2,
 			asflr:     seq - 1,
 			maxdc:     10,
-			pending:   map[uint64]*Pending{seq: {Sequence: 1, Timestamp: time.Now().Add(-time.Minute).UnixNano()}},
+			pending:   map[uint64]Pending{seq: {Sequence: 1, Timestamp: time.Now().Add(-time.Minute).UnixNano()}},
 		}
 		o.addToRedeliverQueue(seq)
 		o.mu.Lock()
@@ -20115,6 +20115,190 @@ func TestFileStoreFlushStreamStateLoopPermissionErrorNoDeadlock(t *testing.T) {
 		}
 		return nil
 	})
+}
+
+func TestFileStoreLoadLastSeqPropagatesErrors(t *testing.T) {
+	t.Run("Closed", func(t *testing.T) {
+		fs, err := newFileStore(
+			FileStoreConfig{StoreDir: t.TempDir()},
+			StreamConfig{Name: "zzz", Subjects: []string{"foo.*"}, Storage: FileStorage})
+		require_NoError(t, err)
+		_, _, err = fs.StoreMsg("foo.a", nil, []byte("v1"), 0)
+		require_NoError(t, err)
+		require_NoError(t, fs.Stop())
+
+		for _, subj := range []string{"foo.a", fwcs, _EMPTY_} {
+			_, err = fs.LoadLastSeq(subj)
+			require_Error(t, err, ErrStoreClosed)
+		}
+	})
+
+	t.Run("TruncatedEmpty", func(t *testing.T) {
+		fs, err := newFileStore(
+			FileStoreConfig{StoreDir: t.TempDir()},
+			StreamConfig{Name: "zzz", Subjects: []string{"foo.*"}, Storage: FileStorage})
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		_, _, err = fs.StoreMsg("foo.a", nil, []byte("v1"), 0)
+		require_NoError(t, err)
+		require_NoError(t, fs.Truncate(0))
+
+		for _, subj := range []string{"foo.a", fwcs, _EMPTY_} {
+			seq, err := fs.LoadLastSeq(subj)
+			require_Equal(t, seq, 0)
+			require_Error(t, err, ErrStoreMsgNotFound)
+		}
+	})
+
+	t.Run("CorruptCompressedBlock", func(t *testing.T) {
+		fs, err := newFileStore(
+			FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 128, Compression: S2Compression},
+			StreamConfig{Name: "zzz", Subjects: []string{"foo.*", "bar"}, Storage: FileStorage, Compression: S2Compression})
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		_, _, err = fs.StoreMsg("foo.a", nil, bytes.Repeat([]byte("a"), 256), 0)
+		require_NoError(t, err)
+		for range 4 {
+			_, _, err = fs.StoreMsg("bar", nil, bytes.Repeat([]byte("b"), 256), 0)
+			require_NoError(t, err)
+		}
+
+		fs.mu.RLock()
+		require_True(t, len(fs.blks) > 1)
+		mb1 := fs.bim[1]
+		lmb := fs.lmb
+		fs.mu.RUnlock()
+		require_NotNil(t, mb1)
+		require_NotNil(t, lmb)
+
+		for _, mb := range []*msgBlock{mb1, lmb} {
+			mb.mu.Lock()
+			_, ferr := mb.flushPendingMsgsLocked()
+			cerr := mb.closeFDsLocked()
+			mb.clearCacheAndOffset()
+			mb.fss = nil
+			fn := mb.mfn
+			mb.mu.Unlock()
+			require_NoError(t, ferr)
+			require_NoError(t, cerr)
+
+			raw, err := os.ReadFile(fn)
+			require_NoError(t, err)
+			require_True(t, len(raw) > 8)
+			raw[len(raw)/2] ^= 0xff
+			require_NoError(t, os.WriteFile(fn, raw, defaultFilePerms))
+		}
+
+		for _, subj := range []string{"foo.a", fwcs, _EMPTY_} {
+			seq, err := fs.LoadLastSeq(subj)
+			require_Equal(t, seq, 0)
+			require_True(t, err != nil)
+			require_True(t, !errors.Is(err, ErrStoreMsgNotFound))
+		}
+	})
+
+	t.Run("UnreadableBlock", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("Requires POSIX file permission checks")
+		}
+
+		fs, err := newFileStore(
+			FileStoreConfig{StoreDir: t.TempDir()},
+			StreamConfig{Name: "zzz", Subjects: []string{"foo.*", "bar"}, Storage: FileStorage})
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		_, _, err = fs.StoreMsg("foo.a", nil, []byte("v1"), 0)
+		require_NoError(t, err)
+
+		fs.mu.Lock()
+		_, err = fs.newMsgBlockForWrite()
+		fs.mu.Unlock()
+		require_NoError(t, err)
+
+		_, _, err = fs.StoreMsg("bar", nil, []byte("v2"), 0)
+		require_NoError(t, err)
+
+		fs.mu.RLock()
+		mb1 := fs.bim[1]
+		fs.mu.RUnlock()
+		require_NotNil(t, mb1)
+
+		mb1.mu.Lock()
+		_, ferr := mb1.flushPendingMsgsLocked()
+		cerr := mb1.closeFDsLocked()
+		mb1.clearCacheAndOffset()
+		mb1.fss = nil
+		fn := mb1.mfn
+		mb1.mu.Unlock()
+		require_NoError(t, ferr)
+		require_NoError(t, cerr)
+
+		require_NoError(t, os.Chmod(fn, 0))
+		defer os.Chmod(fn, defaultFilePerms)
+
+		seq, err := fs.LoadLastSeq("foo.a")
+		require_Equal(t, seq, 0)
+		require_True(t, errors.Is(err, os.ErrPermission))
+	})
+}
+
+func TestFileStoreLoadLastSeqKVCreateRejectsUnreadableBlock(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	kv, err := js.CreateKeyValue(&nats.KeyValueConfig{
+		Bucket:      "B",
+		History:     5,
+		MaxBytes:    100_000,
+		Storage:     nats.FileStorage,
+		Compression: true,
+	})
+	require_NoError(t, err)
+
+	_, err = kv.Create("k1", []byte("v1"))
+	require_NoError(t, err)
+
+	val := bytes.Repeat([]byte("x"), 1000)
+	for i := range 40 {
+		_, err = kv.Put(fmt.Sprintf("f%02d", i), val)
+		require_NoError(t, err)
+	}
+
+	mset, err := s.GlobalAccount().lookupStream("KV_B")
+	require_NoError(t, err)
+	fs := mset.store.(*fileStore)
+
+	fs.mu.RLock()
+	require_True(t, len(fs.blks) > 1)
+	mb1 := fs.bim[1]
+	fs.mu.RUnlock()
+	require_NotNil(t, mb1)
+
+	mb1.mu.Lock()
+	_, ferr := mb1.flushPendingMsgsLocked()
+	cerr := mb1.closeFDsLocked()
+	mb1.clearCacheAndOffset()
+	mb1.fss = nil
+	fn := mb1.mfn
+	mb1.mu.Unlock()
+	require_NoError(t, ferr)
+	require_NoError(t, cerr)
+
+	raw, err := os.ReadFile(fn)
+	require_NoError(t, err)
+	require_True(t, len(raw) > 8)
+	raw[len(raw)/2] ^= 0xff
+	require_NoError(t, os.WriteFile(fn, raw, defaultFilePerms))
+
+	_, err = kv.Create("k1", []byte("v2"))
+	require_True(t, err != nil)
+	require_True(t, s.JetStreamEnabled())
 }
 
 func TestFileStoreCheckSkipBlockTraversalBudget(t *testing.T) {

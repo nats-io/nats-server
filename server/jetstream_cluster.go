@@ -6427,24 +6427,7 @@ func (js *jetStream) processStreamLeaderChange(mset *stream, isLeader bool, term
 
 	// Clear inflight dedupe IDs, where seq=0.
 	mset.ddMu.Lock()
-	var removed int
-	for i := len(mset.ddarr) - 1; i >= mset.ddindex; i-- {
-		dde := mset.ddarr[i]
-		if dde.seq != 0 {
-			break
-		}
-		removed++
-		delete(mset.ddmap, dde.id)
-	}
-	if removed > 0 {
-		if len(mset.ddmap) > 0 {
-			mset.ddarr = mset.ddarr[:len(mset.ddarr)-removed]
-		} else {
-			mset.ddmap = nil
-			mset.ddarr = nil
-			mset.ddindex = 0
-		}
-	}
+	mset.clearStagedMsgIdsLocked()
 	mset.ddMu.Unlock()
 
 	// Clear inflight if we have it.
@@ -14569,7 +14552,7 @@ func (mset *stream) processCatchupMsg(msg []byte) (uint64, error) {
 	if len(hdr) > 0 {
 		if msgId := getMsgId(hdr); msgId != _EMPTY_ {
 			mset.ddMu.Lock()
-			mset.storeMsgIdLocked(&ddentry{msgId, seq, ts})
+			mset.storeAppliedMsgIdLocked(msgId, seq, ts, false)
 			mset.ddMu.Unlock()
 		}
 	}

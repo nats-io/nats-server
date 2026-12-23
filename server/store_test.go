@@ -726,6 +726,40 @@ func TestStoreTruncateCleansUpDmap(t *testing.T) {
 	}
 }
 
+func TestStoreExists(t *testing.T) {
+	cfg := StreamConfig{Name: "TEST", Subjects: []string{"foo", "bar"}}
+	testAllStoreAllPermutations(t, false, cfg, func(t *testing.T, store StreamStore) {
+		for _, subj := range []string{"foo", "bar", "foo", "bar", "foo"} {
+			_, _, err := store.StoreMsg(subj, nil, nil, 0)
+			require_NoError(t, err)
+		}
+		n, err := store.PurgeEx("foo", 0, 0)
+		require_NoError(t, err)
+		require_Equal(t, n, 3)
+		check := func(seq uint64, want bool, wantErr error) {
+			t.Helper()
+			exists, err := store.Exists(seq)
+			require_Equal(t, err, wantErr)
+			require_Equal(t, exists, want)
+		}
+		check(0, false, nil)
+		check(1, false, nil)
+		check(2, true, nil)
+		check(3, false, nil)
+		check(4, true, nil)
+		check(5, false, nil)
+		check(6, false, ErrStoreEOF)
+
+		_, err = store.Purge()
+		require_NoError(t, err)
+		check(4, false, nil)
+		check(6, false, ErrStoreEOF)
+
+		require_NoError(t, store.Stop())
+		check(4, false, ErrStoreClosed)
+	})
+}
+
 // https://github.com/nats-io/nats-server/issues/6709
 func TestStorePurgeExZero(t *testing.T) {
 	testAllStoreAllPermutations(
@@ -2022,6 +2056,34 @@ func TestStoreSourcesOnlyTracksConfiguredSources(t *testing.T) {
 	)
 }
 
+func TestStoreConsumerPendingTimestamp(t *testing.T) {
+	testAllStoreAllPermutations(t, false, StreamConfig{Name: "TEST", Subjects: []string{"foo"}}, func(t *testing.T, fs StreamStore) {
+		cfg := ConsumerConfig{AckPolicy: AckExplicit, AckWait: time.Hour}
+		store, err := fs.ConsumerStore("o", time.Time{}, &cfg)
+		require_NoError(t, err)
+		defer store.Stop()
+
+		original := Pending{Sequence: 1, Timestamp: time.Now().Add(-time.Minute).UnixNano()}
+		o := &consumer{cfg: cfg, store: store, sseq: 8, dseq: 2, pending: map[uint64]Pending{7: original}}
+		require_NoError(t, o.writeStoreState())
+		before, err := store.State()
+		require_NoError(t, err)
+
+		o.progressUpdate(7)
+		after, err := store.State()
+		require_NoError(t, err)
+		require_True(t, o.pending[7].Timestamp > original.Timestamp)
+		require_Equal(t, after.Pending[7], o.pending[7])
+		require_Equal(t, before.Pending[7], original)
+
+		o.mu.Lock()
+		o.trackPending(7, 2)
+		o.ptmr.Stop()
+		o.mu.Unlock()
+		require_Equal(t, o.pending[7].Sequence, original.Sequence)
+	})
+}
+
 func TestStoreConsumerAckAllWithRedeliveredDeliverySequence(t *testing.T) {
 	testAllStoreAllPermutations(
 		t, false,
@@ -2050,7 +2112,7 @@ func TestStoreConsumerAckAllWithRedeliveredDeliverySequence(t *testing.T) {
 			require_NoError(t, o.Update(&ConsumerState{
 				Delivered: SequencePair{Consumer: 4, Stream: 3},
 				AckFloor:  SequencePair{Consumer: 4, Stream: 1},
-				Pending:   map[uint64]*Pending{2: {2, ts}, 3: {3, ts}},
+				Pending:   map[uint64]Pending{2: {2, ts}, 3: {3, ts}},
 			}))
 
 			// Acking the last one must still ack all, and move the floor up to the last delivered.

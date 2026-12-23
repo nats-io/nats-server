@@ -6000,7 +6000,7 @@ func TestNoRaceEncodeConsumerStateBug(t *testing.T) {
 		pending := Pending{Sequence: 1, Timestamp: time.Now().Add(time.Second).UnixNano()}
 		state := ConsumerState{
 			Delivered: SequencePair{Consumer: 1, Stream: 1},
-			Pending:   map[uint64]*Pending{1: &pending},
+			Pending:   map[uint64]Pending{1: pending},
 		}
 		buf := encodeConsumerState(&state)
 		_, err := decodeConsumerState(buf)

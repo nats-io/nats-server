@@ -1775,7 +1775,7 @@ func (s *Server) createVarz(pcpu float64, rss int64) *Varz {
 		varz.Cluster.Name = _EMPTY_
 	}
 	if len(opts.Routes) > 0 {
-		varz.Cluster.URLs = urlsToStrings(opts.Routes)
+		varz.Cluster.URLs = urlsToStrings(allRouteURLs(opts))
 	}
 	if l := len(gw.Gateways); l > 0 {
 		rgwa := make([]RemoteGatewayOptsVarz, l)
@@ -1881,7 +1881,7 @@ func (s *Server) updateVarzConfigReloadableFields(v *Varz) {
 	v.FeatureFlags = opts.getMergedFeatureFlags()
 	// Update route URLs if applicable
 	if s.varzUpdateRouteURLs {
-		v.Cluster.URLs = urlsToStrings(opts.Routes)
+		v.Cluster.URLs = urlsToStrings(allRouteURLs(opts))
 		s.varzUpdateRouteURLs = false
 	}
 	if s.sys != nil && s.sys.account != nil {

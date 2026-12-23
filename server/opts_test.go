@@ -1237,6 +1237,76 @@ func TestParseWriteDeadline(t *testing.T) {
 	}
 }
 
+func TestParseClientAdvertise(t *testing.T) {
+	confFile := createConfFile(t, []byte(`client_advertise: "a:1"`))
+	opts, err := ProcessConfigFile(confFile)
+	require_NoError(t, err)
+	require_Equal(t, opts.ClientAdvertise, "a:1")
+
+	confFile = createConfFile(t, []byte(`client_advertise: ["a:1", "b"]`))
+	opts, err = ProcessConfigFile(confFile)
+	require_NoError(t, err)
+	require_Equal(t, opts.ClientAdvertise, "a:1,b")
+
+	confFile = createConfFile(t, []byte(`client_advertise: "a:1,b"`))
+	opts, err = ProcessConfigFile(confFile)
+	require_NoError(t, err)
+	require_Equal(t, opts.ClientAdvertise, "a:1,b")
+
+	confFile = createConfFile(t, []byte(`client_advertise: ["a:1", {port: 2}]`))
+	_, err = ProcessConfigFile(confFile)
+	require_Error(t, err)
+	require_Contains(t, err.Error(), "error parsing client_advertise")
+
+	confFile = createConfFile(t, []byte(`client_advertise: []`))
+	_, err = ProcessConfigFile(confFile)
+	require_Error(t, err)
+	require_Contains(t, err.Error(), "client_advertise list can not be empty")
+}
+
+func TestParseRouteAddressLists(t *testing.T) {
+	confFile := createConfFile(t, []byte(`
+		cluster {
+			listen: "127.0.0.1:-1"
+			routes: [
+				["nats://10.0.0.2:6222", "nats://10.1.0.2:6222"]
+				"nats://10.0.0.3:6222"
+				["nats://10.0.0.4:6222"]
+			]
+		}
+	`))
+	opts, err := ProcessConfigFile(confFile)
+	require_NoError(t, err)
+	require_Equal(t, strings.Join(urlsToStrings(opts.Routes), ","), "10.0.0.2:6222,10.0.0.3:6222,10.0.0.4:6222")
+	require_Len(t, len(opts.RouteAlternates), 1)
+	alts := opts.RouteAlternates["nats://10.0.0.2:6222"]
+	require_Equal(t, strings.Join(urlsToStrings(alts), ","), "10.1.0.2:6222")
+
+	// A route is found by any of its addresses, starting with that address.
+	addrs := routeAddrs(opts, alts[0])
+	require_Equal(t, strings.Join(urlsToStrings(addrs), ","), "10.1.0.2:6222,10.0.0.2:6222")
+	require_Equal(t, strings.Join(urlsToStrings(allRouteURLs(opts)), ","), "10.0.0.2:6222,10.0.0.3:6222,10.0.0.4:6222,10.1.0.2:6222")
+	s := &Server{opts: opts}
+	require_True(t, s.hasThisRouteConfigured(&Info{Host: "10.1.0.2", Port: 6222}))
+	require_False(t, s.hasThisRouteConfigured(&Info{Host: "10.1.0.3", Port: 6222}))
+
+	// Without address lists the options are the same as before.
+	confFile = createConfFile(t, []byte(`cluster { listen: "127.0.0.1:-1", routes: ["nats://10.0.0.2:6222", "nats://10.0.0.3:6222"] }`))
+	opts, err = ProcessConfigFile(confFile)
+	require_NoError(t, err)
+	require_Len(t, len(opts.Routes), 2)
+	require_True(t, opts.RouteAlternates == nil)
+
+	confFile = createConfFile(t, []byte(`cluster { listen: "127.0.0.1:-1", routes: [[]] }`))
+	_, err = ProcessConfigFile(confFile)
+	require_Error(t, err)
+	require_Contains(t, err.Error(), "route address list can not be empty")
+
+	confFile = createConfFile(t, []byte(`cluster { listen: "127.0.0.1:-1", routes: [["nats://10.0.0.2:6222", {port: 2}]] }`))
+	_, err = ProcessConfigFile(confFile)
+	require_Error(t, err)
+}
+
 func TestOptionsClone(t *testing.T) {
 	opts := &Options{
 		ConfigFile:     "./configs/test.conf",
@@ -3384,6 +3454,13 @@ func TestResolverPinnedAccountsFail(t *testing.T) {
 	_, err = ProcessConfigFile(conf)
 	require_Error(t, err)
 	require_Contains(t, "parsing resolver_pinned_accounts: unsupported type")
+}
+
+func TestResolverCacheNegativeTTL(t *testing.T) {
+	conf := createConfFile(t, fmt.Appendf(nil, "resolver: {type: cache, dir: '%s', ttl: \"-1s\"}", t.TempDir()))
+	_, err := ProcessConfigFile(conf)
+	require_Error(t, err)
+	require_Contains(t, err.Error(), "CACHE does not accept a negative ttl")
 }
 
 func TestMaxSubTokens(t *testing.T) {
