@@ -9541,6 +9541,72 @@ func TestJWTAccountNATSResolverSyncKeepsDeletedAccount(t *testing.T) {
 	}
 }
 
+// runFullResolverCluster runs a server with a full resolver for each directory.
+// It also returns their config files, to restart one.
+func runFullResolverCluster(t *testing.T, syspub, resolverOpts string, dirs ...string) ([]*Server, []string) {
+	t.Helper()
+	var servers []*Server
+	var confs []string
+	var routes string
+	for i, dir := range dirs {
+		conf := createConfFile(t, []byte(fmt.Sprintf(`
+			listen: 127.0.0.1:-1
+			server_name: S%d
+			operator: %s
+			system_account: %s
+			resolver: {
+				type: full
+				dir: '%s'
+				%s
+			}
+			cluster {
+				name: C
+				listen: 127.0.0.1:-1
+				%s
+			}
+		`, i+1, ojwt, syspub, dir, resolverOpts, routes)))
+		s, _ := RunServerWithConfig(conf)
+		t.Cleanup(s.Shutdown)
+		if i == 0 {
+			routes = fmt.Sprintf("routes: [nats-route://127.0.0.1:%d]", s.ClusterAddr().Port)
+		}
+		servers, confs = append(servers, s), append(confs, conf)
+	}
+	checkClusterFormed(t, servers...)
+	return servers, confs
+}
+
+func TestJWTAccountNATSResolverFetchSkipsDeleted(t *testing.T) {
+	_, syspub := createKey(t)
+	sysJwt := encodeClaim(t, jwt.NewAccountClaims(syspub), syspub)
+	_, accPub := createKey(t)
+	accJwt := encodeClaim(t, jwt.NewAccountClaims(accPub), accPub)
+	opPub, err := oKp.PublicKey()
+	require_NoError(t, err)
+	del := jwt.NewGenericClaims(opPub)
+	del.Data["accounts"] = []string{accPub}
+	delJwt, err := del.Encode(oKp)
+	require_NoError(t, err)
+
+	// S1 missed the delete and still has the JWT.
+	dirs := []string{t.TempDir(), t.TempDir()}
+	for _, dir := range dirs {
+		writeJWT(t, dir, syspub, sysJwt)
+	}
+	writeJWT(t, dirs[0], accPub, accJwt)
+	tombPath := filepath.Join(dirs[1], accPub+fileExtension+deletedSuffix)
+	require_NoError(t, os.WriteFile(tombPath, []byte(delJwt), defaultFilePerms))
+
+	// With the default sync interval, so that sync doesn't delete it first.
+	servers, _ := runFullResolverCluster(t, syspub, "allow_delete: true", dirs...)
+	_, err = servers[0].lookupAccount(accPub)
+	require_NoError(t, err)
+	_, err = servers[1].lookupAccount(accPub)
+	require_Error(t, err)
+	_, ok := servers[1].accounts.Load(accPub)
+	require_False(t, ok)
+}
+
 func TestJWTAccountLimitsMaxPayloadAsyncInfo(t *testing.T) {
 	s := opTrustBasicSetup()
 	defer s.Shutdown()

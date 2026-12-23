@@ -5322,7 +5322,11 @@ func (dr *DirAccResolver) Fetch(name string) (string, error) {
 		if srv == nil {
 			return _EMPTY_, err
 		}
-		return srv.fetch(dr, name, to) // lookup from other server
+		if _, err := srv.fetch(dr, name, to); err != nil { // lookup from other server
+			return _EMPTY_, err
+		}
+		// Load what was stored, the store ignores a JWT that was deleted.
+		return dr.LoadAcc(name)
 	}
 }
 
