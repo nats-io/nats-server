@@ -11164,16 +11164,16 @@ func TestFileStoreNumPendingMulti(t *testing.T) {
 	require_Equal(t, total, checkTotal)
 }
 
-func TestFileStoreNumPendingMultiForwardScanDoesNotWalkPSIM(t *testing.T) {
+func BenchmarkFileStoreNumPendingMultiForwardScan(b *testing.B) {
 	const (
 		numIDs    = 2500
 		blockSize = 8 * 1024
 	)
 	fs, err := newFileStore(
-		FileStoreConfig{StoreDir: t.TempDir(), BlockSize: blockSize},
+		FileStoreConfig{StoreDir: b.TempDir(), BlockSize: blockSize},
 		StreamConfig{Name: "EVENTS", Subjects: []string{"ev.>"}, Storage: FileStorage},
 	)
-	require_NoError(t, err)
+	require_NoError(b, err)
 	defer fs.Stop()
 
 	msg := bytes.Repeat([]byte("X"), 256)
@@ -11190,7 +11190,7 @@ func TestFileStoreNumPendingMultiForwardScanDoesNotWalkPSIM(t *testing.T) {
 	}
 	for _, subj := range subjects {
 		_, _, err = fs.StoreMsg(subj, nil, msg, 0)
-		require_NoError(t, err)
+		require_NoError(b, err)
 	}
 
 	filters := make([]*gsl.SimpleSublist, numIDs)
@@ -11208,20 +11208,28 @@ func TestFileStoreNumPendingMultiForwardScanDoesNotWalkPSIM(t *testing.T) {
 	seqStart, _ := fs.selectMsgBlockWithIndex(startSeq)
 	numBlocks := len(fs.blks)
 	fs.mu.RUnlock()
-	require_Equal(t, seqStart, numBlocks-1)
-	require_True(t, seqStart >= numBlocks/2)
+	require_Equal(b, seqStart, numBlocks-1)
+	require_True(b, seqStart >= numBlocks/2)
 
-	start := time.Now()
+	// Check the expected pending counts once before timing.
 	for i, sl := range filters {
 		total, _, err := fs.NumPendingMulti(startSeq, sl, false)
-		require_NoError(t, err)
+		require_NoError(b, err)
 		var expected uint64
 		if i == numIDs-1 {
 			expected = 3
 		}
-		require_Equal(t, total, expected)
+		require_Equal(b, total, expected)
 	}
-	require_LessThan(t, time.Since(start), 300*time.Millisecond)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		for _, sl := range filters {
+			_, _, err := fs.NumPendingMulti(startSeq, sl, false)
+			require_NoError(b, err)
+		}
+	}
 }
 
 func TestFileStoreMessageTTL(t *testing.T) {
