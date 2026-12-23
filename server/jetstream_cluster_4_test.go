@@ -3621,7 +3621,7 @@ func TestJetStreamClusterDesyncAfterQuitDuringCatchup(t *testing.T) {
 			// Set commit to a very high number, just so that we allow upping Applied()
 			n := rn.(*raft)
 			n.Lock()
-			n.commit = 1000
+			n.commit, n.queued = 1000, 1000
 			n.Unlock()
 
 			// Now stop the underlying RAFT node/server so processSnapshot must exit because of it.
@@ -7691,7 +7691,7 @@ func TestJetStreamClusterSDMMaxAgeRemoveMsgProposalLimitRetries(t *testing.T) {
 			// Force the leader to not be able to know its remove proposals were accepted.
 			rn.Lock()
 			pindex, pcommit := rn.pindex, rn.commit
-			rn.commit = 1_000 * pcommit
+			rn.commit, rn.queued = 1_000*pcommit, 1_000*pcommit
 			rn.Unlock()
 
 			// Let MaxAge expire the message.
@@ -7710,7 +7710,7 @@ func TestJetStreamClusterSDMMaxAgeRemoveMsgProposalLimitRetries(t *testing.T) {
 
 			// Put the original commit back, so they can now be committed/applied.
 			rn.Lock()
-			rn.commit = pcommit
+			rn.commit, rn.queued = pcommit, pcommit
 			rn.Unlock()
 
 			// Ensures we can check the stream leader's full log has been applied.
@@ -7828,7 +7828,7 @@ func TestJetStreamClusterSDMInflightTTL(t *testing.T) {
 			// Force the leader to not be able to know its remove proposals were accepted.
 			rn.Lock()
 			pcommit := rn.commit
-			rn.commit = 1_000 * pcommit
+			rn.commit, rn.queued = 1_000*pcommit, 1_000*pcommit
 			rn.Unlock()
 
 			// Check all messages are there.
@@ -7842,7 +7842,7 @@ func TestJetStreamClusterSDMInflightTTL(t *testing.T) {
 
 			// Put the original commit back, so they can now be committed/applied.
 			rn.Lock()
-			rn.commit = pcommit
+			rn.commit, rn.queued = pcommit, pcommit
 			rn.Unlock()
 
 			// Ensures we can check the stream leader's full log has been applied.
@@ -8018,7 +8018,7 @@ func TestJetStreamClusterSDMMsgTTLReverseExpiry(t *testing.T) {
 			// Force the leader to not be able to know its remove proposals were accepted.
 			rn.Lock()
 			pindex, pcommit := rn.pindex, rn.commit
-			rn.commit = 1_000 * pcommit
+			rn.commit, rn.queued = 1_000*pcommit, 1_000*pcommit
 			rn.Unlock()
 
 			// Let TTL expire the messages, but the leader does not know the proposals will go through.
@@ -8026,7 +8026,7 @@ func TestJetStreamClusterSDMMsgTTLReverseExpiry(t *testing.T) {
 
 			// Put the original commit back, so they can now be committed/applied.
 			rn.Lock()
-			rn.commit = pcommit
+			rn.commit, rn.queued = pcommit, pcommit
 			rn.Unlock()
 
 			// Eventually the message should be gone.

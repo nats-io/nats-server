@@ -210,6 +210,7 @@ type raft struct {
 	pterm     uint64 // Previous term from the last snapshot
 	pindex    uint64 // Previous index from the last snapshot
 	commit    uint64 // Index of the most recent commit
+	queued    uint64 // Index of the most recent commit passed to the apply queue
 	processed uint64 // Index of the most recently processed commit
 	applied   uint64 // Index of the most recently applied commit
 	papplied  uint64 // First sequence of our log, matches when we last installed a snapshot.
@@ -270,6 +271,8 @@ type raft struct {
 	reqs  *ipQueue[*voteRequest]         // Vote requests
 	votes *ipQueue[*voteResponse]        // Vote responses
 	leadc chan leadChange                // Leader changes
+	roomc chan struct{}                  // Signals that the apply queue has room
+	marks []applyMark                    // Markers waiting until the commits before them are queued
 	quit  chan struct{}                  // Raft group shutdown
 
 	lxfer        bool // Are we doing a leadership transfer?
@@ -530,9 +533,10 @@ func (s *Server) initRaftNode(accName string, cfg *RaftConfig, labels pprofLabel
 		prop:     newIPQueue[*proposedEntry](s, qpfx+"entry", ipqSizeCalculation((*proposedEntry).size)),
 		entry:    newIPQueue[*appendEntry](s, qpfx+"appendEntry"),
 		resp:     newIPQueue[*appendEntryResponse](s, qpfx+"appendEntryResponse"),
-		apply:    newIPQueue[*CommittedEntry](s, qpfx+"committedEntry"),
+		apply:    newIPQueue[*CommittedEntry](s, qpfx+"committedEntry", ipqSizeCalculation((*CommittedEntry).size)),
 		accName:  accName,
 		leadc:    make(chan leadChange, 1),
+		roomc:    make(chan struct{}, 1),
 		observer: cfg.Observer,
 		scaleUp:  cfg.ScaleUp,
 	}
@@ -650,7 +654,7 @@ func (s *Server) initRaftNode(accName string, cfg *RaftConfig, labels pprofLabel
 				n.pterm, n.pindex = ae.pterm, ae.pindex
 				// A learner never commits, see votingMemberLocked.
 				if ae.commit > 0 && ae.commit > n.commit && n.votingMemberLocked() {
-					n.commit = ae.commit
+					n.commit, n.queued = ae.commit, ae.commit
 				}
 			}
 			if err != nil {
@@ -685,11 +689,7 @@ func (s *Server) initRaftNode(accName string, cfg *RaftConfig, labels pprofLabel
 				// Applies resume in run(), which then also persists the commit.
 				n.hcommit = max(n.hcommit, min(n.wcommit, n.pindex))
 			} else {
-				for index := n.commit + 1; index <= min(n.wcommit, n.pindex); index++ {
-					if err := n.applyCommit(index); err != nil {
-						break
-					}
-				}
+				n.applyCommit(n.wcommit)
 				// Don't keep a commit beyond what we could apply, those entries may still be replaced.
 				if n.commit < n.wcommit {
 					n.writeCommitIndexLocked(n.commit)
@@ -1147,7 +1147,7 @@ func (n *raft) isLeaderOverrun() bool {
 	// Worst-case we'll have 2x the threshold, once in uncommitted and once in unapplied entries.
 	// Either the number of uncommitted entries is over the threshold: we're not getting quorum from our followers.
 	uncommittedThreshold := n.pindex > commit && n.overrun(n.pindex-commit, pauseQuorumThreshold, pauseQuorumBytes)
-	// Or, the number of in-memory committed but not yet applied entries is over the threshold: we're slow to apply.
+	// Or, the number of committed but not yet applied entries is over the threshold: we're slow to apply.
 	unappliedThreshold := commit > applied && n.overrun(commit-applied, pauseQuorumThreshold, pauseQuorumBytes)
 	return uncommittedThreshold || unappliedThreshold
 }
@@ -1537,31 +1537,37 @@ func (n *raft) ResumeApply() {
 			// Nothing left to replay.
 			n.hcommit = 0
 		} else {
-			n.commit = snap.lastIndex
-			n.apply.push(newCommittedEntry(n.commit, []*Entry{{EntrySnapshot, snap.data}}))
+			n.skipToSnapshot(snap.lastIndex, []*Entry{{EntrySnapshot, snap.data}})
 		}
 	}
 
 	// Run catchup..
-	if n.hcommit > n.commit && n.votingMemberLocked() {
-		n.debug("Resuming %d replays", n.hcommit+1-n.commit)
-		n.persistCommitLocked(n.hcommit)
-		for index := n.commit + 1; index <= n.hcommit; index++ {
-			if err := n.applyCommit(index); err != nil {
-				n.warn("Got error on apply commit during replay: %v", err)
-				break
-			}
-			// We want to unlock here to allow the upper layers to call Applied() without blocking.
-			n.Unlock()
-			// Give hint to let other Go routines run.
-			// Might not be necessary but seems to make it more fine grained interleaving.
-			runtime.Gosched()
-			// Simply re-acquire
-			n.Lock()
-			// Need to check if we got closed.
-			if n.State() == Closed {
-				return
-			}
+	voting := n.votingMemberLocked()
+	if voting && n.hcommit > n.queued {
+		n.debug("Resuming %d replays", n.hcommit-n.queued)
+	}
+	for {
+		// More commits can be held while we're unlocked below.
+		if voting {
+			n.applyCommit(n.hcommit)
+		}
+		if n.queued >= n.commit || n.nextCommitWaits() {
+			break
+		}
+		if err := n.queueNextCommit(); err != nil {
+			n.warn("Got error on apply commit during replay: %v", err)
+			break
+		}
+		// We want to unlock here to allow the upper layers to call Applied() without blocking.
+		n.Unlock()
+		// Give hint to let other Go routines run.
+		// Might not be necessary but seems to make it more fine grained interleaving.
+		runtime.Gosched()
+		// Simply re-acquire
+		n.Lock()
+		// Need to check if we got closed.
+		if n.State() == Closed {
+			return
 		}
 	}
 
@@ -1576,6 +1582,8 @@ func (n *raft) ResumeApply() {
 	// Clear our paused state after we apply.
 	n.paused = false
 	n.hcommit = 0
+	// Markers don't need to wait anymore for held commits that we couldn't apply.
+	n.queueReachedMarks()
 
 	// If we had been selected to be the next leader campaign here now that we have resumed.
 	if n.lxfer {
@@ -1605,8 +1613,9 @@ func (n *raft) DrainAndReplaySnapshot() bool {
 	n.apply.drain()
 	// Cancel after draining, we might have sent EntryCatchup and need to get them the nil entry.
 	n.cancelCatchup()
-	n.commit = snap.lastIndex
-	n.apply.push(newCommittedEntry(n.commit, []*Entry{{EntrySnapshot, snap.data}}))
+	n.skipToSnapshot(snap.lastIndex, []*Entry{{EntrySnapshot, snap.data}})
+	// Entries past the snapshot are applied again, a new snapshot must not cover them until then.
+	n.processed, n.applied = min(n.processed, n.commit), min(n.applied, n.commit)
 	return true
 }
 
@@ -1629,13 +1638,21 @@ func (n *raft) Processed(index uint64, applied uint64) (entries uint64, bytes ui
 	defer n.Unlock()
 
 	// Ignore if not applicable. This can happen during a reset.
-	if index > n.commit {
+	if index > n.queued {
 		return 0, 0
 	}
 
 	// Ignore if already processed.
 	if index > n.processed {
 		n.processed = index
+	}
+
+	// Signal that the apply queue has room for more commits.
+	if n.queued < n.commit && !n.applyQueueFull() {
+		select {
+		case n.roomc <- struct{}{}:
+		default:
+		}
 	}
 
 	// Ignore if already applied.
@@ -1999,7 +2016,9 @@ func (c *checkpoint) InstallSnapshot(data []byte) (uint64, error) {
 	// picked up by setupLastSnapshot on restart. Skip the remove if it's the
 	// snapshot already adopted into n.snapfile for this term/applied, a direct
 	// install that was serialized after our write will have overwritten it.
-	if closed := n.State() == Closed; closed || !n.snapshotting || err != nil {
+	// Entries that were applied before may also need to be applied again by now, see DrainAndReplaySnapshot.
+	aborted := !n.snapshotting || c.applied > n.applied
+	if closed := n.State() == Closed; closed || aborted || err != nil {
 		if c.snapFile != n.snapfile {
 			os.Remove(c.snapFile)
 		}
@@ -2007,7 +2026,7 @@ func (c *checkpoint) InstallSnapshot(data []byte) (uint64, error) {
 		// is just a consequence of that, report the close instead.
 		if closed {
 			return 0, errNodeClosed
-		} else if !n.snapshotting {
+		} else if aborted {
 			return 0, errSnapAborted
 		}
 
@@ -2157,8 +2176,7 @@ func (n *raft) setupLastSnapshot() error {
 
 	if n.votingMemberLocked() {
 		// Only set commit, applied moves up once the snapshot is applied.
-		n.commit = snap.lastIndex
-		n.apply.push(newCommittedEntry(n.commit, []*Entry{{EntrySnapshot, snap.data}}))
+		n.skipToSnapshot(snap.lastIndex, []*Entry{{EntrySnapshot, snap.data}})
 	} else {
 		// Learner: installed but not applied until we are a member.
 		n.debug("Not a member of the group, not applying snapshot [%d:%d]", snap.lastTerm, snap.lastIndex)
@@ -2349,7 +2367,7 @@ func (n *raft) isCurrent(healthy, quiet bool) bool {
 		return false
 	}
 
-	if n.paused && n.hcommit > n.commit {
+	if n.paused && n.hcommit > n.queued {
 		// We're currently paused, waiting to be resumed to apply pending commits.
 		debug("Not current, waiting to resume applies commit=%d, hcommit=%d", n.commit, n.hcommit)
 		return false
@@ -2817,7 +2835,7 @@ func (n *raft) Reset() {
 	n.snapshotting = false
 
 	// Reset the WAL, but reset these first to not trip the assertion.
-	n.commit, n.hcommit, n.applied, n.processed, n.papplied = 0, 0, 0, 0, 0
+	n.commit, n.queued, n.hcommit, n.applied, n.processed, n.papplied = 0, 0, 0, 0, 0, 0
 	n.resetWAL()
 
 	// Reset peer set to just ourselves; a new leader will fold us back into
@@ -2996,7 +3014,9 @@ func (n *raft) run() {
 	n.ResumeApply()
 
 	// Send nil entry to signal the upper layers we are done doing replay/restore.
-	n.apply.push(nil)
+	n.Lock()
+	n.queueMark(nil)
+	n.Unlock()
 
 runner:
 	for {
@@ -3146,6 +3166,8 @@ func (n *raft) processAppendEntries() {
 			n.processAppendEntry(ae, ae.sub)
 		}
 	}
+	// The recycled slice must not hold on to entries that we didn't cache.
+	clear(aes)
 	n.entry.recycle(&aes)
 }
 
@@ -3165,6 +3187,9 @@ func (n *raft) runAsFollower() {
 		case <-n.quit:
 			// The Raft node is shutting down.
 			return
+		case <-n.roomc:
+			// The apply queue has room for more commits.
+			n.continueQueueing()
 		case <-elect.C:
 			// The election timer has fired so we think it's time to call an election.
 			// If we are out of resources we just want to stay in this state for the moment.
@@ -3227,6 +3252,18 @@ func newCommittedEntry(index uint64, entries []*Entry) *CommittedEntry {
 	ce := cePool.Get().(*CommittedEntry)
 	ce.Index, ce.Entries = index, entries
 	return ce
+}
+
+// size estimates the number of bytes held by the entry.
+func (ce *CommittedEntry) size() uint64 {
+	if ce == nil {
+		return 0
+	}
+	var sz uint64
+	for _, e := range ce.Entries {
+		sz += uint64(len(e.Data)) + entryOverhead
+	}
+	return sz
 }
 
 // ReturnToPool returns the CommittedEntry to the pool, after which point it is
@@ -3785,6 +3822,9 @@ func (n *raft) runAsLeader() {
 				n.processAppendEntryResponse(ar)
 			}
 			n.resp.recycle(&ars)
+		case <-n.roomc:
+			// The apply queue has room for more commits.
+			n.continueQueueing()
 		case <-n.prop.ch:
 			var entries []*Entry
 
@@ -4164,22 +4204,127 @@ func (n *raft) loadEntry(index uint64) (*appendEntry, error) {
 	return decodeAppendEntry(sm.msg, nil, _EMPTY_)
 }
 
-// applyCommit will update our commit index and apply the entry to the apply queue.
-// lock should be held.
+// applyCommit will update our commit index and pass the committed entries to the apply queue.
+// Lock should be held.
 func (n *raft) applyCommit(index uint64) error {
 	if n.State() == Closed {
 		return errNodeClosed
 	}
-	if index <= n.commit {
-		n.debug("Ignoring apply commit for %d, already processed", index)
-		return nil
-	}
-
+	// Entries we don't have may still be replaced.
+	index = min(index, n.pindex)
 	if n.State() == Leader {
-		delete(n.acks, index)
+		for i := n.commit + 1; i <= index; i++ {
+			delete(n.acks, i)
+		}
 	}
+	if index > max(n.commit, n.papplied) {
+		// Persist before the upper layer can apply it.
+		n.persistCommitLocked(index)
+		n.commit = index
+	}
+	return n.queueCommits()
+}
 
+// applyQueueFull reports whether a backlog of commits must wait before more of it is queued.
+// If all queued commits are processed, only markers are left. Processed isn't called for a nil marker.
+// Lock should be held.
+func (n *raft) applyQueueFull() bool {
+	return n.queued > n.processed && (n.apply.len() >= maxApplyQueueEntries || n.apply.size() >= maxApplyQueueBytes)
+}
+
+// nextCommitWaits reports whether the next commit must wait for room in the apply queue. That's only the case if
+// it must be loaded from our log. Otherwise, a large backlog would be in memory all at once. Cached entries are in
+// memory already, so holding them back doesn't save any. It would only fill up the cache, and the entries after them
+// would need to be loaded.
+// Lock should be held.
+func (n *raft) nextCommitWaits() bool {
+	next := n.queued + 1
+	// A committed membership change must not wait. We are only done with it once it's queued.
+	if n.membChange != nil && next <= n.membChange.index && n.membChange.index <= n.commit {
+		return false
+	}
+	return n.pae[next] == nil && n.applyQueueFull()
+}
+
+// queueNextCommit passes the next commit to the apply queue, and the markers that come after it.
+// Lock should be held.
+func (n *raft) queueNextCommit() error {
+	err := n.queueCommit(n.queued + 1)
+	n.queueReachedMarks()
+	return err
+}
+
+// queueCommits passes commits to the apply queue until one must wait. Processed signals when to queue the rest.
+// Lock should be held.
+func (n *raft) queueCommits() error {
+	n.queueReachedMarks()
+	for !n.paused && n.queued < n.commit && !n.nextCommitWaits() {
+		if err := n.queueNextCommit(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// queueCommitsTo passes the commits up to index to the apply queue, even if it's full.
+// Lock should be held.
+func (n *raft) queueCommitsTo(index uint64) error {
+	for n.queued < index {
+		if err := n.queueNextCommit(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// applyMark is a marker for the upper layer. It is passed to the apply queue after the commit at index.
+type applyMark struct {
+	index uint64
+	ce    *CommittedEntry
+}
+
+// queueMark passes a marker to the apply queue once everything committed so far is queued.
+// Lock should be held.
+func (n *raft) queueMark(ce *CommittedEntry) {
+	n.marks = append(n.marks, applyMark{n.commit, ce})
+	n.queueReachedMarks()
+}
+
+// queueReachedMarks passes markers to the apply queue once the commits before them are queued.
+// Lock should be held.
+func (n *raft) queueReachedMarks() {
+	// Replaying a snapshot lowers our commit, but the commits held while paused still need to be queued.
+	commit := max(n.commit, n.hcommit)
+	for len(n.marks) > 0 && n.queued >= min(n.marks[0].index, commit) {
+		n.apply.push(n.marks[0].ce)
+		n.marks = n.marks[1:]
+	}
+}
+
+// skipToSnapshot passes a snapshot to the apply queue instead of the entries up to index. Markers that wait
+// for those entries come after the snapshot, or the upper layer would finish its recovery on older state.
+// Lock should be held.
+func (n *raft) skipToSnapshot(index uint64, snap []*Entry) {
+	n.commit, n.queued = index, index
+	n.apply.push(newCommittedEntry(index, snap))
+	n.queueReachedMarks()
+}
+
+// continueQueueing queues more commits once the apply queue has room.
+func (n *raft) continueQueueing() {
+	n.Lock()
+	defer n.Unlock()
+	n.queueCommits()
+}
+
+// queueCommit passes a single committed entry to the apply queue.
+// Lock should be held.
+func (n *raft) queueCommit(index uint64) error {
+	if n.State() == Closed {
+		return errNodeClosed
+	}
 	if index <= n.papplied {
+		n.queued = index
 		return nil
 	}
 
@@ -4187,7 +4332,8 @@ func (n *raft) applyCommit(index uint64) error {
 	if ae == nil {
 		var err error
 		if ae, err = n.loadEntry(index); err != nil {
-			if err != ErrStoreClosed && err != ErrStoreEOF {
+			// Our log includes all our commits, so ErrStoreEOF means that it lost some.
+			if err != ErrStoreClosed {
 				n.warn("Got an error loading %d index: %v - will reset", index, err)
 				if n.State() == Leader {
 					n.stepdownLocked(n.selectNextLeader())
@@ -4209,12 +4355,9 @@ func (n *raft) applyCommit(index uint64) error {
 		}()
 	}
 
-	n.commit = index
+	n.queued = index
 	ae.buf = nil
 	var committed []*Entry
-
-	// Persist before the upper layer can apply it.
-	n.persistCommitLocked(index)
 
 	defer func() {
 		// Pass to the upper layers if we have normal entries. It is
@@ -4284,14 +4427,11 @@ func (n *raft) tryCommit(index uint64) (bool, error) {
 		return false, nil
 	}
 	// We have a quorum
-	n.persistCommitLocked(index)
-	for i := n.commit + 1; i <= index; i++ {
-		if err := n.applyCommit(i); err != nil {
-			if err != errNodeClosed && err != errNodeRemoved {
-				n.error("Got an error applying commit for %d: %v", i, err)
-			}
-			return false, err
+	if err := n.applyCommit(index); err != nil {
+		if err != errNodeClosed && err != errNodeRemoved {
+			n.error("Got an error applying commit for %d: %v", index, err)
 		}
+		return false, err
 	}
 	return true, nil
 }
@@ -4688,7 +4828,7 @@ func (n *raft) sendCatchupSignal() {
 	}
 	n.catchup.signal = true
 	// Signal to the upper layer that the following entries are catchup entries, up until the nil guard.
-	n.apply.push(newCommittedEntry(0, []*Entry{{EntryCatchup, nil}}))
+	n.queueMark(newCommittedEntry(0, []*Entry{{EntryCatchup, nil}}))
 }
 
 // Lock should be held.
@@ -4697,7 +4837,7 @@ func (n *raft) cancelCatchupSignal() {
 		return
 	}
 	// Send nil entry to signal the upper layers we are done catching up.
-	n.apply.push(nil)
+	n.queueMark(nil)
 }
 
 // Truncate our WAL and reset.
@@ -4739,6 +4879,10 @@ func (n *raft) truncateWAL(term, index uint64) {
 		if n.commit > n.pindex {
 			n.commit = n.pindex
 		}
+		if n.queued > n.commit {
+			n.queued = n.commit
+		}
+		n.queueReachedMarks()
 		// Entries the stored commit relied on may be gone.
 		n.scommit = 0
 		if n.commit < n.wcommit {
@@ -5056,7 +5200,7 @@ func (n *raft) processAppendEntry(ae *appendEntry, sub *subscription) {
 	// This encourages the leader to sync us via a snapshot instead. We use max(applied, papplied) to avoid
 	// incorrectly triggering this pause immediately after receiving a snapshot.
 	applied := max(n.applied, n.papplied)
-	// Commits held while applies are paused count too, they're replayed all at once on resume.
+	// Commits held while applies are paused count too, they're replayed on resume.
 	commit := max(n.commit, n.hcommit, n.papplied)
 	if sub != nil && (commit > applied || n.quorumPaused) {
 		diff := commit - applied
@@ -5100,6 +5244,11 @@ func (n *raft) processAppendEntry(ae *appendEntry, sub *subscription) {
 		n.wal.FastState(&state)
 		n.warn("Learner overrun, truncating to snapshot %d and requesting catchup, WAL size %s", n.papplied, friendlyBytes(state.Bytes))
 		n.overrunCount++
+		// Commits that wait are gone from our log after this.
+		if err := n.queueCommitsTo(n.commit); err != nil {
+			n.Unlock()
+			return
+		}
 		n.cancelCatchup()
 		if snap, err := n.loadLastSnapshot(); err == nil && snap.lastIndex == n.papplied {
 			n.truncateWAL(snap.lastTerm, snap.lastIndex)
@@ -5216,6 +5365,13 @@ func (n *raft) processAppendEntry(ae *appendEntry, sub *subscription) {
 				return
 			}
 
+			// Commits that wait are gone from our log once the snapshot is installed. It can't replace them,
+			// the upper layer needs to see what they changed. For example, a removed peer or a consumer reset.
+			if err := n.queueCommitsTo(n.commit); err != nil {
+				n.Unlock()
+				return
+			}
+
 			if ps, err := decodePeerState(ae.entries[1].Data); err == nil {
 				// The snapshot's membership can be older than the log, scale up is only left once caught up.
 				n.processPeerState(ps)
@@ -5257,15 +5413,13 @@ func (n *raft) processAppendEntry(ae *appendEntry, sub *subscription) {
 				n.Unlock()
 				return
 			}
-			n.commit = ae.pindex
-
 			if !hadPreviousSnapshot {
 				// If the first snapshot we install is received from another server, then we immediately signal
 				// to the upper-layer it can coalesce catchup entries.
 				n.sendCatchupSignal()
 			}
 			// Now send snapshot to upper levels. Only send the snapshot, not the peerstate entry.
-			n.apply.push(newCommittedEntry(n.commit, ae.entries[:1]))
+			n.skipToSnapshot(ae.pindex, ae.entries[:1])
 			if hadPreviousSnapshot {
 				// Signal catchup only after we've sent the snapshot. That ensures the upper-layer processes the snapshot
 				// as-is and can only coalesce other catchup entries after this one.
@@ -5297,7 +5451,12 @@ CONTINUE:
 				n.Unlock()
 				return
 			}
-			n.cachePendingEntry(ae)
+			if isCatchup && (n.paused || n.queued < n.commit || n.applyQueueFull()) {
+				// It has to wait in our log, don't hold it in memory as well.
+				n.dropPendingEntry(n.pindex)
+			} else {
+				n.cachePendingEntry(ae)
+			}
 			n.resetInitializing()
 		} else {
 			// This is a replay on startup so just take the appendEntry version.
@@ -5406,10 +5565,9 @@ CONTINUE:
 				return
 			}
 			n.debug("Applying leader snapshot [%d:%d] installed while not a member", snap.lastTerm, snap.lastIndex)
-			n.commit = snap.lastIndex
 			// Let the upper layer coalesce what follows.
 			n.sendCatchupSignal()
-			n.apply.push(newCommittedEntry(n.commit, []*Entry{{EntrySnapshot, snap.data}}))
+			n.skipToSnapshot(snap.lastIndex, []*Entry{{EntrySnapshot, snap.data}})
 		}
 		if aeCommit > n.commit {
 			// If we're catching up, we might need to signal that it's okay to potentially coalesce entries from here.
@@ -5425,12 +5583,7 @@ CONTINUE:
 					n.requestSnapshotLocked(aeReply)
 				}
 			} else {
-				n.persistCommitLocked(aeCommit)
-				for index := n.commit + 1; index <= aeCommit; index++ {
-					if err := n.applyCommit(index); err != nil {
-						break
-					}
-				}
+				n.applyCommit(aeCommit)
 			}
 		}
 	}
@@ -5627,6 +5780,10 @@ func (n *raft) processSnapshotResponseLocked(ae *appendEntry) {
 			}
 		}
 	}
+	// Commits that wait are gone from our log once the snapshot is installed. It can't replace them.
+	if err := n.queueCommitsTo(n.commit); err != nil {
+		return
+	}
 	// A snapshot past our log covers all of it, our log restarts at the snapshot.
 	pastLog := ae.pindex > n.pindex
 	if pastLog {
@@ -5740,6 +5897,13 @@ const (
 	pauseQuorumThreshold = 100_000
 	pauseQuorumBytes     = 1 * 1024 * 1024 * 1024 // 1GB
 
+	// How much the apply queue can hold before we stop queueing a backlog of commits.
+	maxApplyQueueEntries = 20_000
+	maxApplyQueueBytes   = 32 * 1024 * 1024 // 32MB
+
+	// entryOverhead is roughly what an entry holds in memory besides its data.
+	entryOverhead = 128
+
 	// snapshotRequestInterval is how often a paused follower may ask for a newer leader snapshot.
 	snapshotRequestInterval = 2 * time.Second
 
@@ -5811,10 +5975,7 @@ func (n *raft) sendAppendEntryLocked(entries []*Entry, checkLeader bool) error {
 func (n *raft) cachePendingEntry(ae *appendEntry) {
 	// Invalidate any cache entry at this index, we might have
 	// stored it previously with a different value.
-	if pae, ok := n.pae[n.pindex]; ok {
-		n.paeBytes -= n.entryStoreSize(pae)
-		delete(n.pae, n.pindex)
-	}
+	n.dropPendingEntry(n.pindex)
 	if l := uint64(len(n.pae)); l < paeDropThreshold && n.paeBytes < paeDropBytes {
 		prev := n.paeBytes
 		n.pae[n.pindex], l = ae, l+1
@@ -5827,6 +5988,15 @@ func (n *raft) cachePendingEntry(ae *appendEntry) {
 				n.warn("%d append entries pending, %s", l, friendlyBytes(b))
 			}
 		}
+	}
+}
+
+// dropPendingEntry removes the append entry at index from our cache.
+// Lock should be held.
+func (n *raft) dropPendingEntry(index uint64) {
+	if ae, ok := n.pae[index]; ok {
+		n.paeBytes -= n.entryStoreSize(ae)
+		delete(n.pae, index)
 	}
 }
 
