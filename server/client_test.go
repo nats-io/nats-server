@@ -23,6 +23,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -3873,6 +3874,55 @@ func TestTLSClientNoticeWithAllowNonTLS(t *testing.T) {
 			}
 		})
 	}
+}
+
+// An in-process connection is a net.Pipe, so a refused client must get the
+// -ERR without waiting for the write deadline: nats.go is still writing PING
+// when the server answers CONNECT with an error.
+func TestInProcessConnectionAuthFailure(t *testing.T) {
+	o := DefaultOptions()
+	o.Username, o.Password = "user", "pwd"
+	// Without the fix the connect fails with a closed pipe after this long.
+	o.WriteDeadline = 2 * time.Second
+	s := RunServer(o)
+	defer s.Shutdown()
+
+	for _, test := range []struct {
+		name string
+		opts []nats.Option
+	}{
+		{"bad password", []nats.Option{nats.UserInfo("user", "bad")}},
+		{"no credentials", nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			opts := append([]nats.Option{nats.InProcessServer(s), nats.NoReconnect()}, test.opts...)
+			_, err := nats.Connect(_EMPTY_, opts...)
+			require_Error(t, err)
+			require_True(t, errors.Is(err, nats.ErrAuthorization))
+		})
+	}
+
+	// A valid user still connects.
+	nc, err := nats.Connect(_EMPTY_, nats.InProcessServer(s), nats.UserInfo("user", "pwd"))
+	require_NoError(t, err)
+	nc.Close()
+}
+
+// Over the connection limit the server closes the client before its loops are
+// started and flushes the -ERR in place, while nats.go is writing CONNECT.
+func TestInProcessConnectionMaxConnections(t *testing.T) {
+	o := DefaultOptions()
+	o.MaxConn = 1
+	s := RunServer(o)
+	defer s.Shutdown()
+
+	nc, err := nats.Connect(_EMPTY_, nats.InProcessServer(s))
+	require_NoError(t, err)
+	defer nc.Close()
+
+	_, err = nats.Connect(_EMPTY_, nats.InProcessServer(s), nats.NoReconnect())
+	require_Error(t, err)
+	require_Contains(t, err.Error(), ErrTooManyConnections.Error())
 }
 
 func TestTLSClientHandshakeFirstAndInProcessConnection(t *testing.T) {
