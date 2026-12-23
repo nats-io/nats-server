@@ -108,6 +108,7 @@ type DirJWTStore struct {
 	deleted      JWTChanged
 	verify       func(claimJWT string) (*jwt.AccountClaims, error)
 	verifyDelete func(pubKey, deleteJWT string) (int64, error)
+	corrupt      map[string]struct{} // paths of corrupt JWTs, until replaced or removed
 }
 
 func newDir(dirPath string, create bool) (string, error) {
@@ -150,6 +151,7 @@ func NewDirJWTStore(dirPath string, shard bool, create bool, _ ...dirJWTStoreOpt
 	theStore := &DirJWTStore{
 		directory: fullPath,
 		shard:     shard,
+		corrupt:   make(map[string]struct{}),
 	}
 	return theStore, nil
 }
@@ -182,6 +184,7 @@ func NewExpiringDirJWTStore(dirPath string, shard bool, create bool, delete dele
 		shard:      shard,
 		deleteType: delete,
 		changed:    changeNotification,
+		corrupt:    make(map[string]struct{}),
 	}
 	if expireCheck <= 0 {
 		if ttl != 0 {
@@ -560,9 +563,10 @@ func (store *DirJWTStore) write(path string, publicKey string, theJWT string) (b
 			// this write is an update, move to back
 			it := v.Value.(*jwtItem)
 			oldHash := it.hash[:]
-			// Only skip the write if the file is actually there.
+			// Only skip the write if the file is actually there and intact.
 			if bytes.Equal(oldHash, newHash[:]) {
-				if _, err := os.Stat(path); err == nil {
+				if data, err := readStoreFile(path); err == nil && string(data) == theJWT {
+					delete(store.corrupt, path)
 					return false, nil
 				}
 			}
@@ -577,6 +581,7 @@ func (store *DirJWTStore) write(path string, publicKey string, theJWT string) (b
 				return false, err
 			} else {
 				store.expiration.unTrack(i.publicKey)
+				delete(store.corrupt, store.pathForKey(i.publicKey))
 			}
 		}
 	}
@@ -585,6 +590,7 @@ func (store *DirJWTStore) write(path string, publicKey string, theJWT string) (b
 	} else if store.expiration != nil {
 		store.expiration.track(publicKey, newHash, theJWT)
 	}
+	delete(store.corrupt, path)
 	return true, nil
 }
 
@@ -663,6 +669,7 @@ func (store *DirJWTStore) deleteWithProof(publicKey string, deletedAt int64, del
 			}
 		}
 	}
+	delete(store.corrupt, name)
 	if !exists {
 		return nil
 	}
@@ -832,8 +839,7 @@ func (store *DirJWTStore) saveUnlessOlder(publicKey string, theJWT string, updat
 		}
 		// A claims update with the JWT on disk still runs the changed callback.
 		if !update && string(existing) == theJWT {
-			store.Unlock()
-			return nil
+			break
 		}
 		newUT, err := jwt.ParseGenericUnverified(theJWT)
 		if err != nil {
@@ -901,6 +907,43 @@ func (store *DirJWTStore) saveUnlessOlder(publicKey string, theJWT string, updat
 	return nil
 }
 
+// scan verifies the JWTs on disk, and stops early on quit.
+// Returns the names of the corrupt files.
+func (store *DirJWTStore) scan(quit <-chan struct{}) (corrupt []string, err error) {
+	store.Lock()
+	store.corrupt = make(map[string]struct{}) // marked again below
+	store.Unlock()
+	// Still verify the other files if one can't be read, and report it once done.
+	var errs []error
+	err = filepath.Walk(store.directory, func(path string, info os.FileInfo, err error) error {
+		select {
+		case <-quit:
+			return filepath.SkipAll
+		default:
+		}
+		if err != nil {
+			if !os.IsNotExist(err) {
+				errs = append(errs, err)
+			}
+			return nil
+		}
+		// Skip anything else, like a copy in another directory.
+		if path != store.pathForKey(strings.TrimSuffix(filepath.Base(path), fileExtension)) {
+			return nil
+		}
+		store.Lock()
+		defer store.Unlock()
+		if data, err := readStoreFile(path); err != nil && !os.IsNotExist(err) {
+			errs = append(errs, err)
+		} else if err == nil && isCorruptJWT(string(data), store.operatorKey) {
+			store.corrupt[path] = struct{}{}
+			corrupt = append(corrupt, info.Name())
+		}
+		return nil
+	})
+	return corrupt, errors.Join(append(errs, err)...)
+}
+
 // isDeleted returns whether the tombstone next to path covers a JWT issued at issuedAt.
 // A tombstone covers JWTs issued at or before the delete.
 // A corrupt tombstone returns an error, unless the account is known to be re-issued after the delete.
@@ -936,11 +979,15 @@ func xorAssign(lVal *[sha256.Size]byte, rVal [sha256.Size]byte) {
 func (store *DirJWTStore) Hash() [sha256.Size]byte {
 	store.Lock()
 	defer store.Unlock()
-	if store.expiration == nil {
-		return [sha256.Size]byte{}
-	} else {
-		return store.expiration.hash
+	var hash [sha256.Size]byte
+	if store.expiration != nil {
+		hash = store.expiration.hash
 	}
+	// A corrupt file makes the hash differ from all peers, so sync repairs or deletes it.
+	for path := range store.corrupt {
+		xorAssign(&hash, sha256.Sum256([]byte(path)))
+	}
+	return hash
 }
 
 // An jwtItem is something managed by the priority queue
@@ -1095,6 +1142,7 @@ func (store *DirJWTStore) startExpiring(reCheck time.Duration, limit int64, evic
 						heap.Pop(pq)
 						pq.unTrack(it.publicKey)
 						xorAssign(&pq.hash, it.hash)
+						delete(store.corrupt, path)
 						store.Unlock()
 						continue // we removed an entry, check next one right away
 					}

@@ -9541,6 +9541,138 @@ func TestJWTAccountNATSResolverSyncKeepsDeletedAccount(t *testing.T) {
 	}
 }
 
+// runFullResolverCluster runs a server with a full resolver for each directory.
+// It also returns their config files, to restart one.
+func runFullResolverCluster(t *testing.T, syspub, resolverOpts string, dirs ...string) ([]*Server, []string) {
+	t.Helper()
+	var servers []*Server
+	var confs []string
+	var routes string
+	for i, dir := range dirs {
+		conf := createConfFile(t, []byte(fmt.Sprintf(`
+			listen: 127.0.0.1:-1
+			server_name: S%d
+			operator: %s
+			system_account: %s
+			resolver: {
+				type: full
+				dir: '%s'
+				%s
+			}
+			cluster {
+				name: C
+				listen: 127.0.0.1:-1
+				%s
+			}
+		`, i+1, ojwt, syspub, dir, resolverOpts, routes)))
+		s, _ := RunServerWithConfig(conf)
+		t.Cleanup(s.Shutdown)
+		if i == 0 {
+			routes = fmt.Sprintf("routes: [nats-route://127.0.0.1:%d]", s.ClusterAddr().Port)
+		}
+		servers, confs = append(servers, s), append(confs, conf)
+	}
+	checkClusterFormed(t, servers...)
+	return servers, confs
+}
+
+// corruptFile flips a bit in the payload of a JWT.
+func corruptFile(t *testing.T, path string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	require_NoError(t, err)
+	data[strings.IndexByte(string(data), '.')+5] ^= 1
+	require_NoError(t, os.WriteFile(path, data, defaultFilePerms))
+}
+
+func TestJWTAccountNATSResolverRepairsCorrupt(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		restart bool
+		scrub   time.Duration
+	}{
+		{"Startup", true, time.Hour},
+		{"Running", false, 200 * time.Millisecond},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			origScrubInterval := dirResolverScrubInterval
+			t.Cleanup(func() { dirResolverScrubInterval = origScrubInterval })
+			dirResolverScrubInterval = test.scrub
+
+			sysKp, syspub := createKey(t)
+			sysJwt := encodeClaim(t, jwt.NewAccountClaims(syspub), syspub)
+			_, validKey := createKey(t)
+			validJwt := encodeClaim(t, jwt.NewAccountClaims(validKey), validKey)
+			dirs := []string{t.TempDir(), t.TempDir()}
+			for _, dir := range dirs {
+				writeJWT(t, dir, syspub, sysJwt)
+				writeJWT(t, dir, validKey, validJwt)
+			}
+			servers, confs := runFullResolverCluster(t, syspub, `
+				allow_delete: true
+				interval: "200ms"
+			`, dirs...)
+			s1, s2 := servers[0], servers[1]
+			stopS2 := func() {
+				s2.Shutdown()
+				s2.WaitForShutdown()
+			}
+			startS2 := func() {
+				t.Helper()
+				s2, _ = RunServerWithConfig(confs[1])
+				t.Cleanup(s2.Shutdown)
+				checkClusterFormed(t, s1, s2)
+			}
+			// A missing file counts as empty.
+			waitForContent := func(path, content string) {
+				t.Helper()
+				checkFor(t, 5*time.Second, 50*time.Millisecond, func() error {
+					if data, _ := os.ReadFile(path); string(data) != content {
+						return fmt.Errorf("unexpected content of %s: %q", path, data)
+					}
+					return nil
+				})
+			}
+
+			nc := natsConnect(t, s1.ClientURL(), nats.UserCredentials(newUser(t, sysKp)))
+			defer nc.Close()
+			opPub, err := oKp.PublicKey()
+			require_NoError(t, err)
+			deleteAccount := func(pubKey string) string {
+				t.Helper()
+				req := jwt.NewGenericClaims(opPub)
+				req.Data["accounts"] = []string{pubKey}
+				reqJwt, err := req.Encode(oKp)
+				require_NoError(t, err)
+				resp, err := nc.Request(accDeleteReqSubj, []byte(reqJwt), time.Second)
+				require_NoError(t, err)
+				require_Contains(t, string(resp.Data), "deleted 1 accounts")
+				return reqJwt
+			}
+			jwtPath := filepath.Join(dirs[1], validKey+fileExtension)
+			if test.restart {
+				stopS2()
+			}
+			corruptFile(t, jwtPath)
+			if test.restart {
+				startS2()
+			}
+			waitForContent(jwtPath, validJwt)
+
+			// S2 misses the delete of the account, and restarts with its JWT corrupt.
+			stopS2()
+			deleteJwt := deleteAccount(validKey)
+			corruptFile(t, jwtPath)
+			startS2()
+			for _, dir := range dirs {
+				path := filepath.Join(dir, validKey+fileExtension)
+				waitForContent(path+deletedSuffix, deleteJwt)
+				waitForContent(path, _EMPTY_)
+			}
+		})
+	}
+}
+
 func TestJWTAccountNATSResolverPreloadCorruptTombstone(t *testing.T) {
 	for _, alg := range nkeys.SignatureAlgorithms() {
 		t.Run(alg.String(), func(t *testing.T) {
@@ -9591,41 +9723,6 @@ func TestJWTAccountNATSResolverPreloadCorruptTombstone(t *testing.T) {
 			require_True(t, os.IsNotExist(err))
 		})
 	}
-}
-
-// runFullResolverCluster runs a server with a full resolver for each directory.
-// It also returns their config files, to restart one.
-func runFullResolverCluster(t *testing.T, syspub, resolverOpts string, dirs ...string) ([]*Server, []string) {
-	t.Helper()
-	var servers []*Server
-	var confs []string
-	var routes string
-	for i, dir := range dirs {
-		conf := createConfFile(t, []byte(fmt.Sprintf(`
-			listen: 127.0.0.1:-1
-			server_name: S%d
-			operator: %s
-			system_account: %s
-			resolver: {
-				type: full
-				dir: '%s'
-				%s
-			}
-			cluster {
-				name: C
-				listen: 127.0.0.1:-1
-				%s
-			}
-		`, i+1, ojwt, syspub, dir, resolverOpts, routes)))
-		s, _ := RunServerWithConfig(conf)
-		t.Cleanup(s.Shutdown)
-		if i == 0 {
-			routes = fmt.Sprintf("routes: [nats-route://127.0.0.1:%d]", s.ClusterAddr().Port)
-		}
-		servers, confs = append(servers, s), append(confs, conf)
-	}
-	checkClusterFormed(t, servers...)
-	return servers, confs
 }
 
 func TestJWTAccountNATSResolverFetchSkipsDeleted(t *testing.T) {

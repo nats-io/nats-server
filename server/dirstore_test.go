@@ -1363,6 +1363,72 @@ func TestDirStoreCorruptClaimsNotTrusted(t *testing.T) {
 	}
 }
 
+func TestDirStoreCorruptAfterOperatorReload(t *testing.T) {
+	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPub, err := opKP.PublicKey()
+	require_NoError(t, err)
+	skKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	skPub, err := skKP.PublicKey()
+	require_NoError(t, err)
+	account := func(signer nkeys.KeyPair) (string, string) {
+		accKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+		require_NoError(t, err)
+		accPub, err := accKP.PublicKey()
+		require_NoError(t, err)
+		accID, err := accKP.ID()
+		require_NoError(t, err)
+		accJWT, err := jwt.NewAccountClaims(accPub).Encode(signer)
+		require_NoError(t, err)
+		return accID, accJWT
+	}
+	sysID, sysJWT := account(opKP)
+	accID, accJWT := account(skKP)
+
+	op := jwt.NewOperatorClaims(opPub)
+	op.SystemAccount = sysID
+	opJWT, err := op.Encode(opKP)
+	require_NoError(t, err)
+	dir := t.TempDir()
+	conf := func(opJWT string) []byte {
+		return fmt.Appendf(nil, `
+			listen: 127.0.0.1:-1
+			operator: %q
+			system_account: %q
+			resolver: {
+				type: full
+				dir: %q
+			}
+			resolver_preload: {
+				%s: %q
+			}
+		`, opJWT, sysID, dir, sysID, sysJWT)
+	}
+	confFile := createConfFile(t, conf(opJWT))
+	s, _ := RunServerWithConfig(confFile)
+	defer s.Shutdown()
+
+	// A signing key that's added by a reload can be used right away.
+	op.SigningKeys.Add(skPub)
+	opJWT, err = op.Encode(opKP)
+	require_NoError(t, err)
+	require_NoError(t, os.WriteFile(confFile, conf(opJWT), 0600))
+	require_NoError(t, s.Reload())
+	dar, ok := s.AccountResolver().(*DirAccResolver)
+	require_True(t, ok)
+	require_NoError(t, dar.Store(accID, accJWT))
+	names, err := dar.DirJWTStore.scan(nil)
+	require_NoError(t, err)
+	require_Len(t, len(names), 0)
+
+	corrupt := corruptIssuedAt(t, accJWT, 1)
+	require_NoError(t, os.WriteFile(filepath.Join(dir, accID+fileExtension), []byte(corrupt), defaultFilePerms))
+	names, err = dar.DirJWTStore.scan(nil)
+	require_NoError(t, err)
+	require_True(t, slices.Equal(names, []string{accID + fileExtension}))
+}
+
 func TestDirStoreUnreadableFiles(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("Relies on /proc to get a disk error")
@@ -1392,12 +1458,149 @@ func TestDirStoreUnreadableFiles(t *testing.T) {
 	require_Error(t, err, syscall.EIO)
 
 	// The intact files are still sent.
+	hash := store.Hash()
 	var packed []string
 	err = store.packWalk(1, true, func(msg string) {
 		packed = append(packed, msg[:strings.IndexByte(msg, '|')])
 	})
 	require_Error(t, err, syscall.EISDIR)
 	require_True(t, slices.Equal(packed, keys[2:]))
+
+	// The one lost to a disk error counts as corrupt, so peers repair it.
+	names, err := store.scan(nil)
+	require_Error(t, err, syscall.EISDIR)
+	require_True(t, slices.Equal(names, []string{keys[1] + fileExtension}))
+	require_NotEqual(t, store.Hash(), hash)
+
+	// A directory that can't be listed could hold corrupt files, so it's reported too.
+	if os.Getuid() != 0 {
+		require_NoError(t, os.Mkdir(filepath.Join(dir, "unlistable"), 0))
+		_, err = store.scan(nil)
+		require_Error(t, err, syscall.EACCES)
+	}
+}
+
+func TestDirStoreRemovedJWTNotCorrupt(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		limit  int64
+		expSec int
+	}{
+		{"Expired", 10, 1},
+		{"Evicted", 1, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			store, err := NewExpiringDirJWTStore(dir, false, true, RenameDeleted, 50*time.Millisecond, test.limit, true, 0, nil)
+			require_NoError(t, err)
+			defer store.Close()
+			accKey, err := nkeys.CreateAccount()
+			require_NoError(t, err)
+			pubKey, err := accKey.PublicKey()
+			require_NoError(t, err)
+			createTestAccount(t, store, test.expSec, accKey)
+			path := filepath.Join(dir, pubKey+fileExtension)
+			require_NoError(t, os.WriteFile(path, []byte("corrupt"), defaultFilePerms))
+			names, err := store.scan(nil)
+			require_NoError(t, err)
+			require_Len(t, len(names), 1)
+
+			// Once the JWT is removed, there's nothing left to repair.
+			otherKey, err := nkeys.CreateAccount()
+			require_NoError(t, err)
+			otherJWT := createTestAccount(t, store, 0, otherKey)
+			checkFor(t, 5*time.Second, 50*time.Millisecond, func() error {
+				if _, err := os.Stat(path); !os.IsNotExist(err) {
+					return fmt.Errorf("JWT not removed yet")
+				}
+				return nil
+			})
+			require_Equal(t, store.Hash(), sha256.Sum256([]byte(otherJWT)))
+		})
+	}
+}
+
+func TestDirStoreScanCorrupt(t *testing.T) {
+	newStore := func(dir string) *DirJWTStore {
+		store, err := NewExpiringDirJWTStore(dir, false, true, RenameDeleted, 0, math.MaxInt64, false, 0, nil)
+		require_NoError(t, err)
+		t.Cleanup(store.Close)
+		return store
+	}
+	newAccount := func(store *DirJWTStore) (string, string) {
+		accKey, err := nkeys.CreateAccount()
+		require_NoError(t, err)
+		pubKey, err := accKey.PublicKey()
+		require_NoError(t, err)
+		return pubKey, createTestAccount(t, store, 0, accKey)
+	}
+
+	dirA := t.TempDir()
+	a, b := newStore(dirA), newStore(t.TempDir())
+	intactKey, intactJWT := newAccount(b)
+	corruptKey, validJWT := newAccount(b)
+	require_NoError(t, a.SaveAcc(intactKey, intactJWT))
+	require_NoError(t, a.SaveAcc(corruptKey, validJWT))
+	require_Equal(t, a.Hash(), b.Hash())
+	jwtName := corruptKey + fileExtension
+	scan := func(want ...string) {
+		t.Helper()
+		names, err := a.scan(nil)
+		require_NoError(t, err)
+		require_True(t, slices.Equal(names, want))
+	}
+
+	// The corrupt JWT looks newer than the peer's.
+	path := filepath.Join(dirA, jwtName)
+	corruptJWT := corruptIssuedAt(t, validJWT, time.Now().Unix()+1000)
+	require_NoError(t, os.WriteFile(path, []byte(corruptJWT), defaultFilePerms))
+	scan(jwtName)
+
+	// A copy in another directory is ignored.
+	stray := filepath.Join(dirA, "backup")
+	require_NoError(t, os.Mkdir(stray, 0700))
+	require_NoError(t, os.WriteFile(filepath.Join(stray, intactKey+fileExtension), []byte("corrupt"), defaultFilePerms))
+	scan(jwtName)
+
+	// The hash also differs from a peer that deleted the account, so that the delete isn't missed.
+	require_NotEqual(t, a.Hash(), b.Hash())
+	c := newStore(t.TempDir())
+	require_NoError(t, c.SaveAcc(intactKey, intactJWT))
+	require_NotEqual(t, a.Hash(), c.Hash())
+
+	// Restoring the file by hand is noticed by both the scan and the sync.
+	for _, notice := range []func(){
+		func() { scan() },
+		func() { require_NoError(t, a.saveIfNewer(corruptKey, validJWT)) },
+	} {
+		require_NoError(t, os.WriteFile(path, []byte(validJWT), defaultFilePerms))
+		notice()
+		require_Equal(t, a.Hash(), b.Hash())
+		require_NoError(t, os.WriteFile(path, []byte(corruptJWT), defaultFilePerms))
+		scan(jwtName)
+		require_NotEqual(t, a.Hash(), b.Hash())
+	}
+
+	// Also from a peer that deleted two accounts, if both JWTs are corrupt in the same way.
+	for _, key := range []string{intactKey, corruptKey} {
+		require_NoError(t, os.WriteFile(filepath.Join(dirA, key+fileExtension), nil, defaultFilePerms))
+	}
+	a.Close()
+	a = newStore(dirA)
+	names, err := a.scan(nil)
+	require_NoError(t, err)
+	require_Len(t, len(names), 2)
+	require_NotEqual(t, a.Hash(), newStore(t.TempDir()).Hash())
+
+	// A peer's pack repairs it.
+	require_NoError(t, b.PackWalk(1, func(msg string) {
+		require_NoError(t, a.Merge(msg))
+	}))
+	theJWT, err := a.LoadAcc(corruptKey)
+	require_NoError(t, err)
+	require_Equal(t, theJWT, validJWT)
+	require_Equal(t, a.Hash(), b.Hash())
+	scan()
 }
 
 func TestDirStorePQPrincipalRotationAndRollback(t *testing.T) {

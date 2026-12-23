@@ -4753,6 +4753,9 @@ type DirAccResolver struct {
 	fetchTimeout time.Duration
 }
 
+// How often the store is scanned for corrupt JWTs.
+var dirResolverScrubInterval = time.Hour
+
 func (dr *DirAccResolver) IsTrackingUpdate() bool {
 	return true
 }
@@ -5282,6 +5285,9 @@ func (dr *DirAccResolver) Start(s *Server) error {
 	s.startGoRoutine(func() {
 		defer s.grWG.Done()
 		ticker := time.NewTicker(dr.syncInterval)
+		// Scan now and then regularly, signatures are too slow to check before starting.
+		scan := time.NewTimer(0)
+		defer scan.Stop()
 		var toGateway bool
 		var gws []*client
 		for {
@@ -5290,6 +5296,12 @@ func (dr *DirAccResolver) Start(s *Server) error {
 				ticker.Stop()
 				return
 			case <-ticker.C:
+			case <-scan.C:
+				scan.Reset(dirResolverScrubInterval)
+				// Don't wait for the next sync if there's something to repair.
+				if !dr.scan(s, quit) {
+					continue
+				}
 			}
 			ourHash := dr.DirJWTStore.Hash()
 			s.Debugf("DirResolver - Checking store state: %x", ourHash)
@@ -5308,6 +5320,18 @@ func (dr *DirAccResolver) Start(s *Server) error {
 	})
 	s.Noticef("Managing all jwt in exclusive directory %s", dr.directory)
 	return nil
+}
+
+// scan returns whether the store has corrupt files.
+func (dr *DirAccResolver) scan(s *Server, quit <-chan struct{}) bool {
+	corrupt, err := dr.DirJWTStore.scan(quit)
+	if err != nil {
+		s.Warnf("DirResolver - Error verifying store: %v", err)
+	}
+	for _, name := range corrupt {
+		s.Warnf("DirResolver - %q is corrupt, repairing from peers", name)
+	}
+	return len(corrupt) > 0
 }
 
 func (dr *DirAccResolver) Fetch(name string) (string, error) {
