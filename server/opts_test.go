@@ -1237,6 +1237,33 @@ func TestParseWriteDeadline(t *testing.T) {
 	}
 }
 
+func TestParseClientAdvertise(t *testing.T) {
+	confFile := createConfFile(t, []byte(`client_advertise: "a:1"`))
+	opts, err := ProcessConfigFile(confFile)
+	require_NoError(t, err)
+	require_Equal(t, opts.ClientAdvertise, "a:1")
+
+	confFile = createConfFile(t, []byte(`client_advertise: ["a:1", "b"]`))
+	opts, err = ProcessConfigFile(confFile)
+	require_NoError(t, err)
+	require_Equal(t, opts.ClientAdvertise, "a:1,b")
+
+	confFile = createConfFile(t, []byte(`client_advertise: "a:1,b"`))
+	opts, err = ProcessConfigFile(confFile)
+	require_NoError(t, err)
+	require_Equal(t, opts.ClientAdvertise, "a:1,b")
+
+	confFile = createConfFile(t, []byte(`client_advertise: ["a:1", {port: 2}]`))
+	_, err = ProcessConfigFile(confFile)
+	require_Error(t, err)
+	require_Contains(t, err.Error(), "error parsing client_advertise")
+
+	confFile = createConfFile(t, []byte(`client_advertise: []`))
+	_, err = ProcessConfigFile(confFile)
+	require_Error(t, err)
+	require_Contains(t, err.Error(), "client_advertise list can not be empty")
+}
+
 func TestOptionsClone(t *testing.T) {
 	opts := &Options{
 		ConfigFile:     "./configs/test.conf",
