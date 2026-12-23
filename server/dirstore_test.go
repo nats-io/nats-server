@@ -1476,6 +1476,20 @@ func TestDirStoreUnreadableFiles(t *testing.T) {
 	require_Error(t, err, syscall.EISDIR)
 	require_True(t, slices.Equal(packed, keys[2:]))
 
+	// An account list includes the one lost to a disk error, like any other corrupt JWT.
+	packed = nil
+	err = store.PackWalk(1, func(msg string) {
+		packed = append(packed, msg[:strings.IndexByte(msg, '|')])
+	})
+	require_Error(t, err, syscall.EISDIR)
+	require_True(t, slices.Equal(packed, keys[1:]))
+
+	// Loading it returns that it's corrupt, so that it's fetched from peers.
+	_, err = store.LoadAcc(keys[1])
+	require_Error(t, err, errCorruptJWT)
+	_, err = store.LoadAcc(keys[0])
+	require_Error(t, err, syscall.EISDIR)
+
 	// The one lost to a disk error counts as corrupt, so peers repair it.
 	names, err := store.scan(nil)
 	require_Error(t, err, syscall.EISDIR)
@@ -1564,6 +1578,13 @@ func TestDirStoreScanCorrupt(t *testing.T) {
 	path := filepath.Join(dirA, jwtName)
 	corruptJWT := corruptIssuedAt(t, validJWT, time.Now().Unix()+1000)
 	require_NoError(t, os.WriteFile(path, []byte(corruptJWT), defaultFilePerms))
+
+	// Packing leaves it out, also before a scan.
+	var packed []string
+	require_NoError(t, a.packWalk(1, true, func(msg string) {
+		packed = append(packed, msg[:strings.IndexByte(msg, '|')])
+	}))
+	require_True(t, slices.Equal(packed, []string{intactKey}))
 	scan(jwtName)
 
 	// A copy in another directory is ignored.

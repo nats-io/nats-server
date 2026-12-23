@@ -5220,6 +5220,10 @@ func (dr *DirAccResolver) Start(s *Server) error {
 				s.Debugf("DirResolver - Could not find account %q", accName)
 				// Reply with empty response to signal absence of JWT to others.
 				s.sendInternalMsgLocked(reply, _EMPTY_, nil, nil)
+			} else if err == errCorruptJWT {
+				// Reply as if absent, so the requester waits for an intact copy from others.
+				s.Warnf("DirResolver - JWT of account %q is corrupt, repairing from peers", accName)
+				s.sendInternalMsgLocked(reply, _EMPTY_, nil, nil)
 			} else {
 				s.Errorf("DirResolver - Error looking up account %q: %v", accName, err)
 			}
@@ -5344,6 +5348,9 @@ func (dr *DirAccResolver) Fetch(name string) (string, error) {
 		dr.Unlock()
 		if srv == nil {
 			return _EMPTY_, err
+		}
+		if err == errCorruptJWT {
+			srv.Warnf("DirResolver - JWT of account %q is corrupt, repairing from peers", name)
 		}
 		if _, err := srv.fetch(dr, name, to); err != nil { // lookup from other server
 			return _EMPTY_, err

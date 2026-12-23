@@ -52,6 +52,9 @@ var errJWTOlderThanStored = errors.New("jwt is older than the stored jwt, it mus
 // Returned if a tombstone can't be parsed or its signature doesn't match.
 var errCorruptTombstone = errors.New("jwt tombstone is corrupt")
 
+// Returned if the account's JWT can't be parsed or its signature doesn't match.
+var errCorruptJWT = errors.New("account jwt is corrupt")
+
 // Limits disk IO of JWT stores, their writes are already serialized by the store lock.
 var dirStoreDios = newDiskIOSemaphore(minConcurrentIOs)
 
@@ -307,6 +310,7 @@ func (store *DirJWTStore) packWalk(maxJWTs int, tombstones bool, cb func(partial
 	dir := store.directory
 	exp := store.expiration
 	verifyDelete := store.verifyDelete
+	operatorKey := store.operatorKey
 	store.Unlock()
 	add := func(line string) {
 		packMsg = append(packMsg, line)
@@ -338,8 +342,8 @@ func (store *DirJWTStore) packWalk(maxJWTs int, tombstones bool, cb func(partial
 			if err != nil {
 				return skip(err)
 			}
-			if len(jwtBytes) == 0 {
-				// Skip if no contents in the JWT.
+			// Don't sync a corrupt JWT, peers refuse it. Account lists still include it.
+			if tombstones && isCorruptJWT(string(jwtBytes), operatorKey) {
 				return nil
 			}
 			if exp != nil {
@@ -516,11 +520,16 @@ func (store *DirJWTStore) load(publicKey string) (string, error) {
 	defer store.Unlock()
 	if path := store.pathForKey(publicKey); path == _EMPTY_ {
 		return _EMPTY_, fmt.Errorf("invalid public key")
-	} else if data, err := os.ReadFile(path); err != nil {
+	} else if data, err := readStoreFile(path); err != nil {
 		return _EMPTY_, err
 	} else {
 		if store.expiration != nil {
 			store.expiration.updateTrack(publicKey)
+		}
+		// Only verify for a server, other stores can hold any string that isn't empty.
+		if len(data) == 0 || (store.operatorKey != nil && isCorruptJWT(string(data), store.operatorKey)) {
+			store.corrupt[path] = struct{}{}
+			return _EMPTY_, errCorruptJWT
 		}
 		return string(data), nil
 	}

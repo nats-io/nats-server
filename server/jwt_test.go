@@ -9735,6 +9735,61 @@ func TestJWTAccountNATSResolverPreloadCorruptTombstone(t *testing.T) {
 	}
 }
 
+func TestJWTAccountNATSResolverFetchSkipsCorrupt(t *testing.T) {
+	sysKp, syspub := createKey(t)
+	sysJwt := encodeClaim(t, jwt.NewAccountClaims(syspub), syspub)
+	accKp, accPub := createKey(t)
+	accJwt := encodeClaim(t, jwt.NewAccountClaims(accPub), accPub)
+	dirs := []string{t.TempDir(), t.TempDir()}
+	for _, dir := range dirs {
+		writeJWT(t, dir, syspub, sysJwt)
+		writeJWT(t, dir, accPub, accJwt)
+	}
+	// With the default sync interval, so that sync doesn't repair it first.
+	servers, _ := runFullResolverCluster(t, syspub, _EMPTY_, dirs...)
+	s1, s2 := servers[0], servers[1]
+	l := &captureWarnLogger{warn: make(chan string, 10)}
+	s2.SetLogger(l, false, false)
+	requireWarning := func() {
+		t.Helper()
+		timeout := time.After(time.Second)
+		for {
+			select {
+			case msg := <-l.warn:
+				if strings.Contains(msg, "is corrupt, repairing from peers") {
+					return
+				}
+			case <-timeout:
+				t.Fatal("expected a warning about the corrupt JWT")
+			}
+		}
+	}
+
+	// The JWT gets corrupt while S2 runs, before the account is loaded there.
+	path := filepath.Join(dirs[1], accPub+fileExtension)
+	corruptFile(t, path)
+	snc := natsConnect(t, s2.ClientURL(), nats.UserCredentials(newUser(t, sysKp)))
+	defer snc.Close()
+	lookupSubj := fmt.Sprintf(accLookupReqSubj, accPub)
+
+	// The client could fail over to S1, which has an intact copy.
+	nc := natsConnect(t, s2.ClientURL(), nats.UserCredentials(newUser(t, accKp)))
+	require_Equal(t, nc.ConnectedServerName(), "S2")
+	nc.Close()
+	requireWarning()
+	data, err := os.ReadFile(path)
+	require_NoError(t, err)
+	require_Equal(t, string(data), accJwt)
+
+	// Without peers, a lookup of a corrupt JWT gets an empty reply, as if the account is absent.
+	s1.Shutdown()
+	corruptFile(t, path)
+	resp, err := snc.Request(lookupSubj, nil, time.Second)
+	require_NoError(t, err)
+	require_Len(t, len(resp.Data), 0)
+	requireWarning()
+}
+
 func TestJWTAccountNATSResolverFetchSkipsDeleted(t *testing.T) {
 	_, syspub := createKey(t)
 	sysJwt := encodeClaim(t, jwt.NewAccountClaims(syspub), syspub)
