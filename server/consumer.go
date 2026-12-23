@@ -6248,6 +6248,19 @@ func (o *consumer) didNotDeliver(seq uint64, subj string) {
 	o.mu.Unlock()
 
 	if checkDeliveryInterest {
+		// Queue up for redelivery once interest returns.
+		// With interest left the delivery failed for another reason, AckWait prevents retrying in a loop.
+		if !o.hasDeliveryInterest(o.hasOpenLocalInterest()) {
+			o.mu.Lock()
+			// If it can't be redelivered anymore, AckWait handles max deliveries.
+			maxed := o.maxdc > 0 && o.rdc[seq]+1 >= o.maxdc
+			if _, ok := o.pending[seq]; ok && !maxed && !o.onRedeliverQueue(seq) {
+				o.addToRedeliverQueue(seq)
+				// Interest could have returned already.
+				o.signalNewMessages()
+			}
+			o.mu.Unlock()
+		}
 		localInterest := !o.hasNoLocalInterest()
 		o.updateDeliveryInterest(localInterest)
 	}
@@ -6804,6 +6817,27 @@ func (o *consumer) hasNoLocalInterest() bool {
 	interest := o.acc.sl.HasInterest(o.cfg.DeliverSubject)
 	o.mu.RUnlock()
 	return !interest
+}
+
+// hasOpenLocalInterest returns whether we have local interest, ignoring closed subscriptions.
+// On disconnect these are closed before they are removed, but can't be delivered to anymore.
+func (o *consumer) hasOpenLocalInterest() bool {
+	o.mu.RLock()
+	r := o.acc.sl.Match(o.cfg.DeliverSubject)
+	o.mu.RUnlock()
+	for _, sub := range r.psubs {
+		if !sub.isClosed() {
+			return true
+		}
+	}
+	for _, qsubs := range r.qsubs {
+		for _, sub := range qsubs {
+			if !sub.isClosed() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // This is when the underlying stream has been purged.
