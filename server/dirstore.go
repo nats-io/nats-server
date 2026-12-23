@@ -108,7 +108,7 @@ type DirJWTStore struct {
 	deleted      JWTChanged
 	verify       func(claimJWT string) (*jwt.AccountClaims, error)
 	verifyDelete func(pubKey, deleteJWT string) (int64, error)
-	corrupt      map[string]struct{} // paths of corrupt JWTs, until replaced or removed
+	corrupt      map[string]struct{} // paths of corrupt JWTs and tombstones, until replaced or removed
 }
 
 func newDir(dirPath string, create bool) (string, error) {
@@ -410,10 +410,8 @@ func (store *DirJWTStore) Merge(pack string) error {
 				errs = append(errs, err)
 				continue
 			}
-			if store.deleteType != NoDelete {
-				if err := store.deleteWithProof(pubKey, deletedAt, nil, split[1]); err != nil && err != errJWTReissued {
-					errs = append(errs, err)
-				}
+			if err := store.deleteWithProof(pubKey, deletedAt, nil, split[1], true); err != nil && err != errJWTReissued {
+				errs = append(errs, err)
 			}
 			continue
 		}
@@ -597,16 +595,18 @@ func (store *DirJWTStore) write(path string, publicKey string, theJWT string) (b
 // delete applies a delete issued at deletedAt, and removes the local JWT.
 // With RenameDeleted, a tombstone records the delete, even without a local JWT.
 func (store *DirJWTStore) delete(publicKey string, deletedAt int64, deleted *jwt.AccountClaims) error {
-	return store.deleteWithProof(publicKey, deletedAt, deleted, _EMPTY_)
+	return store.deleteWithProof(publicKey, deletedAt, deleted, _EMPTY_, false)
 }
 
 // deleteWithProof applies a delete issued at deletedAt, optionally persisting
 // the operator-signed delete claim JWT as the tombstone so peers can verify
-// tombstone gossip during sync.
-func (store *DirJWTStore) deleteWithProof(publicKey string, deletedAt int64, deleted *jwt.AccountClaims, deleteProof string) error {
+// tombstone gossip during sync. If deletes are disabled the JWT stays, and a
+// proof only replaces a corrupt tombstone, or removes it if there's a JWT.
+// A delete fromPeer could be from before the account was re-issued.
+func (store *DirJWTStore) deleteWithProof(publicKey string, deletedAt int64, deleted *jwt.AccountClaims, deleteProof string, fromPeer bool) error {
 	if store.readonly {
 		return fmt.Errorf("store is read-only")
-	} else if store.deleteType == NoDelete {
+	} else if store.deleteType == NoDelete && deleteProof == _EMPTY_ {
 		return fmt.Errorf("store is not set up to for delete")
 	}
 	publicKey = normalizeDirStoreKey(publicKey)
@@ -621,23 +621,33 @@ func (store *DirJWTStore) deleteWithProof(publicKey string, deletedAt int64, del
 		return err
 	}
 	exists := err == nil
+	corrupt := exists && isCorruptJWT(string(data), store.operatorKey)
+	var reissued bool
 	// A corrupt JWT can't count as re-issued, and the delete removes it.
-	if exists && !isCorruptJWT(string(data), store.operatorKey) {
+	if exists && !corrupt {
 		live := decodeUnverified(string(data))
-		// Ignore the delete if the JWT was re-issued after it.
-		if live.IssuedAt > deletedAt {
-			return errJWTReissued
+		// A JWT re-issued after the delete stays, but the delete is still recorded.
+		if reissued = live.IssuedAt > deletedAt; !reissued {
+			deleted = live
 		}
-		deleted = live
 	}
-	if store.deleteType == RenameDeleted {
-		tombPath := name + deletedSuffix
-		existingTombBytes, err := readStoreFile(tombPath)
+	tombPath := name + deletedSuffix
+	existingTombBytes, err := readStoreFile(tombPath)
+	corruptTomb := err == nil && isCorruptTombstone(string(existingTombBytes), store.operatorKey)
+	if store.deleteType == NoDelete && corruptTomb && exists {
+		// The delete doesn't apply to this account, so recording it would refuse intact copies of its JWT.
+		if err := os.Remove(tombPath); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		delete(store.corrupt, tombPath)
+		return nil
+	}
+	if store.deleteType == RenameDeleted || corruptTomb {
 		if err != nil && !os.IsNotExist(err) {
 			return err
 		}
 		var tomb *jwt.AccountClaims
-		if err == nil && !isCorruptTombstone(string(existingTombBytes), store.operatorKey) {
+		if err == nil && !corruptTomb {
 			tomb = decodeUnverified(string(existingTombBytes))
 		}
 		// Keep the latest delete (or upgrade an existing same-timestamp tombstone with a signed proof),
@@ -668,9 +678,20 @@ func (store *DirJWTStore) deleteWithProof(publicKey string, deletedAt int64, del
 				return err
 			}
 		}
+		delete(store.corrupt, tombPath)
+	}
+	if store.deleteType == NoDelete {
+		return nil
+	}
+	if fromPeer && corrupt && corruptTomb {
+		// The corrupt tombstone refused an intact copy of the JWT, so let the next sync repair or delete it.
+		store.corrupt[name] = struct{}{}
+		return nil
 	}
 	delete(store.corrupt, name)
-	if !exists {
+	if reissued {
+		return errJWTReissued
+	} else if !exists {
 		return nil
 	}
 	if err := os.Remove(name); err != nil && !os.IsNotExist(err) {
@@ -907,7 +928,7 @@ func (store *DirJWTStore) saveUnlessOlder(publicKey string, theJWT string, updat
 	return nil
 }
 
-// scan verifies the JWTs on disk, and stops early on quit.
+// scan verifies the JWTs and tombstones on disk, and stops early on quit.
 // Returns the names of the corrupt files.
 func (store *DirJWTStore) scan(quit <-chan struct{}) (corrupt []string, err error) {
 	store.Lock()
@@ -927,15 +948,20 @@ func (store *DirJWTStore) scan(quit <-chan struct{}) (corrupt []string, err erro
 			}
 			return nil
 		}
+		isCorrupt := isCorruptJWT
+		jwtPath, tombstone := strings.CutSuffix(path, deletedSuffix)
+		if tombstone {
+			isCorrupt = isCorruptTombstone
+		}
 		// Skip anything else, like a copy in another directory.
-		if path != store.pathForKey(strings.TrimSuffix(filepath.Base(path), fileExtension)) {
+		if jwtPath != store.pathForKey(strings.TrimSuffix(filepath.Base(jwtPath), fileExtension)) {
 			return nil
 		}
 		store.Lock()
 		defer store.Unlock()
 		if data, err := readStoreFile(path); err != nil && !os.IsNotExist(err) {
 			errs = append(errs, err)
-		} else if err == nil && isCorruptJWT(string(data), store.operatorKey) {
+		} else if err == nil && isCorrupt(string(data), store.operatorKey) {
 			store.corrupt[path] = struct{}{}
 			corrupt = append(corrupt, info.Name())
 		}
@@ -955,6 +981,7 @@ func (store *DirJWTStore) isDeleted(path string, issuedAt int64) (bool, error) {
 		return false, err
 	}
 	if isCorruptTombstone(string(tomb), store.operatorKey) {
+		store.corrupt[path+deletedSuffix] = struct{}{}
 		// An intact JWT next to it was issued after the delete, so one that isn't older was too.
 		live, err := readStoreFile(path)
 		if err == nil && !isCorruptJWT(string(live), store.operatorKey) && issuedAt >= decodeUnverified(string(live)).IssuedAt {

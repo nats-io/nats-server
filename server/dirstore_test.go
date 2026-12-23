@@ -1224,7 +1224,7 @@ func TestDirStoreMergeKeepsDeleted(t *testing.T) {
 	merge(b, a)
 	require_False(t, live(a, thirdPubKey))
 
-	// A delete issued before the local JWT is ignored, without a tombstone.
+	// A delete issued before the local JWT keeps the JWT, but is still recorded.
 	fourthKey, err := nkeys.CreateAccount()
 	require_NoError(t, err)
 	fourthPubKey, err := fourthKey.PublicKey()
@@ -1232,8 +1232,17 @@ func TestDirStoreMergeKeepsDeleted(t *testing.T) {
 	createTestAccount(t, a, 0, fourthKey)
 	require_Error(t, a.delete(fourthPubKey, time.Now().Unix()-10, nil), errJWTReissued)
 	require_True(t, live(a, fourthPubKey))
-	_, err = os.Stat(filepath.Join(a.directory, normalizeDirStoreKey(fourthPubKey)+fileExtension+deletedSuffix))
-	require_True(t, os.IsNotExist(err))
+	tombPath := filepath.Join(a.directory, normalizeDirStoreKey(fourthPubKey)+fileExtension+deletedSuffix)
+	tomb, err := os.ReadFile(tombPath)
+	require_NoError(t, err)
+
+	// So a peer's delete also repairs the tombstone of a re-issued account.
+	require_NoError(t, os.WriteFile(tombPath, []byte("corrupt"), defaultFilePerms))
+	require_NoError(t, a.Merge(packTombstonePrefix+fourthPubKey+"|"+string(tomb)))
+	require_True(t, live(a, fourthPubKey))
+	repaired, err := os.ReadFile(tombPath)
+	require_NoError(t, err)
+	require_Equal(t, decodeUnverified(string(repaired)).IssuedAt, decodeUnverified(string(tomb)).IssuedAt)
 }
 
 // corruptIssuedAt changes when a JWT was issued but keeps its signature, so it still decodes.
@@ -1312,7 +1321,7 @@ func TestDirStoreCorruptClaimsNotTrusted(t *testing.T) {
 			// A corrupt JWT doesn't count as re-issued, the delete removes it.
 			later := corruptIssuedAt(t, accJWT, now+1000)
 			require_NoError(t, os.WriteFile(path, []byte(later), defaultFilePerms))
-			require_NoError(t, store.deleteWithProof(accID, now+10, nil, delJWT))
+			require_NoError(t, store.deleteWithProof(accID, now+10, nil, delJWT, false))
 			_, err = os.Stat(path)
 			require_True(t, os.IsNotExist(err))
 
@@ -1329,7 +1338,7 @@ func TestDirStoreCorruptClaimsNotTrusted(t *testing.T) {
 				require_Error(t, store.saveUpdate(accID, accJWT), errCorruptTombstone)
 
 				// The actual delete always replaces it, also if it looks newer.
-				require_NoError(t, store.deleteWithProof(accID, now, nil, delJWT))
+				require_NoError(t, store.deleteWithProof(accID, now, nil, delJWT, false))
 				tomb, err := os.ReadFile(path + deletedSuffix)
 				require_NoError(t, err)
 				require_Equal(t, string(tomb), delJWT)
@@ -1349,6 +1358,7 @@ func TestDirStoreCorruptClaimsNotTrusted(t *testing.T) {
 			update, err := account.Encode(opKP)
 			require_NoError(t, err)
 			require_NoError(t, store.saveUpdate(accID, update))
+			require_Len(t, len(store.corrupt), 1)
 			require_Error(t, store.SaveAcc(accID, corruptIssuedAt(t, accJWT, now-1000)), errCorruptTombstone)
 
 			// But it does if that JWT is also corrupt.
@@ -1542,7 +1552,7 @@ func TestDirStoreScanCorrupt(t *testing.T) {
 	require_NoError(t, a.SaveAcc(intactKey, intactJWT))
 	require_NoError(t, a.SaveAcc(corruptKey, validJWT))
 	require_Equal(t, a.Hash(), b.Hash())
-	jwtName := corruptKey + fileExtension
+	jwtName, tombName := corruptKey+fileExtension, corruptKey+fileExtension+deletedSuffix
 	scan := func(want ...string) {
 		t.Helper()
 		names, err := a.scan(nil)
@@ -1601,6 +1611,116 @@ func TestDirStoreScanCorrupt(t *testing.T) {
 	require_Equal(t, theJWT, validJWT)
 	require_Equal(t, a.Hash(), b.Hash())
 	scan()
+
+	// Delete an account on both. A corrupt tombstone makes the hash differ, until a peer's delete repairs it.
+	for _, store := range []*DirJWTStore{a, b} {
+		require_NoError(t, store.delete(corruptKey, time.Now().Unix(), nil))
+	}
+	require_Equal(t, a.Hash(), b.Hash())
+	require_NoError(t, os.WriteFile(path+deletedSuffix, []byte("corrupt"), defaultFilePerms))
+	scan(tombName)
+	require_NotEqual(t, a.Hash(), b.Hash())
+	require_NoError(t, b.packWalk(1, true, func(msg string) {
+		require_NoError(t, a.Merge(msg))
+	}))
+	require_Equal(t, a.Hash(), b.Hash())
+
+	// Nor does the hash differ anymore if the corrupt tombstone is removed by hand.
+	require_NoError(t, os.WriteFile(path+deletedSuffix, []byte("corrupt"), defaultFilePerms))
+	scan(tombName)
+	require_NotEqual(t, a.Hash(), b.Hash())
+	require_NoError(t, os.Remove(path+deletedSuffix))
+	scan()
+	require_Equal(t, a.Hash(), b.Hash())
+
+	// Tombstones left from before are also repaired if deletes are disabled or hard deletes are enabled.
+	proof, err := os.ReadFile(filepath.Join(b.directory, corruptKey+fileExtension+deletedSuffix))
+	require_NoError(t, err)
+	deletedAt := decodeUnverified(string(proof)).IssuedAt
+	a.verifyDelete = func(string, string) (int64, error) { return deletedAt, nil }
+	for _, dt := range []deleteType{NoDelete, HardDelete} {
+		a.deleteType = dt
+		require_NoError(t, os.WriteFile(path+deletedSuffix, []byte("corrupt"), defaultFilePerms))
+		scan(tombName)
+		require_NotEqual(t, a.Hash(), b.Hash())
+		require_NoError(t, a.Merge(packTombstonePrefix+corruptKey+"|"+string(proof)))
+		require_Equal(t, a.Hash(), b.Hash())
+		repaired, err := os.ReadFile(path + deletedSuffix)
+		require_NoError(t, err)
+		require_Equal(t, string(repaired), string(proof))
+	}
+
+	// But a tombstone isn't added, and with deletes disabled the JWT stays.
+	require_NoError(t, os.Remove(path+deletedSuffix))
+	require_NoError(t, os.WriteFile(path, []byte(validJWT), defaultFilePerms))
+	a.deleteType = NoDelete
+	require_NoError(t, a.Merge(packTombstonePrefix+corruptKey+"|"+string(proof)))
+	_, err = os.Stat(path)
+	require_NoError(t, err)
+	_, err = os.Stat(path + deletedSuffix)
+	require_True(t, os.IsNotExist(err))
+
+	// A corrupt tombstone next to it is removed, or the delete would refuse an intact copy of the JWT.
+	require_NoError(t, os.WriteFile(path+deletedSuffix, []byte("corrupt"), defaultFilePerms))
+	require_NoError(t, os.WriteFile(path, []byte(corruptJWT), defaultFilePerms))
+	scan(jwtName, tombName)
+	require_NoError(t, a.Merge(packTombstonePrefix+corruptKey+"|"+string(proof)))
+	_, err = os.Stat(path + deletedSuffix)
+	require_True(t, os.IsNotExist(err))
+	require_NoError(t, a.Merge(corruptKey+"|"+validJWT))
+	theJWT, err = a.LoadAcc(corruptKey)
+	require_NoError(t, err)
+	require_Equal(t, theJWT, validJWT)
+	scan()
+
+	// If both are corrupt, a sync first repairs the tombstone, and only the next one repairs or deletes the JWT.
+	var deletes int
+	a.deleted = func(string) { deletes++ }
+	for _, dt := range []deleteType{RenameDeleted, HardDelete} {
+		a.deleteType = dt
+		corruptBoth := func() {
+			t.Helper()
+			require_NoError(t, os.WriteFile(path, []byte(corruptJWT), defaultFilePerms))
+			require_NoError(t, os.WriteFile(path+deletedSuffix, []byte("corrupt"), defaultFilePerms))
+		}
+		for _, reissued := range []bool{true, false} {
+			deletes = 0
+			deletedAt = decodeUnverified(validJWT).IssuedAt
+			if reissued {
+				deletedAt--
+			}
+			tombstone := corruptIssuedAt(t, string(proof), deletedAt)
+			corruptBoth()
+			if reissued {
+				require_Error(t, a.Merge(corruptKey+"|"+validJWT), errCorruptTombstone)
+			}
+			require_NoError(t, a.Merge(packTombstonePrefix+corruptKey+"|"+tombstone))
+			require_Equal(t, deletes, 0)
+			require_Len(t, len(a.corrupt), 1)
+			scan(jwtName)
+			if reissued {
+				require_NoError(t, a.Merge(corruptKey+"|"+validJWT))
+			}
+			require_NoError(t, a.Merge(packTombstonePrefix+corruptKey+"|"+tombstone))
+			scan()
+			theJWT, err = a.LoadAcc(corruptKey)
+			if reissued {
+				require_NoError(t, err)
+				require_Equal(t, theJWT, validJWT)
+				require_Equal(t, deletes, 0)
+			} else {
+				require_True(t, os.IsNotExist(err))
+				require_Equal(t, deletes, 1)
+			}
+		}
+
+		// A delete that isn't from a sync applies right away.
+		deletes = 0
+		corruptBoth()
+		require_NoError(t, a.deleteWithProof(corruptKey, deletedAt, nil, string(proof), false))
+		require_Equal(t, deletes, 1)
+		scan()
+	}
 }
 
 func TestDirStorePQPrincipalRotationAndRollback(t *testing.T) {

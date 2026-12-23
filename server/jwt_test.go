@@ -4316,7 +4316,7 @@ func TestJWTAccountNATSResolverSyncAllRemoteClusters(t *testing.T) {
 	delClaim.Data["accounts"] = []string{accPub}
 	delJwt, err := delClaim.Encode(oKp)
 	require_NoError(t, err)
-	require_NoError(t, sC.AccountResolver().(*DirAccResolver).DirJWTStore.deleteWithProof(accPub, delClaim.IssuedAt, nil, delJwt))
+	require_NoError(t, sC.AccountResolver().(*DirAccResolver).DirJWTStore.deleteWithProof(accPub, delClaim.IssuedAt, nil, delJwt, false))
 	checkFor(t, 10*time.Second, 100*time.Millisecond, func() error {
 		for _, dir := range []string{dirA, dirB} {
 			if _, err := os.Stat(filepath.Join(dir, accPub+fileExtension)); err == nil {
@@ -9576,7 +9576,7 @@ func runFullResolverCluster(t *testing.T, syspub, resolverOpts string, dirs ...s
 	return servers, confs
 }
 
-// corruptFile flips a bit in the payload of a JWT.
+// corruptFile flips a bit in the payload of a JWT or tombstone.
 func corruptFile(t *testing.T, path string) {
 	t.Helper()
 	data, err := os.ReadFile(path)
@@ -9603,10 +9603,13 @@ func TestJWTAccountNATSResolverRepairsCorrupt(t *testing.T) {
 			sysJwt := encodeClaim(t, jwt.NewAccountClaims(syspub), syspub)
 			_, validKey := createKey(t)
 			validJwt := encodeClaim(t, jwt.NewAccountClaims(validKey), validKey)
+			_, deletedKey := createKey(t)
+			deletedJwt := encodeClaim(t, jwt.NewAccountClaims(deletedKey), deletedKey)
 			dirs := []string{t.TempDir(), t.TempDir()}
 			for _, dir := range dirs {
 				writeJWT(t, dir, syspub, sysJwt)
 				writeJWT(t, dir, validKey, validJwt)
+				writeJWT(t, dir, deletedKey, deletedJwt)
 			}
 			servers, confs := runFullResolverCluster(t, syspub, `
 				allow_delete: true
@@ -9650,18 +9653,25 @@ func TestJWTAccountNATSResolverRepairsCorrupt(t *testing.T) {
 				return reqJwt
 			}
 			jwtPath := filepath.Join(dirs[1], validKey+fileExtension)
-			if test.restart {
-				stopS2()
-			}
-			corruptFile(t, jwtPath)
-			if test.restart {
-				startS2()
-			}
-			waitForContent(jwtPath, validJwt)
+			tombPath := filepath.Join(dirs[1], deletedKey+fileExtension+deletedSuffix)
+			deleteJwt := deleteAccount(deletedKey)
+			waitForContent(tombPath, deleteJwt)
 
-			// S2 misses the delete of the account, and restarts with its JWT corrupt.
+			// The tombstone goes first, while the JWTs still match only a scan can find it.
+			for _, file := range []struct{ path, content string }{{tombPath, deleteJwt}, {jwtPath, validJwt}} {
+				if test.restart {
+					stopS2()
+				}
+				corruptFile(t, file.path)
+				if test.restart {
+					startS2()
+				}
+				waitForContent(file.path, file.content)
+			}
+
+			// S2 misses the delete of the other account, and restarts with its JWT corrupt.
 			stopS2()
-			deleteJwt := deleteAccount(validKey)
+			deleteJwt = deleteAccount(validKey)
 			corruptFile(t, jwtPath)
 			startS2()
 			for _, dir := range dirs {

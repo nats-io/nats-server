@@ -4753,7 +4753,7 @@ type DirAccResolver struct {
 	fetchTimeout time.Duration
 }
 
-// How often the store is scanned for corrupt JWTs.
+// How often the store is scanned for corrupt JWTs and tombstones.
 var dirResolverScrubInterval = time.Hour
 
 func (dr *DirAccResolver) IsTrackingUpdate() bool {
@@ -4937,7 +4937,7 @@ func handleDeleteRequest(store *DirJWTStore, s *Server, msg []byte, reply string
 	passCnt := 0
 	// The request's issue time is the delete time, a JWT issued later re-creates the account.
 	for _, acc := range accIds {
-		if err := store.deleteWithProof(acc, gk.IssuedAt, nil, deleteProof); err != nil {
+		if err := store.deleteWithProof(acc, gk.IssuedAt, nil, deleteProof, false); err != nil {
 			errs = append(errs, err.Error())
 		} else {
 			passCnt++
