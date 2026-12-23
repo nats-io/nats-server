@@ -5431,6 +5431,10 @@ func (s *Server) fetch(res AccountResolver, name string, timeout time.Duration) 
 
 	// Store our handler.
 	replies[replySubj] = func(sub *subscription, _ *client, _ *Account, subject, _ string, msg []byte) {
+		// Ignore a corrupt JWT, so an intact copy from another server is used.
+		if len(msg) > 0 && isCorruptJWT(string(msg), s.resolveOperatorKeyIgnoringExpiry) {
+			return
+		}
 		var clone []byte
 		isEmpty := len(msg) == 0
 		if !isEmpty {

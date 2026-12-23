@@ -9768,9 +9768,16 @@ func TestJWTAccountNATSResolverFetchSkipsCorrupt(t *testing.T) {
 	// The JWT gets corrupt while S2 runs, before the account is loaded there.
 	path := filepath.Join(dirs[1], accPub+fileExtension)
 	corruptFile(t, path)
+	corrupt, err := os.ReadFile(path)
+	require_NoError(t, err)
+
+	// A responder close to S2 replies first, also with a corrupt JWT.
 	snc := natsConnect(t, s2.ClientURL(), nats.UserCredentials(newUser(t, sysKp)))
 	defer snc.Close()
 	lookupSubj := fmt.Sprintf(accLookupReqSubj, accPub)
+	sub, err := snc.Subscribe(lookupSubj, func(m *nats.Msg) { m.Respond(corrupt) })
+	require_NoError(t, err)
+	require_NoError(t, snc.Flush())
 
 	// The client could fail over to S1, which has an intact copy.
 	nc := natsConnect(t, s2.ClientURL(), nats.UserCredentials(newUser(t, accKp)))
@@ -9782,6 +9789,8 @@ func TestJWTAccountNATSResolverFetchSkipsCorrupt(t *testing.T) {
 	require_Equal(t, string(data), accJwt)
 
 	// Without peers, a lookup of a corrupt JWT gets an empty reply, as if the account is absent.
+	require_NoError(t, sub.Unsubscribe())
+	require_NoError(t, snc.Flush())
 	s1.Shutdown()
 	corruptFile(t, path)
 	resp, err := snc.Request(lookupSubj, nil, time.Second)
