@@ -4605,13 +4605,13 @@ func TestNRGSizeAndApplied(t *testing.T) {
 	require_Equal(t, bytes, 210)
 
 	// Applying should return what part of the WAL can be compacted.
-	n.commit = 1
+	n.commit, n.queued = 1, 1
 	entries, bytes = n.Applied(1)
 	require_Equal(t, entries, 1)
 	require_Equal(t, bytes, 105)
 
 	// After applying all should return our whole WAL can be compacted.
-	n.commit = 2
+	n.commit, n.queued = 2, 2
 	entries, bytes = n.Applied(2)
 	require_Equal(t, entries, 2)
 	require_Equal(t, bytes, 210)
@@ -5251,7 +5251,7 @@ func TestNRGProcessedSingleNodeTriggersEarlyElection(t *testing.T) {
 	// but that hasn't observed a leader yet. Only when it has processed everything
 	// up to the commit index should it be allowed to become leader early.
 	n.Lock()
-	n.pterm, n.pindex, n.commit = 1, 3, 3
+	n.pterm, n.pindex, n.commit, n.queued = 1, 3, 3, 3
 	n.Unlock()
 	require_Equal(t, len(n.peers), 1)
 	require_Equal(t, n.leader, noLeader)
@@ -7321,7 +7321,7 @@ func TestNRGInstallSnapshotFromCheckpointAfterTruncateToSnapshot(t *testing.T) {
 	}
 	n.pterm = snap.lastTerm
 	n.pindex = snap.lastIndex
-	n.commit = snap.lastIndex
+	n.commit, n.queued = snap.lastIndex, snap.lastIndex
 	require_NoError(t, n.installSnapshot(snap))
 	require_Equal(t, n.papplied, 100)
 	require_Equal(t, n.applied, 1)
@@ -8727,6 +8727,7 @@ func TestNRGReset(t *testing.T) {
 	n.pae[2] = &appendEntry{leader: nats0, term: 1, pindex: 1}
 
 	n.commit = 2
+	n.queued = 2
 	n.applied = 2
 	n.processed = 2
 	n.papplied = 1
@@ -8780,6 +8781,7 @@ func TestNRGReset(t *testing.T) {
 	require_Equal(t, n.pterm, 0)
 	require_Equal(t, n.pindex, 0)
 	require_Equal(t, n.commit, 0)
+	require_Equal(t, n.queued, 0)
 	require_Equal(t, n.applied, 0)
 	require_Equal(t, n.processed, 0)
 	require_Equal(t, n.papplied, 0)
@@ -11707,4 +11709,690 @@ func TestNRGSnapshotInCurrentTermAfterSend(t *testing.T) {
 	n.term++
 	n.Unlock()
 	require_False(t, n.SnapshotInCurrentTerm())
+}
+
+// storeUncommittedBacklog stops both followers and stores 256KB entries on the leader, which can't commit them.
+func storeUncommittedBacklog(t *testing.T, rg smGroup, entries uint64) (leader *stateAdder, followers []*stateAdder, pindex uint64) {
+	t.Helper()
+	leader = rg.waitOnLeader().(*stateAdder)
+	n := leader.node().(*raft)
+	for _, sm := range rg {
+		if sm != leader {
+			sm.stop()
+			followers = append(followers, sm.(*stateAdder))
+		}
+	}
+	data := make([]byte, 256*1024)
+	binary.PutVarint(data, 1)
+	start, _, _ := n.Progress()
+	for range entries {
+		require_NoError(t, n.Propose(n.Term(), data))
+	}
+	checkFor(t, 20*time.Second, 10*time.Millisecond, func() error {
+		if pindex, _, _ = n.Progress(); pindex < start+entries {
+			return fmt.Errorf("stored up to %d, expected %d", pindex, start+entries)
+		}
+		return nil
+	})
+	// Drop the cached entries, so the backlog is read from the log.
+	n.Lock()
+	n.resetPendingEntries()
+	n.Unlock()
+	return leader, followers, pindex
+}
+
+func TestNRGBoundsApplyQueueAfterRegainingQuorum(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	// A backlog of 128MB.
+	const entries = 512
+	rg := c.createRaftGroup("TEST", 3, newStateAdder)
+	leader, followers, pindex := storeUncommittedBacklog(t, rg, entries)
+	n := leader.node()
+
+	// Regain quorum while the leader can't apply.
+	held := func() int {
+		leader.Lock()
+		defer leader.Unlock()
+		followers[0].restart()
+		checkFor(t, 20*time.Second, 10*time.Millisecond, func() error {
+			if _, commit, _ := n.Progress(); commit < pindex {
+				return fmt.Errorf("committed up to %d, expected %d", commit, pindex)
+			}
+			return nil
+		})
+		aq := n.ApplyQ()
+		return aq.len() + int(aq.inProgress())
+	}()
+
+	// The full backlog is committed, but at most 64MB of it was passed to the state machine.
+	require_LessThan(t, held, 300)
+
+	// The rest is applied without a new commit.
+	rg.waitOnTotal(t, entries)
+}
+
+func TestNRGBoundsApplyQueueDuringCatchup(t *testing.T) {
+	n, cleanup := initSingleMemRaftNode(t)
+	defer cleanup()
+
+	nats0 := "S1Nunr6R" // "nats-0"
+	large := []*Entry{newEntry(EntryNormal, make([]byte, maxApplyQueueBytes))}
+	small := []*Entry{newEntry(EntryNormal, []byte("small"))}
+	aeMsg1 := encode(t, &appendEntry{leader: nats0, term: 1, commit: 0, pterm: 0, pindex: 0, entries: large})
+	aeMsg2 := encode(t, &appendEntry{leader: nats0, term: 1, commit: 1, pterm: 1, pindex: 1, entries: small})
+	aeMsg3 := encode(t, &appendEntry{leader: nats0, term: 1, commit: 2, pterm: 1, pindex: 2, entries: small})
+	aeMsg4 := encode(t, &appendEntry{leader: nats0, term: 1, lterm: 1, commit: 3, pterm: 1, pindex: 3, entries: large})
+	aeMsg5 := encode(t, &appendEntry{leader: nats0, term: 1, lterm: 1, commit: 3, pterm: 1, pindex: 4, entries: small})
+	aeMsg6 := encode(t, &appendEntry{leader: nats0, term: 1, lterm: 1, commit: 5, pterm: 1, pindex: 5, entries: small})
+	aeHeartbeat1 := encode(t, &appendEntry{leader: nats0, term: 1, commit: 3, pterm: 1, pindex: 3, entries: nil})
+	aeHeartbeat2 := encode(t, &appendEntry{leader: nats0, term: 1, commit: 3, pterm: 1, pindex: 3, entries: nil})
+	aeHeartbeat3 := encode(t, &appendEntry{leader: nats0, term: 1, commit: 5, pterm: 1, pindex: 5, entries: nil})
+
+	// We are behind and need to catch up.
+	n.processAppendEntry(aeHeartbeat1, n.aesub)
+	require_True(t, n.catchup != nil)
+	sub := n.catchup.sub
+	n.processAppendEntry(aeMsg1, sub)
+	n.processAppendEntry(aeMsg2, sub)
+	n.processAppendEntry(aeMsg3, sub)
+	require_True(t, n.catchup != nil)
+
+	// The first entry fills the apply queue. The second one was already cached, but the third one isn't.
+	require_Equal(t, n.commit, 2)
+	require_Equal(t, n.queued, 2)
+	require_Len(t, len(n.pae), 0)
+
+	// It needs to wait, also after the catchup is done.
+	n.processAppendEntry(aeHeartbeat2, n.aesub)
+	require_True(t, n.catchup == nil)
+	require_Equal(t, n.commit, 3)
+	require_Equal(t, n.queued, 2)
+
+	// The leader can stream more entries than we initially missed. Those come after the one that waits.
+	n.apply.drain()
+	n.processAppendEntry(aeMsg4, sub)
+	n.processAppendEntry(aeMsg5, sub)
+	require_Len(t, len(n.pae), 0)
+	n.processAppendEntry(aeHeartbeat3, n.aesub)
+	require_Equal(t, n.commit, 5)
+	require_Equal(t, n.queued, 4)
+
+	// The rest is queued once there is room.
+	n.apply.drain()
+	n.continueQueueing()
+	require_Equal(t, n.queued, 5)
+
+	// Nothing is queued while paused, so the next entry needs to wait as well.
+	n.apply.drain()
+	require_NoError(t, n.PauseApply())
+	n.processAppendEntry(aeMsg6, sub)
+	require_Equal(t, n.pindex, 6)
+	require_Len(t, len(n.pae), 0)
+}
+
+func TestNRGResetsLogThatLostWaitingCommit(t *testing.T) {
+	nats0 := "S1Nunr6R" // "nats-0"
+	large := []*Entry{newEntry(EntryNormal, make([]byte, maxApplyQueueBytes))}
+	small := []*Entry{newEntry(EntryNormal, []byte("small"))}
+
+	for _, paused := range []bool{false, true} {
+		t.Run(fmt.Sprintf("Paused=%v", paused), func(t *testing.T) {
+			n, cleanup := initSingleMemRaftNode(t)
+			defer cleanup()
+
+			aeMsg1 := encode(t, &appendEntry{leader: nats0, term: 1, commit: 0, pterm: 0, pindex: 0, entries: large})
+			aeMsg2 := encode(t, &appendEntry{leader: nats0, term: 1, commit: 0, pterm: 1, pindex: 1, entries: small})
+			aeHeartbeat1 := encode(t, &appendEntry{leader: nats0, term: 1, commit: 2, pterm: 1, pindex: 2, entries: nil})
+			aeHeartbeat2 := encode(t, &appendEntry{leader: nats0, term: 1, commit: 2, pterm: 1, pindex: 2, entries: nil})
+
+			n.processAppendEntry(aeMsg1, n.aesub)
+			n.processAppendEntry(aeMsg2, n.aesub)
+			n.Lock()
+			n.resetPendingEntries()
+			n.Unlock()
+			n.processAppendEntry(aeHeartbeat1, n.aesub)
+			n.Lock()
+			n.queueMark(nil)
+			n.Unlock()
+			require_Equal(t, n.commit, 2)
+			require_Equal(t, n.queued, 1)
+			require_Len(t, len(n.marks), 1)
+
+			// The log loses the commit that waits.
+			if paused {
+				require_NoError(t, n.PauseApply())
+			}
+			require_NoError(t, n.wal.Truncate(1))
+			n.apply.drain()
+			if paused {
+				n.ResumeApply()
+			} else {
+				n.continueQueueing()
+			}
+
+			// We can't continue with this log, but the upper layer still needs the marker.
+			require_Equal(t, n.pindex, 0)
+			require_Equal(t, n.commit, 0)
+			require_Equal(t, n.queued, 0)
+			require_Len(t, len(n.marks), 0)
+			require_Equal(t, n.apply.len(), 1)
+
+			// We need to catch up from the start.
+			n.processAppendEntry(aeHeartbeat2, n.aesub)
+			require_True(t, n.catchup != nil)
+		})
+	}
+}
+
+func TestNRGCachedCommitsIgnoreFullApplyQueue(t *testing.T) {
+	n, cleanup := initSingleMemRaftNode(t)
+	defer cleanup()
+
+	nats0 := "S1Nunr6R" // "nats-0"
+	large := []*Entry{newEntry(EntryNormal, make([]byte, maxApplyQueueBytes))}
+	small := []*Entry{newEntry(EntryNormal, []byte("small"))}
+	aeMsg1 := encode(t, &appendEntry{leader: nats0, term: 1, commit: 0, pterm: 0, pindex: 0, entries: large})
+	aeHeartbeat1 := encode(t, &appendEntry{leader: nats0, term: 1, commit: 1, pterm: 1, pindex: 1, entries: nil})
+	aeMsg2 := encode(t, &appendEntry{leader: nats0, term: 1, commit: 1, pterm: 1, pindex: 1, entries: small})
+	aeHeartbeat2 := encode(t, &appendEntry{leader: nats0, term: 1, commit: 2, pterm: 1, pindex: 2, entries: nil})
+
+	// The first entry fills the apply queue.
+	n.processAppendEntry(aeMsg1, n.aesub)
+	n.processAppendEntry(aeHeartbeat1, n.aesub)
+	require_Equal(t, n.queued, 1)
+
+	// The second one is still cached, so it doesn't wait.
+	n.processAppendEntry(aeMsg2, n.aesub)
+	require_True(t, n.pae[2] != nil)
+	n.processAppendEntry(aeHeartbeat2, n.aesub)
+	require_Equal(t, n.queued, 2)
+	require_Len(t, len(n.pae), 0)
+}
+
+func TestNRGBoundsApplyQueueWithSmallEntries(t *testing.T) {
+	for _, test := range []struct {
+		title    string
+		commits  uint64
+		entries  int
+		expected uint64
+	}{
+		{title: "SingleEntries", commits: 20_100, entries: 1, expected: 20_000},
+		// Each commit takes about 0.5MB, even though the data of all entries together is only 0.4MB.
+		{title: "Batches", commits: 100, entries: 4096, expected: 64},
+	} {
+		t.Run(test.title, func(t *testing.T) {
+			n, cleanup := initSingleMemRaftNode(t)
+			defer cleanup()
+
+			nats0 := "S1Nunr6R" // "nats-0"
+			entries := make([]*Entry, test.entries)
+			for i := range entries {
+				entries[i] = newEntry(EntryNormal, []byte("1"))
+			}
+			for i := range test.commits {
+				n.processAppendEntry(encode(t, &appendEntry{leader: nats0, term: 1, commit: 0, pterm: min(i, 1), pindex: i, entries: entries}), n.aesub)
+			}
+			n.Lock()
+			n.resetPendingEntries()
+			n.Unlock()
+			n.processAppendEntry(encode(t, &appendEntry{leader: nats0, term: 1, commit: test.commits, pterm: 1, pindex: test.commits}), n.aesub)
+			require_Equal(t, n.commit, test.commits)
+			require_Equal(t, n.queued, test.expected)
+		})
+	}
+}
+
+func TestNRGMarkersDontFillApplyQueue(t *testing.T) {
+	n, cleanup := initSingleMemRaftNode(t)
+	defer cleanup()
+
+	nats0 := "S1Nunr6R" // "nats-0"
+	small := []*Entry{newEntry(EntryNormal, []byte("small"))}
+	aeMsg := encode(t, &appendEntry{leader: nats0, term: 1, commit: 0, pterm: 0, pindex: 0, entries: small})
+	aeHeartbeat := encode(t, &appendEntry{leader: nats0, term: 1, commit: 1, pterm: 1, pindex: 1, entries: nil})
+	n.processAppendEntry(aeMsg, n.aesub)
+	n.Lock()
+	n.resetPendingEntries()
+	for range maxApplyQueueEntries {
+		n.queueMark(nil)
+	}
+	n.Unlock()
+
+	// The upper layer doesn't signal once it's done with nil markers, so the entry must not wait for that.
+	n.processAppendEntry(aeHeartbeat, n.aesub)
+	require_Equal(t, n.commit, 1)
+	require_Equal(t, n.queued, 1)
+}
+
+func TestNRGResetQueuesWaitingMarkers(t *testing.T) {
+	n, cleanup := initSingleMemRaftNode(t)
+	defer cleanup()
+
+	// The marker waits for a commit that isn't queued yet.
+	n.Lock()
+	n.commit = 1
+	n.queueMark(nil)
+	n.Unlock()
+	require_Equal(t, n.apply.len(), 0)
+
+	// The upper layer needs the marker to finish its recovery, so the reset must not drop it.
+	n.Reset()
+	ces := n.apply.pop()
+	require_Len(t, len(ces), 1)
+	require_True(t, ces[0] == nil)
+}
+
+func TestNRGBoundsApplyQueueOnRestart(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	rg := c.createRaftGroup("TEST", 3, newStateAdder)
+	n := rg.waitOnLeader().node()
+	sm := rg.nonLeader().(*stateAdder)
+
+	// A log of 50MB.
+	const entries = 200
+	data := make([]byte, 256*1024)
+	binary.PutVarint(data, 1)
+	for range entries {
+		require_NoError(t, n.Propose(n.Term(), data))
+	}
+	checkFor(t, 20*time.Second, 10*time.Millisecond, func() error {
+		if total := sm.total(); total < entries {
+			return fmt.Errorf("applied %d entries, expected %d", total, entries)
+		}
+		return nil
+	})
+	// Another entry, so the log contains the commit for all entries before it.
+	require_NoError(t, n.Propose(n.Term(), data))
+	rg.waitOnTotal(t, entries+1)
+	sm.stop()
+	// The follower misses this entry, so it also needs to catch up.
+	require_NoError(t, n.Propose(n.Term(), data))
+	rg.waitOnTotal(t, entries+2)
+	lindex, _, _ := n.Progress()
+
+	// Restart without the state machine, so nothing is applied yet.
+	var err error
+	fs := sm.n.(*raft).wal.(*fileStore)
+	sm.cfg.Log, err = newFileStore(fs.fcfg, fs.cfg.StreamConfig)
+	require_NoError(t, err)
+	sm.n, err = sm.s.startRaftNode(globalAccountName, sm.cfg, pprofLabels{})
+	require_NoError(t, err)
+	aq := sm.n.ApplyQ()
+	checkFor(t, 20*time.Second, 10*time.Millisecond, func() error {
+		if _, commit, _ := sm.n.Progress(); commit < lindex {
+			return fmt.Errorf("committed up to %d, expected %d", commit, lindex)
+		}
+		return nil
+	})
+
+	// At most 32MB of the log is passed to the upper layer at once.
+	require_LessThan(t, aq.len(), 150)
+
+	// The nil marker must come right after all entries known to be committed, and before the ones we learn about later.
+	var total, replayed int
+	for total < entries+2 {
+		select {
+		case <-aq.ch:
+			ces := aq.pop()
+			for _, ce := range ces {
+				if ce == nil {
+					if replayed == 0 {
+						replayed = total
+					}
+					continue
+				}
+				for _, e := range ce.Entries {
+					if e.Type == EntryNormal {
+						total++
+					}
+				}
+				sm.n.Applied(ce.Index)
+			}
+			aq.recycle(&ces)
+		case <-time.After(20 * time.Second):
+			t.Fatalf("Got %d entries, %d before the first nil marker", total, replayed)
+		}
+	}
+	require_Equal(t, total, entries+2)
+	require_Equal(t, replayed, entries)
+}
+
+func TestNRGLeaderStopsOnOwnRemovalWithFullApplyQueue(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	// A backlog of 75MB.
+	rg := c.createRaftGroup("TEST", 3, newStateAdder)
+	leader, followers, pindex := storeUncommittedBacklog(t, rg, 300)
+	n := leader.node()
+
+	// Regain quorum while the leader can't apply.
+	leader.Lock()
+	defer leader.Unlock()
+	for _, follower := range followers {
+		follower.restart()
+	}
+	checkFor(t, 20*time.Second, 10*time.Millisecond, func() error {
+		if _, commit, _ := n.Progress(); commit < pindex {
+			return fmt.Errorf("committed up to %d, expected %d", commit, pindex)
+		}
+		return nil
+	})
+	aq := n.ApplyQ()
+	require_LessThan(t, aq.len()+int(aq.inProgress()), 299)
+	require_NoError(t, n.ProposeRemovePeer(n.ID()))
+
+	// The leader must stop without waiting for its state machine.
+	checkFor(t, 10*time.Second, 10*time.Millisecond, func() error {
+		if state := n.State(); state != Closed {
+			return fmt.Errorf("still %v", state)
+		}
+		return nil
+	})
+	// But, the removal must be passed to the upper layer.
+	rn := n.(*raft)
+	rn.RLock()
+	defer rn.RUnlock()
+	require_Equal(t, rn.queued, rn.commit)
+	require_LessThan(t, pindex, rn.commit)
+}
+
+// popApplyQueue pops everything in the apply queue and returns what it was, in order.
+func popApplyQueue(n *raft) []string {
+	var queued []string
+	for _, ce := range n.apply.pop() {
+		if ce == nil {
+			queued = append(queued, "done")
+			continue
+		}
+		switch ce.Entries[0].Type {
+		case EntryCatchup:
+			queued = append(queued, "catchup")
+		case EntrySnapshot:
+			queued = append(queued, "snapshot")
+		default:
+			queued = append(queued, "entry")
+		}
+	}
+	return queued
+}
+
+func TestNRGCatchupMarkersWaitForCommits(t *testing.T) {
+	n, cleanup := initSingleMemRaftNode(t)
+	defer cleanup()
+
+	nats0 := "S1Nunr6R" // "nats-0"
+	large := []*Entry{newEntry(EntryNormal, make([]byte, maxApplyQueueBytes))}
+	small := []*Entry{newEntry(EntryNormal, []byte("small"))}
+	aeMsg1 := encode(t, &appendEntry{leader: nats0, term: 1, commit: 0, pterm: 0, pindex: 0, entries: large})
+	aeMsg2 := encode(t, &appendEntry{leader: nats0, term: 1, commit: 0, pterm: 1, pindex: 1, entries: small})
+	aeMsg3 := encode(t, &appendEntry{leader: nats0, term: 1, commit: 3, pterm: 1, pindex: 2, entries: small})
+	aeHeartbeat1 := encode(t, &appendEntry{leader: nats0, term: 1, commit: 2, pterm: 1, pindex: 2, entries: nil})
+	aeHeartbeat2 := encode(t, &appendEntry{leader: nats0, term: 1, commit: 2, pterm: 1, pindex: 3, entries: nil})
+	aeHeartbeat3 := encode(t, &appendEntry{leader: nats0, term: 1, commit: 3, pterm: 1, pindex: 3, entries: nil})
+
+	// The first entry fills the apply queue, so the second one needs to wait.
+	n.processAppendEntry(aeMsg1, n.aesub)
+	n.processAppendEntry(aeMsg2, n.aesub)
+	n.Lock()
+	n.resetPendingEntries()
+	n.Unlock()
+	n.processAppendEntry(aeHeartbeat1, n.aesub)
+	require_Equal(t, n.commit, 2)
+	require_Equal(t, n.queued, 1)
+
+	// Catch up on the third entry.
+	n.processAppendEntry(aeHeartbeat2, n.aesub)
+	require_True(t, n.catchup != nil)
+	n.processAppendEntry(aeMsg3, n.catchup.sub)
+	n.processAppendEntry(aeHeartbeat3, n.aesub)
+	require_True(t, n.catchup == nil)
+	require_Equal(t, n.commit, 3)
+
+	// The markers for the start and the end of the catchup must surround the third entry only.
+	require_True(t, slices.Equal(popApplyQueue(n), []string{"entry"}))
+	n.continueQueueing()
+	require_True(t, slices.Equal(popApplyQueue(n), []string{"entry", "catchup", "entry", "done"}))
+}
+
+func TestNRGLearnerOverrunWithFullApplyQueue(t *testing.T) {
+	n, cleanup := initSingleMemRaftNode(t)
+	defer cleanup()
+
+	nats0 := "S1Nunr6R" // "nats-0"
+	large := []*Entry{newEntry(EntryNormal, make([]byte, maxApplyQueueBytes))}
+	small := []*Entry{newEntry(EntryNormal, []byte("small"))}
+	sendEntries := func(pindex, commit uint64, entries []*Entry) {
+		n.processAppendEntry(encode(t, &appendEntry{leader: nats0, term: 1, commit: commit, pterm: min(pindex, 1), pindex: pindex, entries: entries}), n.aesub)
+	}
+
+	// The first entry fills the apply queue, so the second one needs to wait.
+	sendEntries(0, 0, large)
+	sendEntries(1, 0, small)
+	n.Lock()
+	n.resetPendingEntries()
+	n.Unlock()
+	sendEntries(2, 2, nil)
+	require_Equal(t, n.commit, 2)
+	require_Equal(t, n.queued, 1)
+
+	// We become a learner, and never compact our log.
+	n.Lock()
+	n.managed = true
+	n.processPeerState(&peerState{[]string{nats0}, 1, n.extSt})
+	require_False(t, n.votingMemberLocked())
+	n.Unlock()
+	for n.pindex <= pauseQuorumThreshold {
+		sendEntries(n.pindex, 2, small)
+	}
+	require_Equal(t, n.queued, 1)
+
+	// The next entry truncates our log, but the commit that waits must not be lost.
+	sendEntries(n.pindex, 2, small)
+	require_Equal(t, n.pindex, 0)
+	require_True(t, slices.Equal(popApplyQueue(n), []string{"entry", "entry"}))
+}
+
+func TestNRGLeaderSnapshotWithFullApplyQueue(t *testing.T) {
+	nats0 := "S1Nunr6R" // "nats-0"
+	large := []*Entry{newEntry(EntryNormal, make([]byte, maxApplyQueueBytes))}
+	small := []*Entry{newEntry(EntryNormal, []byte("small"))}
+
+	for _, test := range []struct {
+		title       string
+		hadSnapshot bool
+		expected    []string
+	}{
+		// The first snapshot must be part of the catchup.
+		{title: "FirstSnapshot", expected: []string{"entry", "entry", "done", "catchup", "snapshot"}},
+		{title: "NextSnapshot", hadSnapshot: true, expected: []string{"entry", "entry", "done", "snapshot", "catchup"}},
+	} {
+		t.Run(test.title, func(t *testing.T) {
+			n, cleanup := initSingleMemRaftNode(t)
+			defer cleanup()
+
+			sendEntries := func(pindex, commit uint64, entries []*Entry) {
+				n.processAppendEntry(encode(t, &appendEntry{leader: nats0, term: 1, commit: commit, pterm: min(pindex, 1), pindex: pindex, entries: entries}), n.aesub)
+			}
+			sendSnapshot := func(index uint64) {
+				sendEntries(index, index, small)
+				require_True(t, n.catchup != nil)
+				n.RLock()
+				ps := encodePeerState(&peerState{n.peerNames(), n.csz, n.extSt})
+				n.RUnlock()
+				n.processAppendEntry(encode(t, &appendEntry{leader: nats0, term: 1, commit: index, pterm: 1, pindex: index,
+					entries: []*Entry{{EntrySnapshot, []byte("snapshot")}, {EntryPeerState, ps}}}), n.catchup.sub)
+				require_Equal(t, n.pindex, index)
+				require_Equal(t, n.commit, index)
+			}
+
+			if test.hadSnapshot {
+				sendSnapshot(5)
+			}
+			pindex := n.pindex
+			// The first entry fills the apply queue, so the second one and the marker need to wait.
+			sendEntries(pindex, pindex, large)
+			sendEntries(pindex+1, pindex, small)
+			n.Lock()
+			n.resetPendingEntries()
+			n.Unlock()
+			n.apply.drain()
+			sendEntries(pindex+2, pindex+2, nil)
+			n.Lock()
+			n.queueMark(nil)
+			n.Unlock()
+			require_Equal(t, n.commit, pindex+2)
+			require_Len(t, n.apply.len(), 1)
+
+			// The snapshot must not replace the entry that waits.
+			sendSnapshot(pindex + 5)
+
+			require_True(t, slices.Equal(popApplyQueue(n), test.expected))
+		})
+	}
+}
+
+func TestNRGReplaySnapshotWithFullApplyQueue(t *testing.T) {
+	n, cleanup := initSingleMemRaftNode(t)
+	defer cleanup()
+
+	nats0 := "S1Nunr6R" // "nats-0"
+	large := []*Entry{newEntry(EntryNormal, make([]byte, maxApplyQueueBytes))}
+	small := []*Entry{newEntry(EntryNormal, []byte("small"))}
+	aeMsg1 := encode(t, &appendEntry{leader: nats0, term: 1, commit: 0, pterm: 0, pindex: 0, entries: small})
+	aeMsg2 := encode(t, &appendEntry{leader: nats0, term: 1, commit: 1, pterm: 1, pindex: 1, entries: small})
+	aeMsg3 := encode(t, &appendEntry{leader: nats0, term: 1, commit: 2, pterm: 1, pindex: 2, entries: large})
+	aeMsg4 := encode(t, &appendEntry{leader: nats0, term: 1, commit: 2, pterm: 1, pindex: 3, entries: small})
+	aeHeartbeat := encode(t, &appendEntry{leader: nats0, term: 1, commit: 4, pterm: 1, pindex: 4, entries: nil})
+
+	popIndexes := func() (indexes []uint64) {
+		for _, ce := range n.apply.pop() {
+			if ce == nil {
+				// The marker, indexes start at 1.
+				indexes = append(indexes, 0)
+			} else {
+				indexes = append(indexes, ce.Index)
+			}
+		}
+		return indexes
+	}
+
+	n.processAppendEntry(aeMsg1, n.aesub)
+	n.processAppendEntry(aeMsg2, n.aesub)
+	n.Applied(1)
+	require_NoError(t, n.InstallSnapshot([]byte("snapshot"), false))
+	n.processAppendEntry(aeMsg3, n.aesub)
+	n.Applied(2)
+
+	// The third entry fills the apply queue, so the last one and the marker need to wait.
+	n.processAppendEntry(aeMsg4, n.aesub)
+	n.Lock()
+	n.resetPendingEntries()
+	n.Unlock()
+	n.processAppendEntry(aeHeartbeat, n.aesub)
+	n.Lock()
+	n.queueMark(nil)
+	n.Unlock()
+	require_True(t, slices.Equal(popIndexes(), []uint64{1, 2, 3}))
+
+	// The marker must still wait for the last entry.
+	c, err := n.CreateSnapshotCheckpoint(false)
+	require_NoError(t, err)
+	require_True(t, n.DrainAndReplaySnapshot())
+	require_True(t, slices.Equal(popIndexes(), []uint64{1}))
+	n.ResumeApply()
+	require_True(t, slices.Equal(popIndexes(), []uint64{2, 3}))
+
+	// The last entry still waits, so this must be from before.
+	n.Applied(4)
+	require_Equal(t, n.applied, 1)
+
+	// The second entry is applied again, so it can't be part of a new snapshot yet.
+	_, err = c.InstallSnapshot([]byte("snapshot"))
+	require_Error(t, err, errSnapAborted)
+	require_Error(t, n.InstallSnapshot([]byte("snapshot"), false), errNoSnapAvailable)
+	n.Applied(3)
+	require_NoError(t, n.InstallSnapshot([]byte("snapshot"), false))
+
+	n.continueQueueing()
+	require_True(t, slices.Equal(popIndexes(), []uint64{4, 0}))
+}
+
+func TestNRGPausedSnapshotWithFullApplyQueue(t *testing.T) {
+	n, cleanup := initSingleMemRaftNode(t)
+	defer cleanup()
+
+	nats0 := "S1Nunr6R" // "nats-0"
+	large := []*Entry{newEntry(EntryNormal, make([]byte, maxApplyQueueBytes))}
+	small := []*Entry{newEntry(EntryNormal, []byte("small"))}
+	ps := encodePeerState(&peerState{[]string{nats0, n.id}, 2, n.extSt})
+	snapshot := []*Entry{newEntry(EntrySnapshot, []byte("snapshot")), newEntry(EntryPeerState, ps)}
+	aeMsg1 := encode(t, &appendEntry{leader: nats0, term: 1, commit: 0, pterm: 0, pindex: 0, entries: large})
+	aeMsg2 := encode(t, &appendEntry{leader: nats0, term: 1, commit: 0, pterm: 1, pindex: 1, entries: small})
+	aeHeartbeat := encode(t, &appendEntry{leader: nats0, term: 1, commit: 2, pterm: 1, pindex: 2, entries: nil})
+	aeSnapshot := encode(t, &appendEntry{leader: nats0, term: 1, commit: 10, pterm: 1, pindex: 10, entries: snapshot})
+
+	// The first entry fills the apply queue, so the second one needs to wait.
+	n.processAppendEntry(aeMsg1, n.aesub)
+	n.processAppendEntry(aeMsg2, n.aesub)
+	n.Lock()
+	n.resetPendingEntries()
+	n.Unlock()
+	n.processAppendEntry(aeHeartbeat, n.aesub)
+	require_Equal(t, n.commit, 2)
+	require_Equal(t, n.queued, 1)
+
+	// The snapshot must not replace it.
+	require_NoError(t, n.PauseApply())
+	n.Lock()
+	n.processSnapshotResponseLocked(aeSnapshot)
+	n.Unlock()
+	require_Equal(t, n.papplied, 10)
+	n.ResumeApply()
+	var indexes []uint64
+	for _, ce := range n.apply.pop() {
+		indexes = append(indexes, ce.Index)
+	}
+	require_True(t, slices.Equal(indexes, []uint64{1, 2, 10}))
+}
+
+func TestNRGMembershipChangeIgnoresFullApplyQueue(t *testing.T) {
+	n, cleanup := initSingleMemRaftNode(t)
+	defer cleanup()
+
+	nats0 := "S1Nunr6R" // "nats-0"
+	large := []*Entry{newEntry(EntryNormal, make([]byte, maxApplyQueueBytes))}
+	small := []*Entry{newEntry(EntryNormal, []byte("small"))}
+	addPeer := []*Entry{newEntry(EntryAddPeer, []byte(nats0))}
+	aeMsg1 := encode(t, &appendEntry{leader: nats0, term: 1, commit: 0, pterm: 0, pindex: 0, entries: large})
+	aeMsg2 := encode(t, &appendEntry{leader: nats0, term: 1, commit: 0, pterm: 1, pindex: 1, entries: small})
+	aeMsg3 := encode(t, &appendEntry{leader: nats0, term: 1, commit: 0, pterm: 1, pindex: 2, entries: addPeer})
+	aeMsg4 := encode(t, &appendEntry{leader: nats0, term: 1, commit: 0, pterm: 1, pindex: 3, entries: small})
+	aeHeartbeat := encode(t, &appendEntry{leader: nats0, term: 1, commit: 4, pterm: 1, pindex: 4, entries: nil})
+	n.processAppendEntry(aeMsg1, n.aesub)
+	n.processAppendEntry(aeMsg2, n.aesub)
+	n.processAppendEntry(aeMsg3, n.aesub)
+	n.processAppendEntry(aeMsg4, n.aesub)
+	require_True(t, n.MembershipChangeInProgress())
+	n.Lock()
+	n.resetPendingEntries()
+	n.Unlock()
+
+	// The first entry fills the apply queue. Only the entry after the membership change needs to wait.
+	n.processAppendEntry(aeHeartbeat, n.aesub)
+	require_Equal(t, n.commit, 4)
+	require_Equal(t, n.queued, 3)
+	require_False(t, n.MembershipChangeInProgress())
+
+	// It must also wait while applies are paused, even if there is room.
+	require_NoError(t, n.PauseApply())
+	n.apply.drain()
+	n.continueQueueing()
+	require_Equal(t, n.queued, 3)
+	n.ResumeApply()
+	require_Equal(t, n.queued, 4)
 }
