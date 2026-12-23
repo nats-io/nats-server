@@ -4837,7 +4837,7 @@ func TestJetStreamSnapshotsAPI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Expected to find a stream for %q", mname)
 	}
-	state = mset.state()
+	state = mset.infoState(false)
 	mset.delete()
 
 	req, _ = json.Marshal(rreq)
@@ -7137,6 +7137,36 @@ func TestJetStreamStreamFileTrackingAndLimits(t *testing.T) {
 	}
 }
 
+func TestJetStreamStreamMaxConsumersAboveTierLimit(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	// The account's own limit caps all of a stream's consumers, so a stream can't set a higher limit.
+	gacc := s.GlobalAccount()
+	require_NoError(t, gacc.UpdateJetStreamLimits(map[string]JetStreamAccountLimits{
+		_EMPTY_: {MaxMemory: -1, MaxStore: -1, MaxStreams: -1, MaxConsumers: 1},
+	}))
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, MaxConsumers: 2})
+	require_Error(t, err, NewJSMaximumConsumersLimitError())
+	_, err = js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, MaxConsumers: 1})
+	require_NoError(t, err)
+	_, err = js.UpdateStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, MaxConsumers: 2})
+	require_Error(t, err, NewJSMaximumConsumersLimitError())
+	require_NoError(t, js.DeleteStream("TEST"))
+
+	// A tier's limit only caps the consumers in that tier, so it isn't a ceiling for the stream's limit.
+	require_NoError(t, gacc.UpdateJetStreamLimits(map[string]JetStreamAccountLimits{
+		"R1": {MaxMemory: -1, MaxStore: -1, MaxStreams: -1, MaxConsumers: 1},
+	}))
+	_, err = js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, MaxConsumers: 2})
+	require_NoError(t, err)
+	_, err = js.UpdateStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, MaxConsumers: 3})
+	require_NoError(t, err)
+}
+
 func TestJetStreamTieredLimits(t *testing.T) {
 	s := RunBasicJetStreamServer(t)
 	defer s.Shutdown()
@@ -7174,6 +7204,46 @@ func TestJetStreamTieredLimits(t *testing.T) {
 	if err := gacc.UpdateJetStreamLimits(tPass); err != nil {
 		t.Fatalf("Unexpected error updating jetstream account limits: %v", err)
 	}
+
+	// A standalone stream only has R1 consumers, limited by the default since neither the tier nor the stream sets a limit.
+	mset, err = gacc.addStream(&StreamConfig{Name: "TIERED", Storage: FileStorage})
+	require_NoError(t, err)
+	defer mset.delete()
+	_, err = mset.addConsumer(&ConsumerConfig{Durable: "C", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	state := mset.infoState(false)
+	require_Equal(t, state.MaxConsumers, JSDefaultMaxConsumersPerStream)
+	require_Len(t, len(state.Tiers), 1)
+	require_Equal(t, state.Tiers["R1"], StreamTierState{Consumers: 1, MaxConsumers: JSDefaultMaxConsumersPerStream})
+}
+
+func TestJetStreamTieredLimitsMaxConsumersReplacesDefault(t *testing.T) {
+	conf := createConfFile(t, []byte(fmt.Sprintf(`
+		listen: 127.0.0.1:-1
+		jetstream: { store_dir: %q, limits: { default_max_consumers: 2 } }
+	`, t.TempDir())))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	// A standalone stream only has R1 consumers, so the R1 tier's limit replaces the default, also when it's higher.
+	gacc := s.GlobalAccount()
+	require_NoError(t, gacc.UpdateJetStreamLimits(map[string]JetStreamAccountLimits{
+		"R1": {MaxMemory: 8192, MaxStore: 9600, MaxStreams: -1, MaxConsumers: 3},
+	}))
+	mset, err := gacc.addStream(&StreamConfig{Name: "TIERED", Storage: FileStorage})
+	require_NoError(t, err)
+	defer mset.delete()
+	for i := range 3 {
+		_, err = mset.addConsumer(&ConsumerConfig{Durable: fmt.Sprintf("C%d", i), AckPolicy: AckExplicit})
+		require_NoError(t, err)
+	}
+	_, err = mset.addConsumer(&ConsumerConfig{Durable: "OVER", AckPolicy: AckExplicit})
+	require_Error(t, err, NewJSMaximumConsumersLimitError())
+
+	state := mset.infoState(false)
+	require_Equal(t, state.MaxConsumers, 3)
+	require_Len(t, len(state.Tiers), 1)
+	require_Equal(t, state.Tiers["R1"], StreamTierState{Consumers: 3, MaxConsumers: 3})
 }
 
 func TestJetStreamDefaultMaxConsumers(t *testing.T) {
@@ -7351,14 +7421,20 @@ func TestJetStreamDefaultMaxConsumersOnlyWithoutStreamOrAccountLimit(t *testing.
 			nc, js := jsClientConnect(t, s, nats.UserInfo("a", "pwd"))
 			defer nc.Close()
 
-			_, err := js.AddStream(&nats.StreamConfig{Name: "S", Subjects: []string{"S.>"}, MaxConsumers: test.streamMax})
-			require_NoError(t, err)
+			cfg := &StreamConfig{Name: "S", Subjects: []string{"S.>"}, Storage: FileStorage, MaxConsumers: test.streamMax}
+			require_Equal(t, addStream(t, nc, cfg).State.MaxConsumers, test.expected)
+			require_Equal(t, updateStream(t, nc, cfg).State.MaxConsumers, test.expected)
 			for i := range test.expected {
-				_, err = js.AddConsumer("S", &nats.ConsumerConfig{Durable: fmt.Sprintf("C%d", i), AckPolicy: nats.AckExplicitPolicy})
+				_, err := js.AddConsumer("S", &nats.ConsumerConfig{Durable: fmt.Sprintf("C%d", i), AckPolicy: nats.AckExplicitPolicy})
 				require_NoError(t, err)
 			}
-			_, err = js.AddConsumer("S", &nats.ConsumerConfig{Durable: "OVER", AckPolicy: nats.AckExplicitPolicy})
+			_, err := js.AddConsumer("S", &nats.ConsumerConfig{Durable: "OVER", AckPolicy: nats.AckExplicitPolicy})
 			require_Error(t, err, NewJSMaximumConsumersLimitError())
+			require_Equal(t, streamInfo(t, nc, "S").State.MaxConsumers, test.expected)
+
+			jsz, err := s.Jsz(&JSzOptions{Account: "A", Streams: true})
+			require_NoError(t, err)
+			require_Equal(t, jsz.AccountDetails[0].Streams[0].State.MaxConsumers, test.expected)
 		})
 	}
 }

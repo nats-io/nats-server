@@ -7967,9 +7967,15 @@ func TestConfigReloadJetStreamLimits(t *testing.T) {
 	require_Error(t, err)
 	require_Contains(t, err.Error(), "maximum consumers limit reached")
 
+	// Stream info reports the enforced limit, the config keeps what was set.
+	si := streamInfo(t, nc, "S")
+	require_Equal(t, si.State.MaxConsumers, 1)
+	require_Equal(t, si.Config.MaxConsumers, -1)
+
 	// Raising the limit must be picked up by a reload.
 	reloadUpdateConfig(t, s, conf, fmt.Sprintf(tmpl, storeDir, 2))
 	require_Equal(t, s.getOpts().JetStreamLimits.DefaultMaxConsumers, 2)
+	require_Equal(t, streamInfo(t, nc, "S").State.MaxConsumers, 2)
 
 	_, err = js.AddConsumer("S", &nats.ConsumerConfig{Durable: "C2", AckPolicy: nats.AckExplicitPolicy})
 	require_NoError(t, err)
@@ -7985,6 +7991,7 @@ func TestConfigReloadJetStreamLimits(t *testing.T) {
 	// Unset means the server default applies, -1 means unlimited.
 	reloadUpdateConfig(t, s, conf, fmt.Sprintf(tmpl, storeDir, -1))
 	require_Equal(t, s.getOpts().JetStreamLimits.DefaultMaxConsumers, -1)
+	require_Equal(t, streamInfo(t, nc, "S").State.MaxConsumers, -1)
 
 	_, err = js.AddConsumer("S", &nats.ConsumerConfig{Durable: "C3", AckPolicy: nats.AckExplicitPolicy})
 	require_NoError(t, err)

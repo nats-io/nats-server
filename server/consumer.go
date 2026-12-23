@@ -1183,20 +1183,8 @@ func (mset *stream) addConsumerWithAssignmentAndMode(config *ConsumerConfig, ona
 	// But if we're standalone, only enforce if we're not recovering, since the MaxConsumers could've
 	// been updated while we already had more consumers on disk.
 	if standalone && !isRecovering && !config.Direct && !config.Sourcing {
-		// Check for any limits, if the config for the consumer sets a limit we check against that
-		// but if not we use the value from account limits, if account limits is more restrictive
-		// than stream config we prefer the account limits to handle cases where account limits are
-		// updated during the lifecycle of the stream
-		maxc := cfg.MaxConsumers
-		if maxc <= 0 || (selectedLimits.MaxConsumers > 0 && selectedLimits.MaxConsumers < maxc) {
-			maxc = selectedLimits.MaxConsumers
-		}
-		// Only apply default limits if the user specified neither stream nor account limit.
-		// An unlimited (-1) stream or account limit counts as not set, since that is also
-		// the default for accounts, so the default can't be opted out of per stream or account.
-		if maxConsumers := srvLim.DefaultMaxConsumers; maxConsumers > 0 && maxc <= 0 {
-			maxc = maxConsumers
-		}
+		// A standalone stream only has R1 consumers, so an R1 tier's limit replaces the default like an account's own limit.
+		maxc := maxConsumersLimit(cfg.MaxConsumers, selectedLimits.MaxConsumers, srvLim.DefaultMaxConsumers)
 		if maxc > 0 && mset.numLimitableConsumers() >= maxc {
 			mset.mu.Unlock()
 			return nil, NewJSMaximumConsumersLimitError()

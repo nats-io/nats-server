@@ -1645,7 +1645,7 @@ func (s *Server) jsStreamCreateRequest(sub *subscription, c *client, _ *Account,
 	msetCfg := mset.config()
 	resp.StreamInfo = &StreamInfo{
 		Created:   mset.createdTime(),
-		State:     mset.state(),
+		State:     mset.infoState(false),
 		Config:    *setDynamicStreamMetadata(&msetCfg),
 		TimeStamp: time.Now().UTC(),
 		Mirror:    mset.mirrorInfo(),
@@ -1750,7 +1750,7 @@ func (s *Server) jsStreamUpdateRequest(sub *subscription, c *client, _ *Account,
 	msetCfg := mset.config()
 	resp.StreamInfo = &StreamInfo{
 		Created:   mset.createdTime(),
-		State:     mset.state(),
+		State:     mset.infoState(false),
 		Config:    *setDynamicStreamMetadata(&msetCfg),
 		Domain:    s.getOpts().JetStreamDomain,
 		Mirror:    mset.mirrorInfo(),
@@ -2008,7 +2008,7 @@ func (s *Server) jsStreamListRequest(sub *subscription, c *client, _ *Account, s
 		config := mset.config()
 		resp.Streams = append(resp.Streams, &StreamInfo{
 			Created:   mset.createdTime(),
-			State:     mset.state(),
+			State:     mset.infoState(false),
 			Config:    config,
 			Domain:    s.getOpts().JetStreamDomain,
 			Mirror:    mset.mirrorInfo(),
@@ -2194,7 +2194,7 @@ func (s *Server) jsStreamInfoRequest(sub *subscription, c *client, a *Account, s
 	config := js.targetStreamConfig(mset, mset.config())
 	resp.StreamInfo = &StreamInfo{
 		Created:    mset.createdTime(),
-		State:      mset.stateWithDetail(details),
+		State:      mset.infoState(details),
 		Config:     *setDynamicStreamMetadata(&config),
 		Domain:     s.getOpts().JetStreamDomain,
 		Cluster:    js.clusterInfo(mset.raftGroup()),
@@ -4687,7 +4687,7 @@ func (s *Server) processStreamRestore(ci *ClientInfo, acc *Account, cfg *StreamC
 				msetCfg := mset.config()
 				resp.StreamInfo = &StreamInfo{
 					Created:   mset.createdTime(),
-					State:     mset.state(),
+					State:     mset.infoState(false),
 					Config:    *setDynamicStreamMetadata(&msetCfg),
 					TimeStamp: time.Now().UTC(),
 				}
