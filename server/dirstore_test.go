@@ -1297,19 +1297,11 @@ func TestDirStoreMergeResilience(t *testing.T) {
 }
 
 func TestDirStoreClassicalAndPQRoundTrip(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		alg  nkeys.Alg
-	}{
-		{"ed25519", nkeys.AlgEd25519},
-		{"mldsa44", nkeys.AlgMLDSA44},
-		{"mldsa65", nkeys.AlgMLDSA65},
-		{"mldsa87", nkeys.AlgMLDSA87},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, tc.alg)
+	for _, alg := range nkeys.SignatureAlgorithms() {
+		t.Run(alg.String(), func(t *testing.T) {
+			opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, alg)
 			require_NoError(t, err)
-			accKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, tc.alg)
+			accKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, alg)
 			require_NoError(t, err)
 			accPub, err := accKP.PublicKey()
 			require_NoError(t, err)
@@ -1317,7 +1309,7 @@ func TestDirStoreClassicalAndPQRoundTrip(t *testing.T) {
 			require_NoError(t, err)
 
 			ac := jwt.NewAccountClaims(accPub)
-			ac.Name = "ACC-" + tc.name
+			ac.Name = "ACC-" + alg.String()
 			acJWT, err := ac.Encode(opKP)
 			require_NoError(t, err)
 

@@ -10104,7 +10104,10 @@ func TestJWTPQServerIdentityAndControlLine(t *testing.T) {
 }
 
 func TestJWTPQOperatorAndUserAuthMatrix(t *testing.T) {
-	for _, alg := range []nkeys.Alg{nkeys.AlgMLDSA44, nkeys.AlgMLDSA65, nkeys.AlgMLDSA87} {
+	for _, alg := range nkeys.SignatureAlgorithms() {
+		if !alg.IsPostQuantum() {
+			continue
+		}
 		t.Run(alg.String(), func(t *testing.T) {
 			opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, alg)
 			require_NoError(t, err)

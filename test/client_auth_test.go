@@ -174,18 +174,10 @@ func (l *captureProxiesReloadLogger) Noticef(format string, args ...any) {
 }
 
 func TestProxyKeyVerification(t *testing.T) {
-	for _, alg := range []struct {
-		name string
-		alg  nkeys.Alg
-	}{
-		{"ed25519", nkeys.AlgEd25519},
-		{"mldsa44", nkeys.AlgMLDSA44},
-		// Their signatures only fit the CONNECT with the larger max_connect_line default.
-		{"mldsa65", nkeys.AlgMLDSA65},
-		{"mldsa87", nkeys.AlgMLDSA87},
-	} {
-		t.Run(alg.name, func(t *testing.T) {
-			testProxyKeyVerification(t, alg.alg)
+	// The larger ML-DSA signatures only fit the CONNECT with the larger max_connect_line default.
+	for _, alg := range nkeys.SignatureAlgorithms() {
+		t.Run(alg.String(), func(t *testing.T) {
+			testProxyKeyVerification(t, alg)
 		})
 	}
 }
