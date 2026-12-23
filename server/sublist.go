@@ -1375,8 +1375,35 @@ func isValidSubject(subject string, checkRunes bool) bool {
 }
 
 // IsValidLiteralSubject returns true if a subject is valid and literal (no wildcards), false otherwise
+//
+// This is the literal case of isValidSubject in a single pass: a subject is
+// rejected for whitespace, for an empty token or for a single-character
+// wildcard token, which is what isValidSubject and isValidLiteralSubject
+// rejected between them. Walking the bytes once keeps it as cheap as the
+// single token check it replaces, where composing the two functions made it
+// scan the subject twice.
 func IsValidLiteralSubject(subject string) bool {
-	return isValidLiteralSubject(strings.SplitSeq(subject, tsep))
+	if subject == _EMPTY_ {
+		return false
+	}
+	start := 0
+	for i := 0; i <= len(subject); i++ {
+		if i == len(subject) || subject[i] == btsep {
+			switch length := i - start; {
+			case length == 0:
+				return false
+			case length == 1 && (subject[start] == pwc || subject[start] == fwc):
+				return false
+			}
+			start = i + 1
+			continue
+		}
+		switch subject[i] {
+		case ' ', '\t', '\n', '\r', '\f':
+			return false
+		}
+	}
+	return true
 }
 
 // isValidLiteralSubject returns true if the tokens are valid and literal (no wildcards), false otherwise
