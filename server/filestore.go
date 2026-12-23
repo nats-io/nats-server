@@ -4867,16 +4867,21 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 		seqStart = 0
 	}
 
-	// Resolve the matching subjects' conservative block bounds once. Block
-	// indexes can have gaps, and first-block tracking can lag after deletions.
+	onePerSubject := lastPerSubject || fs.cfg.MaxMsgsPer == 1
+	forwardScan := !onePerSubject && seqStart >= len(fs.blks)/2
+
+	// Resolve the matching subjects' conservative block bounds once when needed.
+	// Block indexes can have gaps, and first-block tracking can lag after deletions.
+	// Forward scans start at seqStart and don't need global psim bounds, which are
+	// expensive to compute on high-cardinality streams with multiple filters.
 	blkStart, blkEnd := 0, len(fs.blks)
 	start, stop := uint32(math.MaxUint32), uint32(0)
 	var matchedMsgs, matchedSubjects, pendingSubjects uint64
 	var lbm map[string]bool
-	if lastPerSubject || fs.cfg.MaxMsgsPer == 1 {
+	if onePerSubject {
 		lbm = make(map[string]bool)
 	}
-	if sl != nil {
+	if sl != nil && !forwardScan {
 		bi := fs.blks[seqStart].index
 		stree.IntersectGSL(fs.psim, sl, func(subj []byte, info *psi) bool {
 			matchedMsgs += info.total
@@ -4920,7 +4925,7 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 	// allows us to only need to load at most one block now.
 	// For the last block, we need to track the subjects that we know are in that block, and track seen
 	// while in the block itself, but complexity there worth it.
-	if lastPerSubject || fs.cfg.MaxMsgsPer == 1 {
+	if onePerSubject {
 		// If we are here we need to scan. We are going to scan the PSIM looking for lblks that are >= seqStart.
 		// This will build up a list of all subjects from the selected block onward.
 		mb := fs.blks[seqStart]
@@ -5008,7 +5013,7 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 	}
 
 	// If we would need to scan more from the beginning, revert back to calculating directly here.
-	if seqStart >= (len(fs.blks) / 2) {
+	if forwardScan {
 		for i := max(seqStart, blkStart); i < blkEnd; i++ {
 			var shouldExpire bool
 			mb := fs.blks[i]

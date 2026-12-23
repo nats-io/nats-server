@@ -11164,6 +11164,74 @@ func TestFileStoreNumPendingMulti(t *testing.T) {
 	require_Equal(t, total, checkTotal)
 }
 
+func BenchmarkFileStoreNumPendingMultiForwardScan(b *testing.B) {
+	const (
+		numIDs    = 2500
+		blockSize = 8 * 1024
+	)
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: b.TempDir(), BlockSize: blockSize},
+		StreamConfig{Name: "EVENTS", Subjects: []string{"ev.>"}, Storage: FileStorage},
+	)
+	require_NoError(b, err)
+	defer fs.Stop()
+
+	msg := bytes.Repeat([]byte("X"), 256)
+	subjects := make([]string, 0, numIDs*4)
+	for i := 0; i < numIDs; i++ {
+		id := fmt.Sprintf("id%05d", i)
+		base := fmt.Sprintf("ev.a.b.c.d.%s", id)
+		subjects = append(subjects,
+			base+".main",
+			base+".step.a.b.c",
+			base+".step.d.e.f",
+			base+".other.x.y.z",
+		)
+	}
+	for _, subj := range subjects {
+		_, _, err = fs.StoreMsg(subj, nil, msg, 0)
+		require_NoError(b, err)
+	}
+
+	filters := make([]*gsl.SimpleSublist, numIDs)
+	for i := 0; i < numIDs; i++ {
+		id := fmt.Sprintf("%05d", i)
+		sl := gsl.NewSublist[struct{}]()
+		sl.Insert("ev.*.*.*.*.id"+id+".main", struct{}{})
+		sl.Insert("ev.*.*.*.*.id"+id+".step.*.*.*", struct{}{})
+		filters[i] = sl
+	}
+
+	// Start near the tail of the stream so NumPendingMulti takes the forward block scan path.
+	const startSeq = uint64(numIDs*4 - 3)
+	fs.mu.RLock()
+	seqStart, _ := fs.selectMsgBlockWithIndex(startSeq)
+	numBlocks := len(fs.blks)
+	fs.mu.RUnlock()
+	require_Equal(b, seqStart, numBlocks-1)
+	require_True(b, seqStart >= numBlocks/2)
+
+	// Check the expected pending counts once before timing.
+	for i, sl := range filters {
+		total, _, err := fs.NumPendingMulti(startSeq, sl, false)
+		require_NoError(b, err)
+		var expected uint64
+		if i == numIDs-1 {
+			expected = 3
+		}
+		require_Equal(b, total, expected)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		for _, sl := range filters {
+			_, _, err := fs.NumPendingMulti(startSeq, sl, false)
+			require_NoError(b, err)
+		}
+	}
+}
+
 func TestFileStoreMessageTTL(t *testing.T) {
 	fs, err := newFileStore(
 		FileStoreConfig{StoreDir: t.TempDir()},
