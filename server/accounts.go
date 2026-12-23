@@ -5102,14 +5102,13 @@ func removeCb(s *Server, pubKey string) {
 }
 
 func (dr *DirAccResolver) Start(s *Server) error {
-	opKeys, err := getOperatorKeys(s)
-	if err != nil {
+	if _, err := getOperatorKeys(s); err != nil {
 		return err
 	}
 	dr.Lock()
 	defer dr.Unlock()
 	dr.Server = s
-	dr.operator = opKeys
+	dr.operatorKey = s.resolveOperatorKeyIgnoringExpiry
 	dr.DirJWTStore.verify = s.verifyAccountClaimsForStore
 	dr.DirJWTStore.verifyDelete = s.verifyDeleteClaimForStore
 	dr.DirJWTStore.changed = func(pubKey string) {
@@ -5464,14 +5463,13 @@ func NewCacheDirAccResolver(path string, limit int64, ttl time.Duration, opts ..
 }
 
 func (dr *CacheDirAccResolver) Start(s *Server) error {
-	opKeys, err := getOperatorKeys(s)
-	if err != nil {
+	if _, err := getOperatorKeys(s); err != nil {
 		return err
 	}
 	dr.Lock()
 	defer dr.Unlock()
 	dr.Server = s
-	dr.operator = opKeys
+	dr.operatorKey = s.resolveOperatorKeyIgnoringExpiry
 	dr.DirJWTStore.verify = s.verifyAccountClaimsForStore
 	dr.DirJWTStore.verifyDelete = s.verifyDeleteClaimForStore
 	dr.DirJWTStore.changed = func(pubKey string) {

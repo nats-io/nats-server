@@ -9541,6 +9541,58 @@ func TestJWTAccountNATSResolverSyncKeepsDeletedAccount(t *testing.T) {
 	}
 }
 
+func TestJWTAccountNATSResolverPreloadCorruptTombstone(t *testing.T) {
+	for _, alg := range nkeys.SignatureAlgorithms() {
+		t.Run(alg.String(), func(t *testing.T) {
+			opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, alg)
+			require_NoError(t, err)
+			opPub, err := opKP.PublicKey()
+			require_NoError(t, err)
+			account := func() (string, string) {
+				accKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, alg)
+				require_NoError(t, err)
+				accPub, err := accKP.PublicKey()
+				require_NoError(t, err)
+				accID, err := accKP.ID()
+				require_NoError(t, err)
+				accJWT, err := jwt.NewAccountClaims(accPub).Encode(opKP)
+				require_NoError(t, err)
+				return accID, accJWT
+			}
+			sysID, sysJWT := account()
+			accID, accJWT := account()
+			op := jwt.NewOperatorClaims(opPub)
+			op.SystemAccount = sysID
+			opJWT, err := op.Encode(opKP)
+			require_NoError(t, err)
+			del := jwt.NewGenericClaims(opPub)
+			del.Data["accounts"] = []string{accID}
+			delJWT, err := del.Encode(opKP)
+			require_NoError(t, err)
+
+			// The tombstone still decodes, but to a delete from before the JWT was issued.
+			dir := t.TempDir()
+			tombPath := filepath.Join(dir, accID+fileExtension+deletedSuffix)
+			require_NoError(t, os.WriteFile(tombPath, []byte(corruptIssuedAt(t, delJWT, 1)), defaultFilePerms))
+			opts, err := ProcessConfigFile(createConfFile(t, fmt.Appendf(nil, `
+				listen: 127.0.0.1:-1
+				operator: %s
+				system_account: %s
+				resolver: { type: full, dir: '%s', allow_delete: true }
+				resolver_preload: { %s: %q, %s: %q }
+			`, opJWT, sysID, dir, sysID, sysJWT, accID, accJWT)))
+			require_NoError(t, err)
+
+			// The server starts so that peers can repair the tombstone, but the account stays deleted.
+			s, err := NewServer(opts)
+			require_NoError(t, err)
+			defer s.Shutdown()
+			_, err = os.Stat(filepath.Join(dir, accID+fileExtension))
+			require_True(t, os.IsNotExist(err))
+		})
+	}
+}
+
 // runFullResolverCluster runs a server with a full resolver for each directory.
 // It also returns their config files, to restart one.
 func runFullResolverCluster(t *testing.T, syspub, resolverOpts string, dirs ...string) ([]*Server, []string) {

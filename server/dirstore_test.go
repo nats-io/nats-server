@@ -1236,6 +1236,133 @@ func TestDirStoreMergeKeepsDeleted(t *testing.T) {
 	require_True(t, os.IsNotExist(err))
 }
 
+// corruptIssuedAt changes when a JWT was issued but keeps its signature, so it still decodes.
+func corruptIssuedAt(t *testing.T, theJWT string, issuedAt int64) string {
+	t.Helper()
+	parts := strings.Split(theJWT, ".")
+	require_Len(t, len(parts), 3)
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	require_NoError(t, err)
+	var claims map[string]any
+	require_NoError(t, json.Unmarshal(payload, &claims))
+	claims["iat"] = issuedAt
+	payload, err = json.Marshal(claims)
+	require_NoError(t, err)
+	parts[1] = base64.RawURLEncoding.EncodeToString(payload)
+	return strings.Join(parts, ".")
+}
+
+func TestDirStoreCacheIgnoresCorruptTombstone(t *testing.T) {
+	_, accPub := createKey(t)
+	accJwt := encodeClaim(t, jwt.NewAccountClaims(accPub), accPub)
+	for _, cache := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cache=%v", cache), func(t *testing.T) {
+			dir := t.TempDir()
+			tombPath := filepath.Join(dir, accPub+fileExtension+deletedSuffix)
+			require_NoError(t, os.WriteFile(tombPath, []byte("corrupt"), defaultFilePerms))
+			store, err := NewExpiringDirJWTStore(dir, false, false, HardDelete, 0, 10, cache, 0, nil)
+			require_NoError(t, err)
+			defer store.Close()
+
+			// Only a full resolver can get the delete from a peer.
+			err = store.saveIfNewer(accPub, accJwt)
+			if !cache {
+				require_Error(t, err, errCorruptTombstone)
+				return
+			}
+			require_NoError(t, err)
+			theJWT, err := store.LoadAcc(accPub)
+			require_NoError(t, err)
+			require_Equal(t, theJWT, accJwt)
+		})
+	}
+}
+
+func TestDirStoreCorruptClaimsNotTrusted(t *testing.T) {
+	for _, alg := range nkeys.SignatureAlgorithms() {
+		t.Run(alg.String(), func(t *testing.T) {
+			opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, alg)
+			require_NoError(t, err)
+			opPub, err := opKP.PublicKey()
+			require_NoError(t, err)
+			opID, err := opKP.ID()
+			require_NoError(t, err)
+			accKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, alg)
+			require_NoError(t, err)
+			accPub, err := accKP.PublicKey()
+			require_NoError(t, err)
+			accID, err := accKP.ID()
+			require_NoError(t, err)
+
+			dir := t.TempDir()
+			store, err := NewExpiringDirJWTStore(dir, false, true, RenameDeleted, 0, 0, true, 0, nil)
+			require_NoError(t, err)
+			defer store.Close()
+			store.operatorKey = func(issuer string) (string, bool) { return opPub, issuer == opID }
+			path := filepath.Join(dir, accID+fileExtension)
+
+			now := time.Now().Unix()
+			accJWT, err := jwt.NewAccountClaims(accPub).Encode(opKP)
+			require_NoError(t, err)
+			del := jwt.NewGenericClaims(opPub)
+			del.Data["accounts"] = []string{accID}
+			delJWT, err := del.Encode(opKP)
+			require_NoError(t, err)
+
+			// A corrupt JWT doesn't count as re-issued, the delete removes it.
+			later := corruptIssuedAt(t, accJWT, now+1000)
+			require_NoError(t, os.WriteFile(path, []byte(later), defaultFilePerms))
+			require_NoError(t, store.deleteWithProof(accID, now+10, nil, delJWT))
+			_, err = os.Stat(path)
+			require_True(t, os.IsNotExist(err))
+
+			for _, corrupt := range []string{
+				corruptIssuedAt(t, delJWT, 0),
+				corruptIssuedAt(t, delJWT, now+1000),
+				delJWT[:len(delJWT)/2],
+				_EMPTY_,
+			} {
+				// A corrupt tombstone doesn't bring back the account.
+				require_NoError(t, os.WriteFile(path+deletedSuffix, []byte(corrupt), defaultFilePerms))
+				require_Error(t, store.SaveAcc(accID, accJWT), errCorruptTombstone)
+				require_Error(t, store.saveIfNewer(accID, accJWT), errCorruptTombstone)
+				require_Error(t, store.saveUpdate(accID, accJWT), errCorruptTombstone)
+
+				// The actual delete always replaces it, also if it looks newer.
+				require_NoError(t, store.deleteWithProof(accID, now, nil, delJWT))
+				tomb, err := os.ReadFile(path + deletedSuffix)
+				require_NoError(t, err)
+				require_Equal(t, string(tomb), delJWT)
+			}
+
+			// Older versions renamed the deleted JWT itself, which is still a valid tombstone.
+			require_NoError(t, os.WriteFile(path+deletedSuffix, []byte(accJWT), defaultFilePerms))
+			err = store.SaveAcc(accID, accJWT)
+			require_Error(t, err)
+			require_Contains(t, err.Error(), "must be re-issued")
+
+			// With an intact JWT on disk the account was re-issued, so a corrupt tombstone doesn't block updates.
+			require_NoError(t, os.WriteFile(path, []byte(accJWT), defaultFilePerms))
+			require_NoError(t, os.WriteFile(path+deletedSuffix, []byte("corrupt"), defaultFilePerms))
+			account := jwt.NewAccountClaims(accPub)
+			account.Name = "updated"
+			update, err := account.Encode(opKP)
+			require_NoError(t, err)
+			require_NoError(t, store.saveUpdate(accID, update))
+			require_Error(t, store.SaveAcc(accID, corruptIssuedAt(t, accJWT, now-1000)), errCorruptTombstone)
+
+			// But it does if that JWT is also corrupt.
+			require_NoError(t, os.WriteFile(path, []byte(corruptIssuedAt(t, accJWT, 1)), defaultFilePerms))
+			require_Error(t, store.saveUpdate(accID, update), errCorruptTombstone)
+
+			// A JWT isn't corrupt if its operator was rotated out.
+			noKey := func(string) (string, bool) { return _EMPTY_, false }
+			require_False(t, isCorruptJWT(accJWT, noKey))
+			require_False(t, isCorruptTombstone(delJWT, noKey))
+		})
+	}
+}
+
 func TestDirStoreUnreadableFiles(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("Relies on /proc to get a disk error")

@@ -1692,6 +1692,9 @@ func (s *Server) configureResolverWithReload(isReload bool) error {
 				if dar.DirJWTStore.verifyDelete == nil {
 					dar.DirJWTStore.verifyDelete = s.verifyDeleteClaimForStore
 				}
+				if dar.DirJWTStore.operatorKey == nil {
+					dar.DirJWTStore.operatorKey = s.resolveOperatorKeyIgnoringExpiry
+				}
 				dar.Unlock()
 			case *CacheDirAccResolver:
 				dar.Lock()
@@ -1700,6 +1703,9 @@ func (s *Server) configureResolverWithReload(isReload bool) error {
 				}
 				if dar.DirJWTStore.verifyDelete == nil {
 					dar.DirJWTStore.verifyDelete = s.verifyDeleteClaimForStore
+				}
+				if dar.DirJWTStore.operatorKey == nil {
+					dar.DirJWTStore.operatorKey = s.resolveOperatorKeyIgnoringExpiry
 				}
 				dar.Unlock()
 			}
@@ -1761,7 +1767,7 @@ func (s *Server) configureResolverWithReload(isReload bool) error {
 			}
 			for _, e := range entries {
 				if err := ar.Store(e.key, e.jwt); err != nil {
-					if errors.Is(err, errJWTReissued) {
+					if errors.Is(err, errJWTReissued) || errors.Is(err, errCorruptTombstone) {
 						s.Warnf("Skipping preloaded account [%s]: %v", e.origKey, err)
 						continue
 					}

@@ -49,6 +49,9 @@ var errJWTReissued = errors.New("jwt was re-issued after the delete")
 // Returned for a claims update with a JWT that was issued before the stored one.
 var errJWTOlderThanStored = errors.New("jwt is older than the stored jwt, it must be re-issued")
 
+// Returned if a tombstone can't be parsed or its signature doesn't match.
+var errCorruptTombstone = errors.New("jwt tombstone is corrupt")
+
 // Limits disk IO of JWT stores, their writes are already serialized by the store lock.
 var dirStoreDios = newDiskIOSemaphore(minConcurrentIOs)
 
@@ -99,7 +102,7 @@ type DirJWTStore struct {
 	shard        bool
 	readonly     bool
 	deleteType   deleteType
-	operator     map[string]string
+	operatorKey  jwt.KeyResolver
 	expiration   *expirationTracker
 	changed      JWTChanged
 	deleted      JWTChanged
@@ -607,10 +610,14 @@ func (store *DirJWTStore) deleteWithProof(publicKey string, deletedAt int64, del
 	if name == _EMPTY_ {
 		return fmt.Errorf("invalid public key")
 	}
-	live, err := readUnverified(name)
-	if err != nil {
+	data, err := readStoreFile(name)
+	if err != nil && !os.IsNotExist(err) {
 		return err
-	} else if live != nil {
+	}
+	exists := err == nil
+	// A corrupt JWT can't count as re-issued, and the delete removes it.
+	if exists && !isCorruptJWT(string(data), store.operatorKey) {
+		live := decodeUnverified(string(data))
 		// Ignore the delete if the JWT was re-issued after it.
 		if live.IssuedAt > deletedAt {
 			return errJWTReissued
@@ -624,7 +631,7 @@ func (store *DirJWTStore) deleteWithProof(publicKey string, deletedAt int64, del
 			return err
 		}
 		var tomb *jwt.AccountClaims
-		if err == nil {
+		if err == nil && !isCorruptTombstone(string(existingTombBytes), store.operatorKey) {
 			tomb = decodeUnverified(string(existingTombBytes))
 		}
 		// Keep the latest delete (or upgrade an existing same-timestamp tombstone with a signed proof),
@@ -656,7 +663,7 @@ func (store *DirJWTStore) deleteWithProof(publicKey string, deletedAt int64, del
 			}
 		}
 	}
-	if live == nil {
+	if !exists {
 		return nil
 	}
 	if err := os.Remove(name); err != nil && !os.IsNotExist(err) {
@@ -669,16 +676,29 @@ func (store *DirJWTStore) deleteWithProof(publicKey string, deletedAt int64, del
 	return nil
 }
 
-// readUnverified reads the account claims of a JWT or tombstone, without verifying a signature.
-// It returns nil if the file doesn't exist, and empty claims if it can't be decoded.
-func readUnverified(path string) (*jwt.AccountClaims, error) {
-	data, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		return nil, nil
-	} else if err != nil {
-		return nil, err
+// isCorruptJWT returns whether the JWT can't be parsed or its signature doesn't match.
+// It doesn't check trust, a JWT from an operator that's no longer trusted is still intact.
+func isCorruptJWT(theJWT string, operatorKey jwt.KeyResolver) bool {
+	token, err := jwt.ParseGenericUnverified(theJWT)
+	if err != nil {
+		return true
 	}
-	return decodeUnverified(string(data)), nil
+	_, err = token.Verify(nil)
+	if errors.Is(err, jwt.ErrIssuerKeyRequired) && operatorKey != nil {
+		// A post-quantum JWT only has its issuer's ID, not the key.
+		_, err = token.Verify(operatorKey)
+	}
+	// Without the key it can't be checked, but its operator isn't trusted, so the account doesn't load.
+	// Don't count it as corrupt, or removing an operator key would do that to every JWT it signed.
+	return err != nil && !errors.Is(err, jwt.ErrIssuerKeyRequired)
+}
+
+// isCorruptTombstone is like isCorruptJWT, but also accepts a tombstone without a signature.
+func isCorruptTombstone(tombstone string, operatorKey jwt.KeyResolver) bool {
+	if strings.HasSuffix(tombstone, ".") {
+		return decodeUnverified(tombstone).Subject == _EMPTY_
+	}
+	return isCorruptJWT(tombstone, operatorKey)
 }
 
 // decodeUnverified decodes account claims without verifying the signature.
@@ -821,8 +841,9 @@ func (store *DirJWTStore) saveUnlessOlder(publicKey string, theJWT string, updat
 			return err
 		}
 		newJWT := newUT.UnverifiedClaims().Claims()
-		if existingUT, err := jwt.ParseGenericUnverified(string(existing)); err == nil {
-			existingJWT := existingUT.UnverifiedClaims().Claims()
+		// A corrupt JWT on disk is always replaced, its claims can't be compared.
+		if !isCorruptJWT(string(existing), store.operatorKey) {
+			existingJWT := decodeUnverified(string(existing))
 			if newJWT.Subject != publicKey {
 				store.Unlock()
 				return fmt.Errorf("jwt subject nkey and provided nkey do not match")
@@ -882,12 +903,27 @@ func (store *DirJWTStore) saveUnlessOlder(publicKey string, theJWT string, updat
 
 // isDeleted returns whether the tombstone next to path covers a JWT issued at issuedAt.
 // A tombstone covers JWTs issued at or before the delete.
+// A corrupt tombstone returns an error, unless the account is known to be re-issued after the delete.
 func (store *DirJWTStore) isDeleted(path string, issuedAt int64) (bool, error) {
-	tomb, err := readUnverified(path + deletedSuffix)
-	if err != nil || tomb == nil {
+	tomb, err := readStoreFile(path + deletedSuffix)
+	if os.IsNotExist(err) {
+		return false, nil
+	} else if err != nil {
 		return false, err
 	}
-	return issuedAt <= tomb.IssuedAt, nil
+	if isCorruptTombstone(string(tomb), store.operatorKey) {
+		// An intact JWT next to it was issued after the delete, so one that isn't older was too.
+		live, err := readStoreFile(path)
+		if err == nil && !isCorruptJWT(string(live), store.operatorKey) && issuedAt >= decodeUnverified(string(live)).IssuedAt {
+			return false, nil
+		}
+		// A cache doesn't sync, so peers can't repair it. It also doesn't record its own deletes.
+		if store.deleteType == HardDelete && store.expiration != nil && store.expiration.evictOnLimit {
+			return false, nil
+		}
+		return false, errCorruptTombstone
+	}
+	return issuedAt <= decodeUnverified(string(tomb)).IssuedAt, nil
 }
 
 func xorAssign(lVal *[sha256.Size]byte, rVal [sha256.Size]byte) {
