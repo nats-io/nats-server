@@ -3778,9 +3778,20 @@ func TestOperatorModeUserRevocation(t *testing.T) {
 	// send the update request
 	updateAccount(t, sysNC, accJwt)
 
+	// The error is reported before the connection is closed.
+	checkDisconnected := func(nc *nats.Conn) {
+		t.Helper()
+		checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+			if nc.IsConnected() {
+				return errors.New("still connected")
+			}
+			return nil
+		})
+	}
+
 	// wait for the user to be disconnected with the error we expect
 	fwg.Wait()
-	require_Equal(t, nc.IsConnected(), false)
+	checkDisconnected(nc)
 
 	// update the account to remove any revocations
 	accClaim.Revocations = make(map[string]int64)
@@ -3798,8 +3809,8 @@ func TestOperatorModeUserRevocation(t *testing.T) {
 	updateAccount(t, sysNC, accJwt)
 
 	swg.Wait()
-	require_Equal(t, ncA.IsConnected(), false)
-	require_Equal(t, ncB.IsConnected(), false)
+	checkDisconnected(ncA)
+	checkDisconnected(ncB)
 }
 
 func updateAccount(t *testing.T, sys *nats.Conn, jwtToken string) {
