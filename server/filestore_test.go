@@ -2970,6 +2970,23 @@ func TestFileStoreConsumerEncodeDecodeRedelivered(t *testing.T) {
 	}
 }
 
+func TestFileStoreConsumerEncodeDecodeRedeliveredAtAckFloor(t *testing.T) {
+	state := &ConsumerState{}
+
+	state.Delivered.Consumer = 3
+	state.Delivered.Stream = 3
+	state.AckFloor.Consumer = 2
+	state.AckFloor.Stream = 2
+
+	// Redelivered entries below, at and above the ack floor.
+	state.Redelivered = map[uint64]uint64{1: 1, 2: 1, 3: 2}
+	buf := encodeConsumerState(state)
+
+	rstate, err := decodeConsumerState(buf)
+	require_NoError(t, err)
+	require_True(t, reflect.DeepEqual(state, rstate))
+}
+
 func TestFileStoreConsumerEncodeDecodePendingBelowStreamAckFloor(t *testing.T) {
 	state := &ConsumerState{}
 

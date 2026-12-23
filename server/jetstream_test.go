@@ -22065,6 +22065,166 @@ func TestJetStreamInterestMaxDeliveryReached(t *testing.T) {
 	}
 }
 
+func TestJetStreamInterestCheckKeepsMaxDeliveredMessage(t *testing.T) {
+	for _, st := range []nats.StorageType{nats.FileStorage, nats.MemoryStorage} {
+		t.Run(st.String(), func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+
+			nc, js := jsClientConnect(t, s)
+			defer nc.Close()
+
+			_, err := js.AddStream(&nats.StreamConfig{
+				Name:      "TEST",
+				Subjects:  []string{"foo"},
+				Storage:   st,
+				Retention: nats.InterestPolicy,
+			})
+			require_NoError(t, err)
+
+			sub, err := js.PullSubscribe("foo", "consumer", nats.AckWait(time.Second), nats.MaxDeliver(1))
+			require_NoError(t, err)
+			adv, err := nc.SubscribeSync(JSAdvisoryConsumerMaxDeliveryExceedPre + ".TEST.consumer")
+			require_NoError(t, err)
+			require_NoError(t, nc.Flush())
+			for range 2 {
+				_, err = js.Publish("foo", nil)
+				require_NoError(t, err)
+			}
+
+			// Message 1 is not acked, and reaches max deliveries when its ack wait ends.
+			fetchMsgs(t, sub, 1, 5*time.Second)
+			_, err = adv.NextMsg(10 * time.Second)
+			require_NoError(t, err)
+			// Acking message 2 after that moves the ack floor past message 1.
+			msgs := fetchMsgs(t, sub, 1, 5*time.Second)
+			meta, err := msgs[0].Metadata()
+			require_NoError(t, err)
+			require_Equal(t, meta.Sequence.Stream, 2)
+			require_NoError(t, msgs[0].AckSync())
+
+			mset, err := s.GlobalAccount().lookupStream("TEST")
+			require_NoError(t, err)
+			o := mset.lookupConsumer("consumer")
+			require_NotNil(t, o)
+			mset.checkInterestState()
+			_, err = mset.store.LoadMsg(1, nil)
+			require_NoError(t, err)
+			o.mu.RLock()
+			chkflr := o.chkflr
+			o.mu.RUnlock()
+			require_Equal(t, chkflr, 1)
+		})
+	}
+}
+
+func TestJetStreamWorkQueueCheckAdvancesPastMaxDeliveredMessage(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:      "TEST",
+		Subjects:  []string{"foo"},
+		Retention: nats.WorkQueuePolicy,
+	})
+	require_NoError(t, err)
+
+	sub, err := js.PullSubscribe("foo", "consumer", nats.AckWait(time.Second), nats.MaxDeliver(1))
+	require_NoError(t, err)
+	adv, err := nc.SubscribeSync(JSAdvisoryConsumerMaxDeliveryExceedPre + ".TEST.consumer")
+	require_NoError(t, err)
+	require_NoError(t, nc.Flush())
+	for range 2 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+
+	// Message 1 is not acked, and reaches max deliveries when its ack wait ends.
+	fetchMsgs(t, sub, 1, 5*time.Second)
+	_, err = adv.NextMsg(10 * time.Second)
+	require_NoError(t, err)
+	// Acking message 2 after that moves the ack floor past message 1.
+	msgs := fetchMsgs(t, sub, 1, 5*time.Second)
+	meta, err := msgs[0].Metadata()
+	require_NoError(t, err)
+	require_Equal(t, meta.Sequence.Stream, 2)
+	require_NoError(t, msgs[0].AckSync())
+
+	mset, err := s.GlobalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	o := mset.lookupConsumer("consumer")
+	require_NotNil(t, o)
+	// A work queue doesn't compact from its "head", so the check floor moves past message 1,
+	// which stays in the stream, instead of walking from it again on each check.
+	mset.checkInterestState()
+	_, err = mset.store.LoadMsg(1, nil)
+	require_NoError(t, err)
+	o.mu.RLock()
+	chkflr := o.chkflr
+	o.mu.RUnlock()
+	require_Equal(t, chkflr, 3)
+}
+
+func TestJetStreamInterestCheckKeepsMaxDeliveredMessageAtAckFloorAfterRestart(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:      "TEST",
+		Subjects:  []string{"foo"},
+		Storage:   nats.FileStorage,
+		Retention: nats.InterestPolicy,
+	})
+	require_NoError(t, err)
+
+	sub, err := js.PullSubscribe("foo", "consumer", nats.AckWait(time.Minute), nats.MaxDeliver(1))
+	require_NoError(t, err)
+	for range 2 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	msgs := fetchMsgs(t, sub, 2, 5*time.Second)
+
+	mset, err := s.GlobalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	o := mset.lookupConsumer("consumer")
+	require_NotNil(t, o)
+
+	// Message 2 reaches max deliveries and is kept, and acking message 1 moves the ack floor to it.
+	o.mu.Lock()
+	maxed := o.hasMaxDeliveries(2)
+	o.mu.Unlock()
+	require_True(t, maxed)
+	require_NoError(t, msgs[0].AckSync())
+
+	// After a restart the consumer's state is read back from its store.
+	sd := s.JetStreamConfig().StoreDir
+	nc.Close()
+	s.Shutdown()
+	s = RunJetStreamServerOnPort(-1, sd)
+	defer s.Shutdown()
+
+	mset, err = s.GlobalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	o = mset.lookupConsumer("consumer")
+	require_NotNil(t, o)
+	state, err := o.store.State()
+	require_NoError(t, err)
+	require_Equal(t, state.AckFloor.Stream, 2)
+	_, ok := state.Redelivered[2]
+	require_True(t, ok)
+
+	mset.checkInterestState()
+	_, err = mset.store.LoadMsg(2, nil)
+	require_NoError(t, err)
+}
+
 // https://github.com/nats-io/nats-server/issues/7817
 func TestJetStreamWQMaxDeliveryReached(t *testing.T) {
 	c := createJetStreamClusterExplicit(t, "R3S", 3)

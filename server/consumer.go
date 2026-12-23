@@ -7401,6 +7401,7 @@ func (o *consumer) checkStateForInterestStream(ss *StreamState) error {
 	// See if we need to process this update if our parent stream is not a limits policy stream.
 	mset := o.mset
 	shouldProcessState := mset != nil && o.retention != LimitsPolicy
+	interestRetention := o.retention == InterestPolicy
 	if o.closed || !shouldProcessState || o.store == nil || ss == nil {
 		o.mu.RUnlock()
 		return nil
@@ -7471,6 +7472,13 @@ func (o *consumer) checkStateForInterestStream(ss *StreamState) error {
 				// Overwrite retry floor (only the first time) to allow us to check next time if the removal was successful.
 				if didRemove && retryAsflr == 0 {
 					retryAsflr = seq
+				}
+				// A message that reached max deliveries is kept (see needAck), so don't move the check
+				// floor past it. Only interest retention removes it from the "head" of the stream.
+				if interestRetention && retryAsflr == 0 {
+					if _, ok := state.Redelivered[seq]; ok {
+						retryAsflr = seq
+					}
 				}
 			} else if seq <= dflr {
 				// Store the first entry above our ack floor, so we don't need to look it up again on retryAsflr=0.
