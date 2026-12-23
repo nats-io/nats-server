@@ -4156,7 +4156,7 @@ retry:
 			store = ms
 		}
 
-		cfg := &RaftConfig{Name: rgName, Store: storeDir, Log: store, Track: true, Managed: true, Recovering: recovering, ScaleUp: rgScaleUp}
+		cfg := &RaftConfig{Name: rgName, Store: storeDir, Log: store, Managed: true, Recovering: recovering, ScaleUp: rgScaleUp}
 
 		if _, err := readPeerState(s.diskIOSemaphore(), storeDir); err != nil {
 			s.bootstrapRaftNode(cfg, rgPeers, true)
@@ -4671,6 +4671,24 @@ func (js *jetStream) monitorStream(mset *stream, sa *streamAssignment, sendSnaps
 		batch.clearBatchState()
 	}()
 
+	// Retry snapshot catchup once resource limits allow it again.
+	const snapshotRetryInterval = time.Second
+	var snapshotRetry *time.Timer
+	var snapshotRetryC <-chan time.Time
+	scheduleSnapshotRetry := func() {
+		if snapshotRetry == nil {
+			snapshotRetry = time.NewTimer(snapshotRetryInterval)
+		} else {
+			snapshotRetry.Reset(snapshotRetryInterval)
+		}
+		snapshotRetryC = snapshotRetry.C
+	}
+	defer func() {
+		if snapshotRetry != nil {
+			snapshotRetry.Stop()
+		}
+	}()
+
 	// applyQueued applies committed entries. It returns false if the monitor must exit.
 	applyQueued := func() bool {
 		var ne, nb uint64
@@ -4771,6 +4789,23 @@ func (js *jetStream) monitorStream(mset *stream, sa *streamAssignment, sendSnaps
 					}
 					// Not reset, the entry is skipped, so the log can still drain without it being applied.
 					n.Processed(index, 0)
+				} else if err == NewJSInsufficientResourcesError() {
+					// Snapshot catchup could not proceed due to resource limits. Pause applies
+					// and retry once the server is no longer over its limit.
+					if perr := n.PauseApply(); perr != nil {
+						// The only reason PauseApply can fail is due to errAlreadyLeader.
+						_ = n.StepDown()
+						if perr = n.PauseApply(); perr != nil {
+							s.Errorf("Error pausing applies for stream '%s > %s': %v", accName, sa.Config.Name, perr)
+							mset.setWriteErr(perr)
+							aq.recycle(&ces)
+							return false
+						}
+					}
+					scheduleSnapshotRetry()
+					aq.drain()
+					aq.recycle(&ces)
+					return true
 				} else if isOutOfSpaceErr(err) {
 					// If applicable this will tear all of this down, but don't assume so and return.
 					s.handleOutOfSpace(mset)
@@ -4933,6 +4968,28 @@ func (js *jetStream) monitorStream(mset *stream, sa *streamAssignment, sendSnaps
 			mset.mu.Unlock()
 			// Stop direct monitoring.
 			stopDirectMonitoring()
+
+		case <-snapshotRetryC:
+			snapshotRetryC = nil
+			if mset == nil || n == nil {
+				continue
+			}
+			if n.IsDeleted() {
+				return
+			}
+			mset.mu.RLock()
+			st := mset.cfg.Storage
+			mset.mu.RUnlock()
+			if js.limitsExceeded(st) {
+				scheduleSnapshotRetry()
+				continue
+			}
+			if !n.DrainAndReplaySnapshot() {
+				if n.IsDeleted() {
+					return
+				}
+				scheduleSnapshotRetry()
+			}
 
 		case <-t.C:
 			// Start forcing snapshots if they failed previously.
