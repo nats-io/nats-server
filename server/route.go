@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -94,6 +95,8 @@ type route struct {
 	// the creation of the next after receiving a PONG, ensuring
 	// that authentication did not fail.
 	startNewRoute *routeInfo
+	// Set on the first PONG, which the peer only sends once it accepted the route.
+	accepted bool
 }
 
 // This contains the information required to create a new route.
@@ -1129,11 +1132,11 @@ func (s *Server) processImplicitRoute(info *Info, routeNoPool bool) {
 	}
 }
 
-// hasThisRouteConfigured returns true if info.Host:info.Port is present
-// in the server's opts.Routes, false otherwise.
+// hasThisRouteConfigured returns true if info.Host:info.Port is one of the
+// server's configured route addresses, false otherwise.
 // Server lock is assumed to be held by caller.
 func (s *Server) hasThisRouteConfigured(info *Info) bool {
-	routes := s.getOpts().Routes
+	routes := allRouteURLs(s.getOpts())
 	if len(routes) == 0 {
 		return false
 	}
@@ -2033,6 +2036,15 @@ func (s *Server) createRoute(conn net.Conn, rURL *url.URL, rtype RouteType, goss
 		if didSolicit {
 			// Copy off the config to add in ServerName if we need to.
 			tlsConfig = tlsConfig.Clone()
+			// Prefer a hostname listed for the same route, unless a mismatch cleared the name.
+			if tlsName != _EMPTY_ {
+				for _, u := range routeAddrs(opts, rURL) {
+					if host := u.Hostname(); net.ParseIP(host) == nil {
+						tlsName = host
+						break
+					}
+				}
+			}
 		}
 		// Perform (server or client side) TLS handshake.
 		if resetTLSName, err := c.doTLSHandshake("route", didSolicit, rURL, tlsConfig, tlsName, opts.Cluster.TLSTimeout, opts.Cluster.TLSPinnedCerts); err != nil {
@@ -2189,6 +2201,17 @@ func (s *Server) addRoute(c *client, didSolicit, sendDelayedInfo bool, gossipMod
 	if !s.isRunning() || s.routesReject {
 		s.mu.Unlock()
 		return false
+	}
+	// A config reload sets the options before removing routes under this lock,
+	// so an explicit route it removed while that route was connecting is caught here.
+	if didSolicit {
+		c.mu.Lock()
+		rtype, rURL := c.route.routeType, c.route.url
+		c.mu.Unlock()
+		if rtype == Explicit && rURL != nil && !s.routeStillValid(rURL) {
+			s.mu.Unlock()
+			return false
+		}
 	}
 	var invProtoErr string
 
@@ -2951,12 +2974,33 @@ func (s *Server) reConnectToRoute(rURL *url.URL, rtype RouteType, accName string
 
 // Checks to make sure the route is still valid.
 func (s *Server) routeStillValid(rURL *url.URL) bool {
-	for _, ri := range s.getOpts().Routes {
-		if urlsAreEqual(ri, rURL) {
-			return true
+	return routeAddrs(s.getOpts(), rURL) != nil
+}
+
+// routeAddrs returns the configured addresses of the route that rURL is one of, starting with rURL,
+// or nil when rURL is not a configured route address.
+func routeAddrs(opts *Options, rURL *url.URL) []*url.URL {
+	if opts == nil {
+		return nil
+	}
+	for _, r := range opts.Routes {
+		addrs := append([]*url.URL{r}, opts.RouteAlternates[r.String()]...)
+		for j, u := range addrs {
+			if urlsAreEqual(u, rURL) {
+				return slices.Concat(addrs[j:], addrs[:j])
+			}
 		}
 	}
-	return false
+	return nil
+}
+
+// allRouteURLs returns every configured route address, the other addresses of a route included.
+func allRouteURLs(opts *Options) []*url.URL {
+	urls := slices.Clone(opts.Routes)
+	for _, r := range opts.Routes {
+		urls = append(urls, opts.RouteAlternates[r.String()]...)
+	}
+	return urls
 }
 
 func (s *Server) connectToRoute(rURL *url.URL, rtype RouteType, firstConnect bool, gossipMode byte, accName string) {
@@ -2985,6 +3029,13 @@ func (s *Server) connectToRoute(rURL *url.URL, rtype RouteType, firstConnect boo
 	defer stopAndClearTimer(&reconnectTimer)
 
 	for attempts := 0; s.isRunning(); {
+		// An explicit route takes turns with the other configured addresses of the same server.
+		curURL := rURL
+		if tryForEver && attempts > 0 {
+			if addrs := routeAddrs(s.getOpts(), rURL); len(addrs) > 1 {
+				curURL = addrs[attempts%len(addrs)]
+			}
+		}
 		if tryForEver {
 			if !s.routeStillValid(rURL) {
 				s.Debugf("Not attempting to connect to explicit route %q, no longer part of configured routes", rURL.Redacted())
@@ -3001,13 +3052,13 @@ func (s *Server) connectToRoute(rURL *url.URL, rtype RouteType, firstConnect boo
 			}
 		}
 		var conn net.Conn
-		address, err := s.getRandomIP(resolver, rURL.Host, excludedAddresses)
+		address, err := s.getRandomIP(resolver, curURL.Host, excludedAddresses)
 		if err == errNoIPAvail {
 			// This is ok, we are done.
 			return
 		}
 		if err == nil {
-			s.Debugf("Trying to connect to route on %s (%s)", rURL.Host, address)
+			s.Debugf("Trying to connect to route on %s (%s)", curURL.Host, address)
 			conn, err = dial("tcp", address, DEFAULT_ROUTE_DIAL)
 		}
 		if err != nil {
@@ -3041,14 +3092,14 @@ func (s *Server) connectToRoute(rURL *url.URL, rtype RouteType, firstConnect boo
 			}
 		}
 
-		if tryForEver && !s.routeStillValid(rURL) {
+		if tryForEver && !s.routeStillValid(curURL) {
 			conn.Close()
 			return
 		}
 
 		// We have a route connection here.
 		// Go ahead and create it and exit this func.
-		s.createRoute(conn, rURL, rtype, gossipMode, accName)
+		s.createRoute(conn, curURL, rtype, gossipMode, accName)
 		return
 	}
 }
@@ -3075,6 +3126,9 @@ func (s *Server) saveRouteTLSName(routes []*url.URL) {
 // Lock is held on entry
 func (s *Server) solicitRoutes(routes []*url.URL, accounts []string) {
 	s.saveRouteTLSName(routes)
+	for _, r := range routes {
+		s.saveRouteTLSName(s.getOpts().RouteAlternates[r.String()])
+	}
 	for _, r := range routes {
 		route := r
 		s.startGoRoutine(func() { s.connectToRoute(route, Explicit, true, gossipDefault, _EMPTY_) })

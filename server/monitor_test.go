@@ -3196,6 +3196,32 @@ func TestMonitorCluster(t *testing.T) {
 	}
 }
 
+func TestMonitorClusterURLsRouteAddressList(t *testing.T) {
+	resetPreviousHTTPConnections()
+
+	tmpl := `
+		listen: "127.0.0.1:-1"
+		http: "127.0.0.1:-1"
+		cluster { name: "A", listen: "127.0.0.1:-1", routes: [[%s], "nats://127.0.0.1:3"] }
+	`
+	s, _, conf := runReloadServerWithContent(t, fmt.Appendf(nil, tmpl, `"nats://127.0.0.1:1"`))
+	defer s.Shutdown()
+
+	varzURL := fmt.Sprintf("http://127.0.0.1:%d/varz", s.MonitorAddr().Port)
+	checkURLs := func(expected ...string) {
+		t.Helper()
+		for mode := range 2 {
+			v := pollVarz(t, s, mode, varzURL, nil)
+			require_Equal(t, strings.Join(v.Cluster.URLs, ","), strings.Join(expected, ","))
+		}
+	}
+	checkURLs("127.0.0.1:1", "127.0.0.1:3")
+
+	// A reload that only changes a route's other addresses must show up too.
+	reloadUpdateConfig(t, s, conf, fmt.Sprintf(tmpl, `"nats://127.0.0.1:1", "nats://127.0.0.1:2"`))
+	checkURLs("127.0.0.1:1", "127.0.0.1:3", "127.0.0.1:2")
+}
+
 func TestMonitorClusterURLs(t *testing.T) {
 	resetPreviousHTTPConnections()
 

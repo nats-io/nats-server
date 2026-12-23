@@ -33,6 +33,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1905,6 +1906,171 @@ func TestConfigReloadClusterRoutes(t *testing.T) {
 	if string(msg.Data) != "hola" {
 		t.Fatalf("Msg is incorrect.\nexpected: %+v\ngot: %+v", []byte("hola"), msg.Data)
 	}
+}
+
+func TestConfigReloadRouteAddressList(t *testing.T) {
+	ras := startRouteAddrSwitch(t)
+	srvA, srvB := ras.srvA, ras.srvB
+
+	// Removing the address the routes use makes them reconnect through the address that stays.
+	ras.addr1Down.Store(false)
+	ras.reloadB(t, ras.addr1)
+	checkRoutesThrough(t, srvB, ras.addr1)
+	checkClusterFormed(t, srvA, srvB)
+
+	// Adding an address, or reordering them, leaves the routes as they are.
+	routes, dials := clusterRoutes(srvB), ras.dials.Load()
+	ras.reloadB(t, ras.addr1, ras.addr2)
+	ras.reloadB(t, ras.addr2, ras.addr1)
+	time.Sleep(100 * time.Millisecond)
+	require_True(t, slices.Equal(clusterRoutes(srvB), routes))
+	require_Equal(t, ras.dials.Load(), dials)
+
+	// Removing the route closes B's connections for good, although A may still connect to B.
+	ras.reloadB(t)
+	time.Sleep(100 * time.Millisecond)
+	for _, r := range clusterRoutes(srvB) {
+		require_False(t, r.isSolicitedRoute())
+	}
+}
+
+func TestConfigReloadRouteAddressListWhileDisconnected(t *testing.T) {
+	ras := startRouteAddrSwitch(t)
+
+	// Remove the address B lost its routes through while A is down.
+	ras.srvA.Shutdown()
+	checkNumRoutes(t, ras.srvB, 0)
+	ras.reloadB(t, ras.addr1)
+	time.Sleep(2 * routeReconnectDelay)
+
+	// B must still connect through the address that stays.
+	ras.addr1Down.Store(false)
+	ras.srvA = RunServer(ras.optsA)
+	checkClusterFormed(t, ras.srvA, ras.srvB)
+	checkRoutesThrough(t, ras.srvB, ras.addr1)
+}
+
+func TestConfigReloadMovesRouteAddress(t *testing.T) {
+	optsA := DefaultOptions()
+	srvA := RunServer(optsA)
+	defer srvA.Shutdown()
+	optsC := DefaultOptions()
+	srvC := RunServer(optsC)
+	defer srvC.Shutdown()
+
+	// The moving address reaches A at first, then C.
+	addrA := fmt.Sprintf("127.0.0.1:%d", optsA.Cluster.Port)
+	addrC := fmt.Sprintf("127.0.0.1:%d", optsC.Cluster.Port)
+	moving := fmt.Sprintf("127.0.0.2:%d", optsA.Cluster.Port)
+	var moved atomic.Bool
+	optsB := DefaultOptions()
+	optsB.Cluster.dialer = func(network, address string, timeout time.Duration) (net.Conn, error) {
+		switch {
+		case address == addrA && !moved.Load():
+			return nil, fmt.Errorf("network down")
+		case address == moving && !moved.Load():
+			address = addrA
+		case address == moving:
+			address = addrC
+		}
+		return net.DialTimeout(network, address, timeout)
+	}
+	addRouteAddrs(optsB, addrA, moving)
+	addRouteAddrs(optsB, addrC)
+	srvB := RunServer(optsB)
+	defer srvB.Shutdown()
+	checkClusterFormed(t, srvA, srvB, srvC)
+	checkRoutesThrough(t, srvB, moving)
+	before := clusterRoutes(srvB)
+
+	// B must reconnect to A through the address that stays, and keep its routes to C.
+	moved.Store(true)
+	newOpts := optsB.Clone()
+	newOpts.Routes, newOpts.RouteAlternates = nil, nil
+	addRouteAddrs(newOpts, addrA)
+	addRouteAddrs(newOpts, addrC, moving)
+	require_NoError(t, srvB.ReloadOptions(newOpts))
+	checkRoutesThrough(t, srvB, addrA)
+	checkClusterFormed(t, srvA, srvB, srvC)
+	var kept int
+	for _, r := range clusterRoutes(srvB) {
+		if slices.Contains(before, r) {
+			kept++
+		}
+	}
+	require_Equal(t, kept, DEFAULT_ROUTE_POOL_SIZE+1)
+}
+
+func TestConfigReloadRemovesRouteWhileConnecting(t *testing.T) {
+	optsA := DefaultOptions()
+	srvA := RunServer(optsA)
+	defer srvA.Shutdown()
+
+	// B's connections to A stay without A's INFO until they are released.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require_NoError(t, err)
+	defer l.Close()
+	accepted, release := make(chan struct{}, 10), make(chan struct{})
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- struct{}{}
+			go func() {
+				defer conn.Close()
+				<-release
+				peer, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", optsA.Cluster.Port))
+				if err != nil {
+					return
+				}
+				defer peer.Close()
+				go io.Copy(peer, conn)
+				io.Copy(conn, peer)
+			}()
+		}
+	}()
+
+	optsB := DefaultOptions()
+	optsB.Routes = RoutesFromStr("nats://" + l.Addr().String())
+	srvB := RunServer(optsB)
+	defer srvB.Shutdown()
+	// The first pool connection and the one for the system account.
+	for range 2 {
+		select {
+		case <-accepted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("B did not connect")
+		}
+	}
+
+	// Remove the route, then let the connections complete.
+	newOpts := optsB.Clone()
+	newOpts.Routes = nil
+	require_NoError(t, srvB.ReloadOptions(newOpts))
+	close(release)
+	time.Sleep(250 * time.Millisecond)
+	checkNumRoutes(t, srvB, 0)
+}
+
+func TestConfigReloadRemovedRouteRedactsPassword(t *testing.T) {
+	optsA := DefaultOptions()
+	srvA := RunServer(optsA)
+	defer srvA.Shutdown()
+
+	optsB := DefaultOptions()
+	optsB.Routes = RoutesFromStr(fmt.Sprintf("nats://%s:%s@127.0.0.1:%d", remoteURLLogUser, remoteURLLogPassword, optsA.Cluster.Port))
+	srvB, l := runServerWithNoticeLogger(t, optsB)
+	defer srvB.Shutdown()
+	checkClusterFormed(t, srvA, srvB)
+
+	newOpts := optsB.Clone()
+	newOpts.Routes = nil
+	require_NoError(t, srvB.ReloadOptions(newOpts))
+	checkNoticeContains(t, l, fmt.Sprintf("Removed route nats://%s:xxxxx@", remoteURLLogUser))
+	srvB.Shutdown()
+	checkNoticeNotContains(t, l, remoteURLLogPassword)
 }
 
 // Ensure Reload supports removing a solicited route. In this case from A->B

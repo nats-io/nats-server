@@ -496,36 +496,37 @@ type Options struct {
 	JetStreamMetaCompactSize   uint64
 	JetStreamMetaCompactSync   bool
 	JetStreamConcurrentIOs     int
-	StreamMaxBufferedMsgs      int               `json:"-"`
-	StreamMaxBufferedSize      int64             `json:"-"`
-	StoreDir                   string            `json:"-"`
-	SyncInterval               time.Duration     `json:"-"`
-	SyncAlways                 bool              `json:"-"`
-	JsAccDefaultDomain         map[string]string `json:"-"` // account to domain name mapping
-	Websocket                  WebsocketOpts     `json:"-"`
-	MQTT                       MQTTOpts          `json:"-"`
-	ProfPort                   int               `json:"-"`
-	ProfBlockRate              int               `json:"-"`
-	PidFile                    string            `json:"-"`
-	PortsFileDir               string            `json:"-"`
-	LogFile                    string            `json:"-"`
-	LogSizeLimit               int64             `json:"-"`
-	LogMaxFiles                int64             `json:"-"`
-	Syslog                     bool              `json:"-"`
-	RemoteSyslog               string            `json:"-"`
-	Routes                     []*url.URL        `json:"-"`
-	RoutesStr                  string            `json:"-"`
-	TLSTimeout                 float64           `json:"tls_timeout"`
-	TLS                        bool              `json:"-"`
-	TLSVerify                  bool              `json:"-"`
-	TLSVerifyOptional          bool              `json:"-"`
-	TLSMap                     bool              `json:"-"`
-	TLSCert                    string            `json:"-"`
-	TLSKey                     string            `json:"-"`
-	TLSCaCert                  string            `json:"-"`
-	TLSConfig                  *tls.Config       `json:"-"`
-	TLSPinnedCerts             PinnedCertSet     `json:"-"`
-	TLSRateLimit               int64             `json:"-"`
+	StreamMaxBufferedMsgs      int                   `json:"-"`
+	StreamMaxBufferedSize      int64                 `json:"-"`
+	StoreDir                   string                `json:"-"`
+	SyncInterval               time.Duration         `json:"-"`
+	SyncAlways                 bool                  `json:"-"`
+	JsAccDefaultDomain         map[string]string     `json:"-"` // account to domain name mapping
+	Websocket                  WebsocketOpts         `json:"-"`
+	MQTT                       MQTTOpts              `json:"-"`
+	ProfPort                   int                   `json:"-"`
+	ProfBlockRate              int                   `json:"-"`
+	PidFile                    string                `json:"-"`
+	PortsFileDir               string                `json:"-"`
+	LogFile                    string                `json:"-"`
+	LogSizeLimit               int64                 `json:"-"`
+	LogMaxFiles                int64                 `json:"-"`
+	Syslog                     bool                  `json:"-"`
+	RemoteSyslog               string                `json:"-"`
+	Routes                     []*url.URL            `json:"-"`
+	RouteAlternates            map[string][]*url.URL `json:"-"` // Other addresses of the same server, keyed by its URL in Routes
+	RoutesStr                  string                `json:"-"`
+	TLSTimeout                 float64               `json:"tls_timeout"`
+	TLS                        bool                  `json:"-"`
+	TLSVerify                  bool                  `json:"-"`
+	TLSVerifyOptional          bool                  `json:"-"`
+	TLSMap                     bool                  `json:"-"`
+	TLSCert                    string                `json:"-"`
+	TLSKey                     string                `json:"-"`
+	TLSCaCert                  string                `json:"-"`
+	TLSConfig                  *tls.Config           `json:"-"`
+	TLSPinnedCerts             PinnedCertSet         `json:"-"`
+	TLSRateLimit               int64                 `json:"-"`
 	// When set to true, the server will perform the TLS handshake before
 	// sending the INFO protocol. For clients that are not configured
 	// with a similar option, their connection will fail with some sort
@@ -860,6 +861,12 @@ func (o *Options) Clone() *Options {
 
 	if o.Routes != nil {
 		clone.Routes = deepCopyURLs(o.Routes)
+	}
+	if o.RouteAlternates != nil {
+		clone.RouteAlternates = make(map[string][]*url.URL, len(o.RouteAlternates))
+		for r, alts := range o.RouteAlternates {
+			clone.RouteAlternates[r] = deepCopyURLs(alts)
+		}
 	}
 	if o.TLSConfig != nil {
 		clone.TLSConfig = o.TLSConfig.Clone()
@@ -2258,12 +2265,12 @@ func parseCluster(v any, opts *Options, errors *[]error, warnings *[]error) erro
 			}
 		case "routes":
 			ra := mv.([]any)
-			routes, errs := parseURLs(ra, "route", warnings)
+			routes, alts, errs := parseRoutes(ra, warnings)
 			if errs != nil {
 				*errors = append(*errors, errs...)
 				continue
 			}
-			opts.Routes = routes
+			opts.Routes, opts.RouteAlternates = routes, alts
 		case "tls":
 			config, tlsopts, err := getTLSConfig(tk)
 			if err != nil {
@@ -2414,6 +2421,65 @@ func parseURLs(a []any, typ string, warnings *[]error) (urls []*url.URL, errors 
 		urls = append(urls, url)
 	}
 	return urls, errors
+}
+
+// parseRoutes parses cluster routes, where an entry is the URL of a server or a list of its URLs.
+// The first URL of each entry goes in routes, the others in alts under that first URL.
+func parseRoutes(a []any, warnings *[]error) (routes []*url.URL, alts map[string][]*url.URL, errors []error) {
+	routes = make([]*url.URL, 0, len(a))
+	var lt token
+	defer convertPanicToErrorList(&lt, &errors)
+
+	dd := make(map[string]bool)
+	parse := func(v any) *url.URL {
+		tk, v := unwrapValue(v, &lt)
+		sURL := v.(string)
+		if dd[sURL] {
+			*warnings = append(*warnings, &configWarningErr{
+				field:     sURL,
+				configErr: configErr{token: tk, reason: "Duplicate route entry detected"},
+			})
+			return nil
+		}
+		dd[sURL] = true
+		u, err := parseURL(sURL, "route")
+		if err != nil {
+			errors = append(errors, &configErr{tk, err.Error()})
+			return nil
+		}
+		return u
+	}
+	for _, e := range a {
+		tk, v := unwrapValue(e, &lt)
+		list, ok := v.([]any)
+		if !ok {
+			if u := parse(e); u != nil {
+				routes = append(routes, u)
+			}
+			continue
+		}
+		if len(list) == 0 {
+			errors = append(errors, &configErr{tk, "route address list can not be empty"})
+			continue
+		}
+		var addrs []*url.URL
+		for _, lv := range list {
+			if u := parse(lv); u != nil {
+				addrs = append(addrs, u)
+			}
+		}
+		if len(addrs) > 0 {
+			routes = append(routes, addrs[0])
+		}
+		// Without other addresses the options stay as they were before route address lists.
+		if len(addrs) > 1 {
+			if alts == nil {
+				alts = make(map[string][]*url.URL)
+			}
+			alts[addrs[0].String()] = addrs[1:]
+		}
+	}
+	return routes, alts, errors
 }
 
 func parseURL(u string, typ string) (*url.URL, error) {
@@ -6270,7 +6336,7 @@ func mergeRoutes(opts, flagOpts *Options) {
 	if routeUrls == nil {
 		return
 	}
-	opts.Routes = routeUrls
+	opts.Routes, opts.RouteAlternates = routeUrls, nil
 	opts.RoutesStr = flagOpts.RoutesStr
 }
 
@@ -6773,11 +6839,11 @@ func ConfigureOptions(fs *flag.FlagSet, args []string, printVersion, printHelp, 
 				// Keep in mind that the flag has updated opts.RoutesStr at this point.
 				if opts.RoutesStr == _EMPTY_ {
 					// Set routes array to nil since routes string is empty
-					opts.Routes = nil
+					opts.Routes, opts.RouteAlternates = nil, nil
 					return
 				}
 				routeUrls := RoutesFromStr(opts.RoutesStr)
-				opts.Routes = routeUrls
+				opts.Routes, opts.RouteAlternates = routeUrls, nil
 			}
 		}
 	})

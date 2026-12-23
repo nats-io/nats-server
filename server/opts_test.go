@@ -1264,6 +1264,49 @@ func TestParseClientAdvertise(t *testing.T) {
 	require_Contains(t, err.Error(), "client_advertise list can not be empty")
 }
 
+func TestParseRouteAddressLists(t *testing.T) {
+	confFile := createConfFile(t, []byte(`
+		cluster {
+			listen: "127.0.0.1:-1"
+			routes: [
+				["nats://10.0.0.2:6222", "nats://10.1.0.2:6222"]
+				"nats://10.0.0.3:6222"
+				["nats://10.0.0.4:6222"]
+			]
+		}
+	`))
+	opts, err := ProcessConfigFile(confFile)
+	require_NoError(t, err)
+	require_Equal(t, strings.Join(urlsToStrings(opts.Routes), ","), "10.0.0.2:6222,10.0.0.3:6222,10.0.0.4:6222")
+	require_Len(t, len(opts.RouteAlternates), 1)
+	alts := opts.RouteAlternates["nats://10.0.0.2:6222"]
+	require_Equal(t, strings.Join(urlsToStrings(alts), ","), "10.1.0.2:6222")
+
+	// A route is found by any of its addresses, starting with that address.
+	addrs := routeAddrs(opts, alts[0])
+	require_Equal(t, strings.Join(urlsToStrings(addrs), ","), "10.1.0.2:6222,10.0.0.2:6222")
+	require_Equal(t, strings.Join(urlsToStrings(allRouteURLs(opts)), ","), "10.0.0.2:6222,10.0.0.3:6222,10.0.0.4:6222,10.1.0.2:6222")
+	s := &Server{opts: opts}
+	require_True(t, s.hasThisRouteConfigured(&Info{Host: "10.1.0.2", Port: 6222}))
+	require_False(t, s.hasThisRouteConfigured(&Info{Host: "10.1.0.3", Port: 6222}))
+
+	// Without address lists the options are the same as before.
+	confFile = createConfFile(t, []byte(`cluster { listen: "127.0.0.1:-1", routes: ["nats://10.0.0.2:6222", "nats://10.0.0.3:6222"] }`))
+	opts, err = ProcessConfigFile(confFile)
+	require_NoError(t, err)
+	require_Len(t, len(opts.Routes), 2)
+	require_True(t, opts.RouteAlternates == nil)
+
+	confFile = createConfFile(t, []byte(`cluster { listen: "127.0.0.1:-1", routes: [[]] }`))
+	_, err = ProcessConfigFile(confFile)
+	require_Error(t, err)
+	require_Contains(t, err.Error(), "route address list can not be empty")
+
+	confFile = createConfFile(t, []byte(`cluster { listen: "127.0.0.1:-1", routes: [["nats://10.0.0.2:6222", {port: 2}]] }`))
+	_, err = ProcessConfigFile(confFile)
+	require_Error(t, err)
+}
+
 func TestOptionsClone(t *testing.T) {
 	opts := &Options{
 		ConfigFile:     "./configs/test.conf",
