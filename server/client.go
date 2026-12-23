@@ -3284,11 +3284,18 @@ type ime struct {
 
 // If the client's account has stream imports and there are matches for this
 // subscription's subject, then add shadow subscriptions in the other accounts
-// that export this subject.
+// that export this subject. Replaces the shadow subscriptions we already had.
 func (c *client) addShadowSubscriptions(acc *Account, sub *subscription) error {
 	if acc == nil {
 		return ErrMissingAccount
 	}
+
+retry:
+	// Must be nil while adding, so we can detect if they were added concurrently.
+	c.mu.Lock()
+	stale := sub.shadow
+	sub.shadow = nil
+	c.mu.Unlock()
 
 	var (
 		_ims           [16]ime
@@ -3378,30 +3385,61 @@ func (c *client) addShadowSubscriptions(acc *Account, sub *subscription) error {
 	}
 	acc.mu.RUnlock()
 
-	var shadow []*subscription
-
-	if len(ims) > 0 {
-		shadow = make([]*subscription, 0, len(ims))
-	}
+	// Not nil, even if there are no matches.
+	shadow := make([]*subscription, 0, len(ims))
 
 	// Now walk through collected stream imports that matched.
+	var err error
 	for i := 0; i < len(ims); i++ {
 		ime := &ims[i]
 		// We will create a shadow subscription.
-		nsub, err := c.addShadowSub(sub, ime)
-		if err != nil {
-			return err
+		var nsub *subscription
+		if nsub, err = c.addShadowSub(sub, ime); err != nil {
+			// Still track the ones we did add, so they get removed on unsubscribe.
+			break
 		}
 		shadow = append(shadow, nsub)
 	}
 
-	if shadow != nil {
-		c.mu.Lock()
-		sub.shadow = shadow
+	c.mu.Lock()
+	if sub.isClosed() {
+		// If closed in the meantime, unsubscribe can't remove these anymore.
+		stale = append(stale, shadow...)
+		for _, nsub := range stale {
+			nsub.close()
+		}
+	} else if sub.shadow != nil {
+		// Added concurrently, retry since either could have used outdated imports.
 		c.mu.Unlock()
+		c.removeShadowSubs(append(stale, shadow...))
+		goto retry
+	} else {
+		sub.shadow = shadow
 	}
+	c.mu.Unlock()
 
-	return nil
+	c.removeShadowSubs(stale)
+	return err
+}
+
+// Removes the shadow subscriptions from their accounts and updates remote interest.
+// Client lock should not be held.
+func (c *client) removeShadowSubs(shadow []*subscription) {
+	if len(shadow) == 0 {
+		return
+	}
+	isSpokeLeaf := c.isSpokeLeafNode()
+	updateRoute := !isSpokeLeaf && (c.kind == CLIENT || c.kind == SYSTEM || c.kind == LEAF || c.kind == JETSTREAM) && c.srv != nil
+	for _, nsub := range shadow {
+		if err := nsub.im.acc.sl.Remove(nsub); err != nil {
+			c.Debugf("Could not remove shadow import subscription for account %q", nsub.im.acc.Name)
+		}
+		if updateRoute {
+			c.srv.updateRemoteSubscription(nsub.im.acc, nsub, -1)
+		} else if isSpokeLeaf {
+			nsub.im.acc.updateLeafNodesEx(nsub, -1, true, nil)
+		}
+	}
 }
 
 // Add in the shadow subscription.
@@ -3607,14 +3645,8 @@ func (c *client) unsubscribe(acc *Account, sub *subscription, force, remove bool
 	}
 
 	// Check to see if we have shadow subscriptions.
-	var updateRoute bool
-	var isSpokeLeaf bool
 	shadowSubs := sub.shadow
 	sub.shadow = nil
-	if len(shadowSubs) > 0 {
-		isSpokeLeaf = c.isSpokeLeafNode()
-		updateRoute = !isSpokeLeaf && (c.kind == CLIENT || c.kind == SYSTEM || c.kind == LEAF || c.kind == JETSTREAM) && c.srv != nil
-	}
 	sub.close()
 	for _, nsub := range shadowSubs {
 		nsub.close()
@@ -3622,16 +3654,7 @@ func (c *client) unsubscribe(acc *Account, sub *subscription, force, remove bool
 	c.mu.Unlock()
 
 	// Process shadow subs if we have them.
-	for _, nsub := range shadowSubs {
-		if err := nsub.im.acc.sl.Remove(nsub); err != nil {
-			c.Debugf("Could not remove shadow import subscription for account %q", nsub.im.acc.Name)
-		}
-		if updateRoute {
-			c.srv.updateRemoteSubscription(nsub.im.acc, nsub, -1)
-		} else if isSpokeLeaf {
-			nsub.im.acc.updateLeafNodesEx(nsub, -1, true, nil)
-		}
-	}
+	c.removeShadowSubs(shadowSubs)
 
 	// Now check to see if this was part of a respMap entry for service imports.
 	// We can skip subscriptions on service import, JetStream ack and gateway routed replies.
@@ -6566,14 +6589,7 @@ func (c *client) processSubsOnConfigReload(awcsti map[string]struct{}) {
 
 	// This list is all subs who are allowed and we need to check accounts.
 	for _, sub := range subs {
-		c.mu.Lock()
-		oldShadows := sub.shadow
-		sub.shadow = nil
-		c.mu.Unlock()
 		c.addShadowSubscriptions(acc, sub)
-		for _, nsub := range oldShadows {
-			nsub.im.acc.sl.Remove(nsub)
-		}
 	}
 
 	// Unsubscribe all that need to be removed and report back to client and logs.
