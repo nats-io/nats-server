@@ -1456,6 +1456,79 @@ func TestWSUpgradeConnDeadline(t *testing.T) {
 	}
 }
 
+func TestWSTLSWriteTimeoutPolicy(t *testing.T) {
+	for _, policy := range []WriteTimeoutPolicy{WriteTimeoutPolicyRetry, WriteTimeoutPolicyClose} {
+		t.Run(policy.String(), func(t *testing.T) {
+			o := testWSOptions()
+			o.WriteTimeout = policy
+			o.WriteDeadline = 250 * time.Millisecond
+			s := RunServer(o)
+			defer s.Shutdown()
+
+			wsc, br, _ := testNewWSClient(t, testWSClientOptions{host: o.Websocket.Host, port: o.Websocket.Port})
+			defer wsc.Close()
+			// Keeps the client from buffering most of what the server writes, so the writes time out.
+			require_NoError(t, wsc.(*tls.Conn).NetConn().(*net.TCPConn).SetReadBuffer(64*1024))
+			_, err := wsc.Write(testWSCreateClientMsg(wsBinaryMessage, 1, true, false, []byte("CONNECT {\"verbose\":false,\"protocol\":1}\r\nSUB foo 1\r\n")))
+			require_NoError(t, err)
+			checkSubInterest(t, s, globalAccountName, "foo", 2*time.Second)
+			var wc *client
+			s.mu.RLock()
+			for _, c := range s.clients {
+				wc = c
+			}
+			s.mu.RUnlock()
+
+			// The websocket client keeps reading, but slower than the server writes.
+			var read atomic.Int64
+			go func() {
+				buf := make([]byte, 1024)
+				for {
+					n, err := br.Read(buf)
+					read.Add(int64(n))
+					if err != nil {
+						return
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}()
+			nc := natsConnect(t, s.ClientURL())
+			defer nc.Close()
+			msg := make([]byte, 64*1024)
+			for range 256 {
+				natsPub(t, nc, "foo", msg)
+			}
+			natsFlush(t, nc)
+
+			isClosed := func() bool {
+				wc.mu.Lock()
+				defer wc.mu.Unlock()
+				return wc.isClosed()
+			}
+			if policy == WriteTimeoutPolicyClose {
+				checkFor(t, 5*time.Second, 50*time.Millisecond, func() error {
+					if !isClosed() {
+						return fmt.Errorf("connection not closed yet")
+					}
+					return nil
+				})
+				return
+			}
+			// The connection is kept while the client reads far past the deadlines.
+			checkFor(t, 5*time.Second, 50*time.Millisecond, func() error {
+				if isClosed() {
+					return errors.New("connection closed")
+				}
+				if n := read.Load(); n < 1024*1024 {
+					return fmt.Errorf("read %d bytes", n)
+				}
+				return nil
+			})
+			require_False(t, isClosed())
+		})
+	}
+}
+
 func TestWSUpgradeWithEmptyXForwardedForSliceDoesNotPanic(t *testing.T) {
 	opts := testWSOptions()
 	s := &Server{opts: opts}
