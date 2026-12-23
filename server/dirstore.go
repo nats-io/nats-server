@@ -48,6 +48,9 @@ var errJWTReissued = errors.New("jwt was re-issued after the delete")
 // Returned for a claims update with a JWT that was issued before the stored one.
 var errJWTOlderThanStored = errors.New("jwt is older than the stored jwt, it must be re-issued")
 
+// Limits disk IO of JWT stores, their writes are already serialized by the store lock.
+var dirStoreDios = newDiskIOSemaphore(minConcurrentIOs)
+
 // validatePathExists checks that the provided path exists and is a dir if requested
 func validatePathExists(path string, dir bool) (string, error) {
 	if path == _EMPTY_ {
@@ -510,6 +513,16 @@ func (store *DirJWTStore) load(publicKey string) (string, error) {
 	}
 }
 
+// writeStoreFile writes a JWT or tombstone, so that a crash leaves either the old or the new file.
+// It isn't synced, a file lost on power loss is repaired by peers.
+func writeStoreFile(path, content string) error {
+	// Replace the file a symlink points to, not the symlink.
+	if target, err := filepath.EvalSymlinks(path); err == nil {
+		path = target
+	}
+	return writeAtomically(dirStoreDios, path, []byte(content), defaultFilePerms, false)
+}
+
 // write that keeps hash of all jwt in sync
 // Assumes the lock is held. Does return true or an error never both.
 func (store *DirJWTStore) write(path string, publicKey string, theJWT string) (bool, error) {
@@ -545,7 +558,7 @@ func (store *DirJWTStore) write(path string, publicKey string, theJWT string) (b
 			}
 		}
 	}
-	if err := os.WriteFile(path, []byte(theJWT), defaultFilePerms); err != nil {
+	if err := writeStoreFile(path, theJWT); err != nil {
 		return false, err
 	} else if store.expiration != nil {
 		store.expiration.track(publicKey, newHash, theJWT)
@@ -619,7 +632,7 @@ func (store *DirJWTStore) deleteWithProof(publicKey string, deletedAt int64, del
 			if err := os.MkdirAll(filepath.Dir(name), defaultDirPerms); err != nil {
 				return err
 			}
-			if err := os.WriteFile(tombPath, []byte(tombstone), defaultFilePerms); err != nil {
+			if err := writeStoreFile(tombPath, tombstone); err != nil {
 				return err
 			}
 		}

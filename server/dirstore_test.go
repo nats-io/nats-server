@@ -436,6 +436,52 @@ func TestDirStoreSaveIfNewerThroughSymlink(t *testing.T) {
 	fromStore, err = dirStore.LoadAcc(pubKey)
 	require_NoError(t, err)
 	require_Equal(t, fromStore, newerJWT)
+
+	// The file it links to is updated, and the link stays.
+	fromTarget, err := os.ReadFile(target)
+	require_NoError(t, err)
+	require_Equal(t, string(fromTarget), newerJWT)
+	info, err := os.Lstat(dirStore.pathForKey(pubKey))
+	require_NoError(t, err)
+	require_True(t, info.Mode()&os.ModeSymlink != 0)
+}
+
+func TestDirStoreWritesReplaceFile(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewExpiringDirJWTStore(dir, false, true, RenameDeleted, 0, 0, true, 0, nil)
+	require_NoError(t, err)
+	defer store.Close()
+	accKey, err := nkeys.CreateAccount()
+	require_NoError(t, err)
+	pubKey, err := accKey.PublicKey()
+	require_NoError(t, err)
+	path := filepath.Join(dir, pubKey+fileExtension)
+
+	stat := func(path string) os.FileInfo {
+		t.Helper()
+		info, err := os.Stat(path)
+		require_NoError(t, err)
+		return info
+	}
+	// Overwriting in place would leave a torn file on a crash.
+	createTestAccount(t, store, 0, accKey)
+	before := stat(path)
+	account := jwt.NewAccountClaims(pubKey)
+	account.Name = "updated"
+	update, err := account.Encode(accKey)
+	require_NoError(t, err)
+	require_NoError(t, store.SaveAcc(pubKey, update))
+	require_False(t, os.SameFile(before, stat(path)))
+
+	now := time.Now().Unix()
+	require_NoError(t, store.delete(pubKey, now, nil))
+	before = stat(path + deletedSuffix)
+	require_NoError(t, store.delete(pubKey, now+1, nil))
+	require_False(t, os.SameFile(before, stat(path+deletedSuffix)))
+
+	entries, err := os.ReadDir(dir)
+	require_NoError(t, err)
+	require_Len(t, len(entries), 1)
 }
 
 func TestDirStoreMergeTieBreak(t *testing.T) {
