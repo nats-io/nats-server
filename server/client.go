@@ -806,9 +806,6 @@ func (c *client) initClient() {
 					}
 					conn = fmt.Sprintf("%s/%s", cip, conn)
 				}
-				// Now that we have extracted host and port, escape
-				// the string because it is going to be used in Sprintf
-				conn = strings.ReplaceAll(conn, "%", "%%")
 			}
 		}
 	}
@@ -2157,7 +2154,7 @@ func (c *client) markConnAsClosed(reason ClosedState) {
 				remoteURL = c.gw.connectURL
 			}
 			if remoteName != _EMPTY_ {
-				tags = append(tags, fmt.Sprintf("Remote: %s", remoteName))
+				tags = append(tags, fmt.Sprintf("Remote: %q", remoteName))
 			}
 			if remoteURL != nil {
 				tags = append(tags, fmt.Sprintf("Host: %s", remoteURL.Host))
@@ -2620,8 +2617,30 @@ func (c *client) authViolation() {
 	var s *Server
 	if s = c.srv; s != nil {
 		defer s.sendAuthErrorEvent(c, reason.String())
+		var user string
 		if c.getRawAuthUser() != _EMPTY_ {
-			c.Errorf("%v - %s", ErrAuthentication, c.getAuthUser())
+			user = c.getAuthUser()
+		}
+		ujwt := c.opts.JWT
+		// MQTT has no JWT field, clients can send it as the password instead.
+		if ujwt == _EMPTY_ && c.isMqtt() {
+			ujwt = c.opts.Password
+		}
+		// If rejected before the JWT was accepted, log what the client claims to be.
+		if c.pubKey == _EMPTY_ && ujwt != _EMPTY_ {
+			if ut, err := jwt.ParseUnverified(ujwt); err == nil && ut.Type() == jwt.UserClaim {
+				if user == _EMPTY_ {
+					user = fmt.Sprintf("JWT User %q", ut.Subject())
+				}
+				acc := ut.IssuerAccount()
+				if acc == _EMPTY_ {
+					acc = ut.Issuer()
+				}
+				user = fmt.Sprintf("%s, Account %q", user, acc)
+			}
+		}
+		if user != _EMPTY_ {
+			c.Errorf("%v - %s", ErrAuthentication, user)
 		} else {
 			c.Errorf(ErrAuthentication.Error())
 		}
@@ -7163,7 +7182,8 @@ func (c *client) doTLSHandshake(typ string, solicit bool, url *url.URL, tlsConfi
 			for _, cert := range ve.UnverifiedCertificates {
 				fp := sha256.Sum256(cert.Raw)
 				fph := hex.EncodeToString(fp[:])
-				subjs = append(subjs, fmt.Sprintf("%s SHA-256: %s", cert.Subject.String(), fph))
+				// Quote the subject, the certificate isn't trusted.
+				subjs = append(subjs, fmt.Sprintf("%q SHA-256: %s", cert.Subject.String(), fph))
 			}
 		}
 		if len(subjs) > 0 {
@@ -7350,7 +7370,8 @@ func (c *client) isClosed() bool {
 
 func (c *client) format(format string) string {
 	if s := c.String(); s != _EMPTY_ {
-		return fmt.Sprintf("%s - %s", s, format)
+		// Escape since the client info becomes part of the format.
+		return fmt.Sprintf("%s - %s", strings.ReplaceAll(s, "%", "%%"), format)
 	} else {
 		return format
 	}
@@ -7359,7 +7380,8 @@ func (c *client) format(format string) string {
 func (c *client) formatNoClientInfo(format string) string {
 	acc := c.ncsAcc.Load()
 	if acc != nil {
-		return fmt.Sprintf("%s - Account:%s", format, acc)
+		// Escape since the account becomes part of the format.
+		return fmt.Sprintf("%s - Account:%s", format, strings.ReplaceAll(strconv.Quote(acc.(string)), "%", "%%"))
 	} else {
 		return format
 	}
@@ -7370,7 +7392,12 @@ func (c *client) formatClientSuffix() string {
 	if user == nil || user.(string) == _EMPTY_ {
 		return _EMPTY_
 	}
-	return fmt.Sprintf(" - %s", user)
+	// The label is "<type>:<value>", or only the type for tokens.
+	typ, value, ok := strings.Cut(user.(string), ":")
+	if !ok {
+		return fmt.Sprintf(" - %s", typ)
+	}
+	return fmt.Sprintf(" - %s:%q", typ, value)
 }
 
 // Logging functionality scoped to a client or route.

@@ -6043,7 +6043,7 @@ func TestRouteLogsRemoteURL(t *testing.T) {
 	checkNoticeContains(t, l, "Route connection created ("+routeHost+")")
 
 	s1.Shutdown()
-	checkNoticeContains(t, l, "Router connection closed: "+ClientClosed.String()+" - Remote: "+s1.Name()+", Host: "+routeHost)
+	checkNoticeContains(t, l, fmt.Sprintf("Router connection closed: %s - Remote: %q, Host: %s", ClientClosed, s1.Name(), routeHost))
 	s2.Shutdown()
 	checkNoticeNotContains(t, l, remoteURLLogUser, remoteURLLogPassword)
 }

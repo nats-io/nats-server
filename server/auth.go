@@ -1037,7 +1037,7 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options, isR
 		}
 		if pinnedAcounts != nil {
 			if _, ok := pinnedAcounts[issuer]; !ok {
-				c.Debugf("Account %s not listed as operator pinned account", issuer)
+				c.Debugf("Account %q not listed as operator pinned account", issuer)
 				atomic.AddUint64(&s.pinnedAccFail, 1)
 				return false
 			}

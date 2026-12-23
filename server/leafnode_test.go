@@ -15334,9 +15334,31 @@ func TestLeafNodeLogsRemoteURL(t *testing.T) {
 	checkNoticeContains(t, l, "Leafnode connection created for account: $G ("+leafHost+")")
 
 	s1.Shutdown()
-	checkNoticeContains(t, l, "Leafnode connection closed: "+ClientClosed.String()+" - Remote: "+s1.Name()+", Host: "+leafHost)
+	checkNoticeContains(t, l, fmt.Sprintf("Leafnode connection closed: %s - Remote: %q, Host: %s", ClientClosed, s1.Name(), leafHost))
 	s2.Shutdown()
 	checkNoticeNotContains(t, l, remoteURLLogUser, remoteURLLogPassword)
+}
+
+func TestLeafNodeLogsQuoteRemoteName(t *testing.T) {
+	conf := createConfFile(t, []byte(`
+		listen: 127.0.0.1:-1
+		server_name: S
+		accounts { SYS { users: [{user: sys, password: pwd}] } }
+		system_account: SYS
+		leafnodes { listen: 127.0.0.1:-1 }
+	`))
+	s, l := runServerWithNoticeLogger(t, LoadConfig(conf))
+	defer s.Shutdown()
+
+	c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", s.getOpts().LeafNode.Port))
+	require_NoError(t, err)
+	defer c.Close()
+	_, err = c.Write([]byte(`CONNECT {"user":"sys","pass":"pwd","name":"a\nforged"}` + "\r\nPING\r\n"))
+	require_NoError(t, err)
+	checkNoticeContains(t, l, `System account connected from "a\nforged"`)
+
+	require_NoError(t, c.Close())
+	checkNoticeContains(t, l, `Remote: "a\nforged"`)
 }
 
 // A leafnode can send a pull request with an _R_ reply and its own Nats-Request-Info.

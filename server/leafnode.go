@@ -2212,7 +2212,7 @@ func (s *Server) addLeafNodeConnection(c *client, srvName, clusterName string, c
 		// If domain names mismatch always deny. This applies to system accounts as well as non system accounts.
 		// Not having a system account, account or JetStream disabled is considered a mismatch as well.
 		if acc != nil && acc == sysAcc {
-			c.Noticef("System account connected from %s", srvDecorated())
+			c.Noticef("System account connected from %q", srvDecorated())
 			c.Noticef("JetStream not extended, domains differ")
 			c.mergeDenyPermissionsLocked(both, denyAllJs)
 			// When a remote with a system account is present in a server, unless otherwise disabled, the server will be
@@ -2237,7 +2237,7 @@ func (s *Server) addLeafNodeConnection(c *client, srvName, clusterName string, c
 		blockMappingOutgoing = true
 	} else if acc == sysAcc {
 		// system account and same domain
-		s.sys.client.Noticef("Extending JetStream domain %q as System Account connected from server %s",
+		s.sys.client.Noticef("Extending JetStream domain %q as System Account connected from server %q",
 			myRemoteDomain, srvDecorated())
 		// In an extension use case, pin leadership to server remotes connect to.
 		// Therefore, server with a remote that are not already in observer mode, need to be put into it.
