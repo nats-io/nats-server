@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/nats-io/nkeys"
@@ -194,7 +195,7 @@ func NewExpiringDirJWTStore(dirPath string, shard bool, create bool, delete dele
 	theStore.Lock()
 	err = filepath.Walk(dirPath, func(path string, info os.FileInfo, err error) error {
 		if strings.HasSuffix(path, fileExtension) {
-			if theJwt, err := os.ReadFile(path); err == nil {
+			if theJwt, err := readStoreFile(path); err == nil {
 				hash := sha256.Sum256(theJwt)
 				_, file := filepath.Split(path)
 				theStore.expiration.track(strings.TrimSuffix(file, fileExtension), &hash, string(theJwt))
@@ -308,6 +309,14 @@ func (store *DirJWTStore) packWalk(maxJWTs int, tombstones bool, cb func(partial
 			packMsg = nil
 		}
 	}
+	// Still send the other files if one can't be read, and report it once done.
+	var errs []error
+	skip := func(err error) error {
+		if !os.IsNotExist(err) {
+			errs = append(errs, err)
+		}
+		return nil
+	}
 	err := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
 		if info != nil && !info.IsDir() && strings.HasSuffix(path, fileExtension) { // this is a JWT
 			pubKey := strings.TrimSuffix(filepath.Base(path), fileExtension)
@@ -318,10 +327,10 @@ func (store *DirJWTStore) packWalk(maxJWTs int, tombstones bool, cb func(partial
 					return nil // only include indexed files
 				}
 			}
-			jwtBytes, err := os.ReadFile(path)
+			jwtBytes, err := readStoreFile(path)
 			store.Unlock()
 			if err != nil {
-				return err
+				return skip(err)
 			}
 			if len(jwtBytes) == 0 {
 				// Skip if no contents in the JWT.
@@ -337,9 +346,9 @@ func (store *DirJWTStore) packWalk(maxJWTs int, tombstones bool, cb func(partial
 			}
 			add(fmt.Sprintf("%s|%s", pubKey, string(jwtBytes)))
 		} else if tombstones && info != nil && !info.IsDir() && strings.HasSuffix(path, fileExtension+deletedSuffix) {
-			jwtBytes, err := os.ReadFile(path)
+			jwtBytes, err := readStoreFile(path)
 			if err != nil {
-				return err
+				return skip(err)
 			}
 			pubKey := strings.TrimSuffix(filepath.Base(path), fileExtension+deletedSuffix)
 			// Peers refuse a tombstone that isn't a valid delete proof, like the deleted JWT older versions kept.
@@ -355,7 +364,7 @@ func (store *DirJWTStore) packWalk(maxJWTs int, tombstones bool, cb func(partial
 	if packMsg != nil {
 		cb(strings.Join(packMsg, "\n"))
 	}
-	return err
+	return errors.Join(append(errs, err)...)
 }
 
 // Merge takes the JWTs from package and adds them to the store
@@ -437,7 +446,7 @@ func (store *DirJWTStore) Reload() error {
 		// Read and track the file under the lock, so that a concurrent
 		// delete or update can't leave the index out of sync with the files.
 		store.Lock()
-		theJwt, err := os.ReadFile(path)
+		theJwt, err := readStoreFile(path)
 		if err != nil {
 			store.Unlock()
 			return nil
@@ -511,6 +520,16 @@ func (store *DirJWTStore) load(publicKey string) (string, error) {
 		}
 		return string(data), nil
 	}
+}
+
+// readStoreFile reads a JWT or tombstone. If the disk can't read it back it's lost,
+// so return it as empty, which counts as corrupt and is repaired by peers.
+func readStoreFile(path string) ([]byte, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, syscall.EIO) {
+		return nil, nil
+	}
+	return data, err
 }
 
 // writeStoreFile writes a JWT or tombstone, so that a crash leaves either the old or the new file.
@@ -600,7 +619,7 @@ func (store *DirJWTStore) deleteWithProof(publicKey string, deletedAt int64, del
 	}
 	if store.deleteType == RenameDeleted {
 		tombPath := name + deletedSuffix
-		existingTombBytes, err := os.ReadFile(tombPath)
+		existingTombBytes, err := readStoreFile(tombPath)
 		if err != nil && !os.IsNotExist(err) {
 			return err
 		}
@@ -783,7 +802,7 @@ func (store *DirJWTStore) saveUnlessOlder(publicKey string, theJWT string, updat
 	for {
 		// Not through os.Root, which refuses symlinks out of the store that load and write follow.
 		// pathForKey already keeps the path inside the store.
-		existing, err := os.ReadFile(path)
+		existing, err := readStoreFile(path)
 		if errors.Is(err, os.ErrNotExist) {
 			break
 		}

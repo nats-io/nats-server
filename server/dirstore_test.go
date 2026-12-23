@@ -24,8 +24,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1232,6 +1234,43 @@ func TestDirStoreMergeKeepsDeleted(t *testing.T) {
 	require_True(t, live(a, fourthPubKey))
 	_, err = os.Stat(filepath.Join(a.directory, normalizeDirStoreKey(fourthPubKey)+fileExtension+deletedSuffix))
 	require_True(t, os.IsNotExist(err))
+}
+
+func TestDirStoreUnreadableFiles(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Relies on /proc to get a disk error")
+	}
+	dir := t.TempDir()
+	store, err := NewExpiringDirJWTStore(dir, false, true, RenameDeleted, 0, 0, true, 0, nil)
+	require_NoError(t, err)
+	defer store.Close()
+	keys := make([]string, 4)
+	for i := range keys {
+		accKey, err := nkeys.CreateAccount()
+		require_NoError(t, err)
+		keys[i], err = accKey.PublicKey()
+		require_NoError(t, err)
+		createTestAccount(t, store, 0, accKey)
+	}
+	// Files are walked in order, so the unreadable ones come first.
+	slices.Sort(keys)
+	link := func(target, path string) {
+		require_NoError(t, os.RemoveAll(path))
+		require_NoError(t, os.Symlink(target, path))
+	}
+	// One can't be read for another reason than a disk error, so it isn't known to be lost.
+	link(dir, filepath.Join(dir, keys[0]+fileExtension))
+	link("/proc/self/mem", filepath.Join(dir, keys[1]+fileExtension))
+	_, err = os.ReadFile(filepath.Join(dir, keys[1]+fileExtension))
+	require_Error(t, err, syscall.EIO)
+
+	// The intact files are still sent.
+	var packed []string
+	err = store.packWalk(1, true, func(msg string) {
+		packed = append(packed, msg[:strings.IndexByte(msg, '|')])
+	})
+	require_Error(t, err, syscall.EISDIR)
+	require_True(t, slices.Equal(packed, keys[2:]))
 }
 
 func TestDirStorePQPrincipalRotationAndRollback(t *testing.T) {
