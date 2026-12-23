@@ -32,6 +32,7 @@ import (
 
 	"github.com/nats-io/jwt/v2"
 	"github.com/nats-io/nats-server/v2/conf"
+	"github.com/nats-io/nats-server/v2/server/certidp"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nkeys"
 )
@@ -4922,4 +4923,34 @@ func TestOCSPConfigAllowedClockSkew(t *testing.T) {
 	opts := &Options{}
 	require_NoError(t, opts.ProcessConfigString("ocsp { mode: always }"))
 	require_True(t, opts.OCSPConfig.AllowedClockSkew == nil)
+}
+
+func TestOCSPPeerRequestMethodConfig(t *testing.T) {
+	for _, test := range []struct {
+		method   string
+		expected certidp.OCSPRequestMethod
+		err      string
+	}{
+		{"auto", certidp.OCSPRequestMethodAuto, ""},
+		{"get", certidp.OCSPRequestMethodGet, ""},
+		{"POST", certidp.OCSPRequestMethodPost, ""},
+		{"unsupported", "", "must be auto, get, or post"},
+	} {
+		t.Run(test.method, func(t *testing.T) {
+			opts := &Options{}
+			err := opts.ProcessConfigString(fmt.Sprintf("tls { ocsp_peer { request_method: %q } }", test.method))
+			if test.err != "" {
+				require_Error(t, err)
+				require_Contains(t, err.Error(), test.err)
+				return
+			}
+			require_NoError(t, err)
+			require_NotNil(t, opts.tlsConfigOpts.OCSPPeerConfig)
+			require_Equal(t, opts.tlsConfigOpts.OCSPPeerConfig.RequestMethod, test.expected)
+		})
+	}
+
+	opts := &Options{}
+	require_NoError(t, opts.ProcessConfigString("tls { ocsp_peer: true }"))
+	require_Equal(t, opts.tlsConfigOpts.OCSPPeerConfig.RequestMethod, certidp.OCSPRequestMethodAuto)
 }
