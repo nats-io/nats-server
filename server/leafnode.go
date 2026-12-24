@@ -1598,20 +1598,7 @@ func (s *Server) createLeafNode(conn net.Conn, rURL *url.URL, remote *leafNodeCf
 
 		// Leaf nodes will always require a CONNECT to let us know
 		// when we are properly bound to an account.
-		//
-		// If compression is configured, we can't set the authTimer here because
-		// it would cause the parser to fail any incoming protocol that is not a
-		// CONNECT (and we need to exchange INFO protocols for compression
-		// negotiation). So instead, use the ping timer until we are done with
-		// negotiation and can set the auth timer.
-		timeout := secondsToDuration(opts.LeafNode.AuthTimeout)
-		if needsCompression(opts.LeafNode.Compression.Mode) {
-			c.ping.tmr = time.AfterFunc(timeout, func() {
-				c.authTimeout()
-			})
-		} else {
-			c.setAuthTimer(timeout)
-		}
+		c.setAuthTimer(secondsToDuration(opts.LeafNode.AuthTimeout))
 	}
 
 	// Keep track in case server is shutdown before we can successfully register.
@@ -1753,13 +1740,6 @@ func (c *client) processLeafnodeInfo(info *Info) {
 		// initial connection handshake. So we keep it consistent by returning
 		// if we are not soliciting.
 		if !didSolicit {
-			// If we had created the ping timer instead of the auth timer, we will
-			// clear the ping timer and set the auth timer now that the compression
-			// negotiation is done.
-			if info.Compression != _EMPTY_ && c.ping.tmr != nil {
-				clearTimer(&c.ping.tmr)
-				c.setAuthTimer(secondsToDuration(opts.LeafNode.AuthTimeout))
-			}
 			c.mu.Unlock()
 			return
 		}
