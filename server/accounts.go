@@ -3904,8 +3904,10 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 
 	// Reset exports and imports here.
 
-	// Exports is creating a whole new map.
-	a.exports = exportMap{}
+	// Exports is creating a whole new map. Response mappings for requests already
+	// in flight through a service import are carried over, so their replies still
+	// reach the requester. They are only removed by their timeout or reply path.
+	a.exports = exportMap{responses: old.exports.responses}
 
 	// Imports are checked unlocked in processInbound, so we can't change out the struct here. Need to process inline.
 	if a.imports.services != nil {

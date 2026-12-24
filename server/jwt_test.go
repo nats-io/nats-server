@@ -2769,6 +2769,81 @@ func TestJWTAccountImportSignerRemoved(t *testing.T) {
 	checkShadow(0)
 }
 
+// A request that crossed a service import before the exporter's claims were
+// updated must still get its reply. The update rebuilds the exporter's exports,
+// which must not drop the response mapping of the request in flight.
+func TestJWTServiceImportReplySurvivesExporterClaimsUpdate(t *testing.T) {
+	s := opTrustBasicSetup()
+	defer s.Shutdown()
+	buildMemAccResolver(s)
+
+	okp, _ := nkeys.FromSeed(oSeed)
+
+	srvKP, _ := nkeys.CreateAccount()
+	srvPK, _ := srvKP.PublicKey()
+	clientKP, _ := nkeys.CreateAccount()
+	clientPK, _ := clientKP.PublicKey()
+
+	createSrvJwt := func(tag string) string {
+		ac := jwt.NewAccountClaims(srvPK)
+		ac.Exports.Add(&jwt.Export{Subject: "foo", Type: jwt.Service})
+		if tag != _EMPTY_ {
+			ac.Tags.Add(tag)
+		}
+		token, err := ac.Encode(okp)
+		require_NoError(t, err)
+		return token
+	}
+	addAccountToMemResolver(s, srvPK, createSrvJwt(_EMPTY_))
+
+	ac := jwt.NewAccountClaims(clientPK)
+	ac.Imports.Add(&jwt.Import{Account: srvPK, Subject: "foo", Type: jwt.Service})
+	clientJWT, err := ac.Encode(okp)
+	require_NoError(t, err)
+	addAccountToMemResolver(s, clientPK, clientJWT)
+
+	requester, requesterReader, requesterCS := createClient(t, s, clientKP)
+	defer requester.close()
+	requester.parseAsync(requesterCS)
+	expectPong(t, requesterReader)
+	requester.parseAsync("SUB _INBOX.reply 1\r\nPING\r\n")
+	expectPong(t, requesterReader)
+
+	responder, responderReader, responderCS := createClient(t, s, srvKP)
+	defer responder.close()
+	responder.parseAsync(responderCS)
+	expectPong(t, responderReader)
+	responder.parseAsync("SUB foo 1\r\nPING\r\n")
+	expectPong(t, responderReader)
+
+	// The request crosses the import. The responder sees it with the reply
+	// subject mapped in the exporting account.
+	requester.parseAsync("PUB foo _INBOX.reply 2\r\nhi\r\nPING\r\n")
+	expectPong(t, requesterReader)
+	responder.parseAsync("PING\r\n")
+	l, _ := responderReader.ReadString('\n')
+	fields := strings.Fields(l)
+	if len(fields) != 5 || fields[0] != "MSG" || fields[1] != "foo" {
+		t.Fatalf("Expected a request message, got %q", l)
+	}
+	replySubj := fields[3]
+	_, _ = responderReader.ReadString('\n')
+	expectPong(t, responderReader)
+
+	// The exporter's claims are updated while the request is in flight.
+	acc, err := s.LookupAccount(srvPK)
+	require_NoError(t, err)
+	updatedJWT := createSrvJwt("updated")
+	addAccountToMemResolver(s, srvPK, updatedJWT)
+	require_NoError(t, s.updateAccountWithClaimJWT(acc, updatedJWT))
+
+	// The responder replies. The requester must still get it.
+	responder.parseAsync(fmt.Sprintf("PUB %s 2\r\nhi\r\nPING\r\n", replySubj))
+	expectPong(t, responderReader)
+	requester.parseAsync("PING\r\n")
+	expectMsg(t, requesterReader, "_INBOX.reply", "hi")
+}
+
 // An importing account that gets a new activation token after the exporter
 // dropped the key that signed its old one must get its stream import back.
 // The exporter's update marks the import invalid and drops the shadow
