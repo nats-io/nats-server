@@ -6429,8 +6429,7 @@ func (c *client) clearAuthTimer() bool {
 }
 
 // Track whether the parser should still enforce pre-CONNECT rules.
-// This is handshake state, not timer state, since some handshakes
-// use a different timer while still expecting CONNECT.
+// This is handshake state, not timer state.
 // Lock assume held on entry.
 func (c *client) awaitingAuth() bool {
 	return c.flags.isSet(expectConnect) && !c.flags.isSet(connectReceived)
@@ -7514,7 +7513,7 @@ func (c *client) setFirstPingTimer() {
 	// We randomize the first one by an offset up to 20%, e.g. 2m ~= max 24s.
 	addDelay := rand.Int64N(int64(d / 5))
 	d += time.Duration(addDelay)
-	// In the case of ROUTER/LEAF and when compression is configured, it is possible
+	// In the case of ROUTER and when compression is configured, it is possible
 	// that this timer was already set, but just to detect a stale connection
 	// since we have to delay the first PING after compression negotiation
 	// occurred.

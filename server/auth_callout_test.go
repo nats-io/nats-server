@@ -4035,6 +4035,55 @@ func TestAuthCalloutLeafNodeAndConfigMode(t *testing.T) {
 
 }
 
+func TestAuthCalloutLeafNodeSlowerThanAuthTimeout(t *testing.T) {
+	for _, compression := range []string{CompressionOff, CompressionS2Fast} {
+		t.Run(compression, func(t *testing.T) {
+			conf := fmt.Sprintf(`
+				listen: "127.0.0.1:-1"
+				server_name: A
+				authorization {
+					timeout: 5
+					auth_callout {
+						issuer: "ABJHLOVMPA4CI6R5KLNGOB4GSLNIY7IOUPAJC4YFNDLQVIOBYQGUWVLA"
+						auth_users: [ auth ]
+					}
+					users: [ { user: "auth", password: "pwd" } ]
+				}
+				leafnodes {
+					listen: "127.0.0.1:-1"
+					compression: %s
+					authorization { timeout: 0.5 }
+				}
+			`, compression)
+			var calls atomic.Int32
+			handler := func(m *nats.Msg) {
+				calls.Add(1)
+				user, si, _, _, _ := decodeAuthRequest(t, m.Data)
+				// The CONNECT was received in time, but takes longer than the timeout to process.
+				time.Sleep(time.Second)
+				ujwt := createAuthUser(t, user, _EMPTY_, globalAccountName, _EMPTY_, nil, 10*time.Minute, nil)
+				m.Respond(serviceResponse(t, user, si.ID, ujwt, _EMPTY_, 0))
+			}
+			at := NewAuthTest(t, conf, handler, nats.UserInfo("auth", "pwd"))
+			defer at.Cleanup()
+
+			hopts := at.srv.getOpts()
+			lconf := createConfFile(t, []byte(fmt.Sprintf(`
+				listen: "127.0.0.1:-1"
+				server_name: "LEAF"
+				leafnodes {
+					remotes [ { url: "nats://leaf:pwd@127.0.0.1:%d" } ]
+				}
+			`, hopts.LeafNode.Port)))
+			leaf, _ := RunServerWithConfig(lconf)
+			defer leaf.Shutdown()
+
+			checkLeafNodeConnected(t, leaf)
+			require_Equal(t, calls.Load(), 1)
+		})
+	}
+}
+
 func TestAuthCalloutLeafNodeWSClientTLSCerts(t *testing.T) {
 	conf := `
 		server_name: HUB
