@@ -13061,6 +13061,233 @@ func TestLeafNodeIsolatedLeafSubjectPropagationHubSubscription(t *testing.T) {
 	require_Error(t, err, nats.ErrTimeout)
 }
 
+func TestLeafNodeIsolatedLeafStreamImportDelivery(t *testing.T) {
+	const subj = "to.b"
+
+	for _, clustered := range []bool{false, true} {
+		for _, queue := range []bool{false, true} {
+			name := fmt.Sprintf("clustered=%v/queue=%v", clustered, queue)
+			t.Run(name, func(t *testing.T) {
+				hubTmpl := `
+					port: -1
+					server_name: "%s"
+					accounts {
+						HA {
+							users: [{user: HA, password: pwd}]
+							exports: [{stream: "to.b"}]
+							mappings: {"to.b": "to.b"}
+						}
+						HB {
+							users: [{user: HB, password: pwd}]
+							imports: [{stream: {account: HA, subject: "to.b"}}]
+						}
+					}
+					leafnodes {
+						port: -1
+						isolate_leafnode_interest: true
+					}
+					%s
+				`
+				var clusterCfg1 string
+				if clustered {
+					clusterCfg1 = `
+						cluster {
+							name: HUB
+							listen: 127.0.0.1:-1
+						}
+					`
+				}
+				confH1 := createConfFile(t, []byte(fmt.Sprintf(hubTmpl, "H1", clusterCfg1)))
+				h1, oh1 := RunServerWithConfig(confH1)
+				defer h1.Shutdown()
+
+				hSub, ohSub := h1, oh1
+				if clustered {
+					clusterCfg2 := fmt.Sprintf(`
+						cluster {
+							name: HUB
+							listen: 127.0.0.1:-1
+							routes: ["nats://127.0.0.1:%d"]
+						}
+					`, oh1.Cluster.Port)
+					confH2 := createConfFile(t, []byte(fmt.Sprintf(hubTmpl, "H2", clusterCfg2)))
+					h2, oh2 := RunServerWithConfig(confH2)
+					defer h2.Shutdown()
+					checkClusterFormed(t, h1, h2)
+					hSub, ohSub = h2, oh2
+				}
+
+				spokeTmpl := `
+					port: -1
+					server_name: "%s"
+					accounts {
+						%s { users: [{user: %s, password: pwd}] }
+					}
+					leafnodes {
+						remotes [
+							{
+								url: "nats://%s:pwd@127.0.0.1:%d"
+								local: "%s"
+							}
+						]
+					}
+				`
+				// SP_A1 publishes in HA via H1.
+				confSPA1 := createConfFile(t, []byte(fmt.Sprintf(spokeTmpl, "SP_A1", "A", "A", "HA", oh1.LeafNode.Port, "A")))
+				spA1, _ := RunServerWithConfig(confSPA1)
+				defer spA1.Shutdown()
+
+				// SP_A2 subscribes in HA (same account, isolated) via hSub.
+				confSPA2 := createConfFile(t, []byte(fmt.Sprintf(spokeTmpl, "SP_A2", "A", "A", "HA", ohSub.LeafNode.Port, "A")))
+				spA2, _ := RunServerWithConfig(confSPA2)
+				defer spA2.Shutdown()
+
+				// SP_B subscribes in HB (cross-account stream import from HA, isolated) via hSub.
+				confSPB := createConfFile(t, []byte(fmt.Sprintf(spokeTmpl, "SP_B", "B", "B", "HB", ohSub.LeafNode.Port, "B")))
+				spB, _ := RunServerWithConfig(confSPB)
+				defer spB.Shutdown()
+
+				if clustered {
+					checkLeafNodeConnectedCount(t, h1, 1)
+					checkLeafNodeConnectedCount(t, hSub, 2)
+				} else {
+					checkLeafNodeConnectedCount(t, h1, 3)
+				}
+				checkLeafNodeConnectedCount(t, spA1, 1)
+				checkLeafNodeConnectedCount(t, spA2, 1)
+				checkLeafNodeConnectedCount(t, spB, 1)
+
+				// HA's mapping advertises interest in "to.b" to SP_A1.
+				checkSubInterest(t, spA1, "A", subj, time.Second)
+
+				nch := natsConnect(t, h1.ClientURL(), nats.UserInfo("HA", "pwd"))
+				defer nch.Close()
+				ncA1 := natsConnect(t, spA1.ClientURL(), nats.UserInfo("A", "pwd"))
+				defer ncA1.Close()
+				ncA2 := natsConnect(t, spA2.ClientURL(), nats.UserInfo("A", "pwd"))
+				defer ncA2.Close()
+				ncB := natsConnect(t, spB.ClientURL(), nats.UserInfo("B", "pwd"))
+				defer ncB.Close()
+
+				var (
+					subA2, subB *nats.Subscription
+					err         error
+				)
+				if queue {
+					subA2, err = ncA2.QueueSubscribeSync(subj, "qa")
+					require_NoError(t, err)
+					subB, err = ncB.QueueSubscribeSync(subj, "qb")
+					require_NoError(t, err)
+				} else {
+					subA2, err = ncA2.SubscribeSync(subj)
+					require_NoError(t, err)
+					subB, err = ncB.SubscribeSync(subj)
+					require_NoError(t, err)
+				}
+				natsFlush(t, ncA2)
+				natsFlush(t, ncB)
+
+				checkFor(t, 2*time.Second, 15*time.Millisecond, func() error {
+					acc, err := hSub.LookupAccount("HA")
+					if err != nil {
+						return err
+					}
+					np, nq := acc.sl.NumInterest(subj)
+					if queue {
+						if nq != 2 {
+							return fmt.Errorf("expected 2 queue groups on %s, got %d", hSub.Name(), nq)
+						}
+					} else if np != 2 {
+						return fmt.Errorf("expected 2 subscriptions on %s, got %d", hSub.Name(), np)
+					}
+					if clustered {
+						acc1, err := h1.LookupAccount("HA")
+						if err != nil {
+							return err
+						}
+						np1, nq1 := acc1.sl.NumInterest(subj)
+						if queue {
+							if nq1 != 2 {
+								return fmt.Errorf("expected 2 routed queue groups on %s, got %d", h1.Name(), nq1)
+							}
+						} else if np1 != 2 {
+							return fmt.Errorf("expected 2 routed subscriptions on %s, got %d", h1.Name(), np1)
+						}
+					}
+					return nil
+				})
+
+				requireMsg := func(sub *nats.Subscription, expected string) {
+					t.Helper()
+					msg := natsNexMsg(t, sub, time.Second)
+					require_Equal(t, string(msg.Data), expected)
+				}
+
+				// A hub-originated publish reaches both isolated leaves, proving both subscriptions are active.
+				require_NoError(t, nch.Publish(subj, []byte("hub")))
+				natsFlush(t, nch)
+				requireMsg(subA2, "hub")
+				requireMsg(subB, "hub")
+
+				// A leaf-originated publish in HA must reach HB via the explicit stream import,
+				// while still being blocked from the same-account isolated leaf SP_A2.
+				require_NoError(t, ncA1.Publish(subj, []byte("leaf")))
+				natsFlush(t, ncA1)
+				requireMsg(subB, "leaf")
+				_, err = subA2.NextMsg(100 * time.Millisecond)
+				require_Error(t, err, nats.ErrTimeout)
+
+				// When both leaves share a queue group, leaf-originated publishes must still
+				// skip the same-account isolated leaf and deliver via the stream import.
+				if queue {
+					require_NoError(t, subA2.Unsubscribe())
+					require_NoError(t, subB.Unsubscribe())
+					natsFlush(t, ncA2)
+					natsFlush(t, ncB)
+
+					qA2, err := ncA2.QueueSubscribeSync(subj, "shared")
+					require_NoError(t, err)
+					qB, err := ncB.QueueSubscribeSync(subj, "shared")
+					require_NoError(t, err)
+					natsFlush(t, ncA2)
+					natsFlush(t, ncB)
+
+					checkFor(t, 2*time.Second, 15*time.Millisecond, func() error {
+						acc, err := hSub.LookupAccount("HA")
+						if err != nil {
+							return err
+						}
+						r := acc.sl.Match(subj)
+						if len(r.qsubs) != 1 || len(r.qsubs[0]) != 2 {
+							return fmt.Errorf("expected 1 shared queue group with 2 members on %s, got %d groups", hSub.Name(), len(r.qsubs))
+						}
+						if clustered {
+							acc1, err := h1.LookupAccount("HA")
+							if err != nil {
+								return err
+							}
+							r1 := acc1.sl.Match(subj)
+							if len(r1.qsubs) != 1 || len(r1.qsubs[0]) != 2 {
+								return fmt.Errorf("expected 1 routed shared queue group with 2 members on %s, got %d groups", h1.Name(), len(r1.qsubs))
+							}
+						}
+						return nil
+					})
+
+					for i := range 5 {
+						payload := fmt.Sprintf("leaf-shared-%d", i)
+						require_NoError(t, ncA1.Publish(subj, []byte(payload)))
+						natsFlush(t, ncA1)
+						requireMsg(qB, payload)
+					}
+					_, err = qA2.NextMsg(100 * time.Millisecond)
+					require_Error(t, err, nats.ErrTimeout)
+				}
+			})
+		}
+	}
+}
+
 func TestLeafNodeDaisyChainWithAccountImportExport(t *testing.T) {
 	hubConf := createConfFile(t, []byte(`
 		server_name: hub
