@@ -960,6 +960,28 @@ func TestJetStreamClusterStreamLagWarning(t *testing.T) {
 	}
 }
 
+func TestJetStreamClusterStreamShouldWarnHighLagLocked(t *testing.T) {
+	mset := &stream{
+		clseq: streamLagWarnThreshold,
+		clfs:  0,
+	}
+
+	// At or below threshold: never warn.
+	require_False(t, mset.shouldWarnHighLagLocked(0))
+
+	// Above threshold: warn on first breach, then suppress within streamLagWarnInterval.
+	mset.clseq = streamLagWarnThreshold + 1
+	require_True(t, mset.shouldWarnHighLagLocked(0))
+	for range 100 {
+		mset.clseq++
+		require_False(t, mset.shouldWarnHighLagLocked(0))
+	}
+
+	// Once the interval elapses, allow the next warning.
+	mset.clLagWarned = mset.clLagWarned.Add(-streamLagWarnInterval)
+	require_True(t, mset.shouldWarnHighLagLocked(0))
+}
+
 // https://github.com/nats-io/nats-server/issues/3603
 func TestJetStreamClusterSignalPullConsumersOnDelete(t *testing.T) {
 	c := createJetStreamClusterExplicit(t, "R3S", 3)

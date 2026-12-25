@@ -653,9 +653,10 @@ type stream struct {
 	catchups  map[string]*catchupPeer // Peers being caught up out of band, see catchupPeer.
 	syncSub   *subscription           // Internal subscription for sync messages (on "$JSC.SYNC").
 	infoSub   *subscription           // Internal subscription for stream info requests.
-	clMu      sync.Mutex              // The mutex for clseq and clfs.
-	clseq     uint64                  // The current last seq being proposed to the NRG layer.
-	clfs      uint64                  // The count (offset) of the number of failed NRG sequences used to compute clseq.
+	clMu        sync.Mutex              // The mutex for clseq, clfs, and clLagWarned.
+	clseq       uint64                  // The current last seq being proposed to the NRG layer.
+	clfs        uint64                  // The count (offset) of the number of failed NRG sequences used to compute clseq.
+	clLagWarned time.Time               // Last time a high message lag warning was emitted. Guarded by clMu.
 	lqsent    time.Time               // The time at which the last lost quorum advisory was sent. Used to rate limit.
 	uch       chan struct{}           // The channel to signal updates to the monitor routine.
 	inMonitor bool                    // True if the monitor routine has been started.
@@ -1782,6 +1783,21 @@ func (mset *stream) setCLFS(clfs uint64) {
 	mset.clMu.Lock()
 	mset.clfs = clfs
 	mset.clMu.Unlock()
+}
+
+// shouldWarnHighLagLocked reports whether the stream has exceeded streamLagWarnThreshold
+// and at least streamLagWarnInterval has elapsed since the previous warning.
+// mset.clMu lock must be held.
+func (mset *stream) shouldWarnHighLagLocked(lseq uint64) bool {
+	if mset.clseq-(lseq+mset.clfs) <= streamLagWarnThreshold {
+		return false
+	}
+	now := time.Now()
+	if !mset.clLagWarned.IsZero() && now.Sub(mset.clLagWarned) < streamLagWarnInterval {
+		return false
+	}
+	mset.clLagWarned = now
+	return true
 }
 
 func (mset *stream) lastSeq() uint64 {
@@ -8153,20 +8169,21 @@ func (mset *stream) processJetStreamAtomicBatchMsg(batchId, subject, reply strin
 		mset.mu.Unlock()
 		// Do a single multi proposal. This ensures we get to push all entries to the proposal queue in-order
 		// and not interleaved with other proposals.
+		var warnLag bool
 		if err = node.ProposeMulti(term, entries); err == nil {
 			diff.commit(mset)
 			mset.trackReplicationTraffic(node, sz, r)
 
 			// Check to see if we are being overrun.
 			// TODO(dlc) - Make this a limit where we drop messages to protect ourselves, but allow to be configured.
-			if mset.clseq-(lseq+mset.clfs) > streamLagWarnThreshold {
-				lerr := fmt.Errorf("JetStream stream '%s > %s' has high message lag", jsa.acc().Name, name)
-				s.RateLimitWarnf("%s", lerr.Error())
-			}
+			warnLag = mset.shouldWarnHighLagLocked(lseq)
 		} else {
 			mset.clseq = oclseq
 		}
 		mset.clMu.Unlock()
+		if warnLag {
+			s.RateLimitWarnf("JetStream stream '%s > %s' has high message lag", jsa.acc().Name, name)
+		}
 	}
 	b.cleanupLocked(batchId, batches)
 	batches.mu.Unlock()
@@ -8480,8 +8497,11 @@ func (mset *stream) processJetStreamFastBatchMsg(batch *FastBatch, subject, repl
 		}
 		return err
 	}
-	err = commitSingleMsg(diff, mset, subject, reply, hdr, msg, name, jsa, mt, node, term, r, lseq)
+	warnLag, err := commitSingleMsg(diff, mset, subject, reply, hdr, msg, mt, node, term, r, lseq)
 	mset.clMu.Unlock()
+	if warnLag {
+		mset.srv.RateLimitWarnf("JetStream stream '%s > %s' has high message lag", jsa.acc().Name, name)
+	}
 	return err
 }
 
