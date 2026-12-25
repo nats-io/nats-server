@@ -5517,9 +5517,10 @@ func (c *client) isLeafEcho(sub *subscription, leafOrigin string, importedFromSe
 }
 
 // isIsolatedLeafDelivery reports whether a leaf-originated message should be
-// suppressed for an isolated leafnode connection.
+// suppressed for an isolated leafnode connection. Imported messages (service
+// or stream) are allowed through.
 func (c *client) isIsolatedLeafDelivery(sub *subscription, leafOrigin string, importedFromService bool) bool {
-	return !importedFromService && sub.client.isIsolatedLeafNode() && (c.kind == LEAF || leafOrigin != _EMPTY_)
+	return !importedFromService && sub.im == nil && sub.client.isIsolatedLeafNode() && (c.kind == LEAF || leafOrigin != _EMPTY_)
 }
 
 // Imported messages may go back to their origin leafnode cluster, which never saw them in this account.
