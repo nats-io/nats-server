@@ -615,6 +615,9 @@ func (s *Server) createMQTTClient(conn net.Conn, ws *websocket) *client {
 	// client, but disable verbose and pedantic (by not setting them).
 	c.opts.Echo = true
 
+	c.mu.Lock()
+	c.assignCID()
+	c.mu.Unlock()
 	c.registerWithAccount(s.globalAccount())
 
 	s.mu.Lock()

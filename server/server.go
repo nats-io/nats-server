@@ -4101,6 +4101,9 @@ func (s *Server) createClientEx(conn net.Conn, inProcess bool) *client {
 		iproc: inProcess,
 	}
 
+	c.mu.Lock()
+	c.assignCID()
+	c.mu.Unlock()
 	c.registerWithAccount(s.globalAccount())
 
 	var info Info

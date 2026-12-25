@@ -7372,6 +7372,68 @@ func TestMonitorConnzAccountRace(t *testing.T) {
 	c.mu.Unlock()
 }
 
+// Must be run with -race.
+func TestMonitorConnzAccountCidRace(t *testing.T) {
+	opts := DefaultOptions()
+	opts.Host = "127.0.0.1"
+	opts.Port = -1
+	opts.NoSystemAccount = true
+	s := RunServer(opts)
+	defer s.Shutdown()
+
+	const (
+		workers        = 4
+		connsPerWorker = 150
+		rounds         = 10
+	)
+
+	for range rounds {
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+
+		// Reader: account-filtered Connz walks a.clients and reads client.cid
+		// while new clients may still be initializing their cid.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					if _, err := s.Connz(&ConnzOptions{Account: DEFAULT_GLOBAL_ACCOUNT}); err != nil {
+						t.Errorf("Connz error: %v", err)
+						return
+					}
+				}
+			}
+		}()
+
+		// Writers: open and close clients through createClientEx.
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range connsPerWorker {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					nc, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+					if err == nil {
+						nc.Close()
+					}
+				}
+			}()
+		}
+
+		time.Sleep(500 * time.Millisecond)
+		close(stop)
+		wg.Wait()
+	}
+}
+
 func TestConnzClosedSubsDetailNoSharedMutation(t *testing.T) {
 	s := runMonitorServer()
 	defer s.Shutdown()
