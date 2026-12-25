@@ -13674,7 +13674,10 @@ func (mset *stream) stateSnapshotLocked() []byte {
 }
 
 // To warn when we are getting too far behind from what has been proposed vs what has been committed.
-const streamLagWarnThreshold = 10_000
+const (
+	streamLagWarnThreshold = 10_000
+	streamLagWarnInterval  = time.Second
+)
 
 // processClusteredInboundMsg will propose the inbound message to the underlying raft group.
 func (mset *stream) processClusteredInboundMsg(subject, reply string, hdr, msg []byte, mt *msgTrace, sourced bool) (retErr error) {
@@ -13795,8 +13798,11 @@ func (mset *stream) processClusteredInboundMsg(subject, reply string, hdr, msg [
 		return err
 	}
 
-	err = commitSingleMsg(diff, mset, subject, reply, hdr, msg, name, jsa, mt, node, term, r, lseq)
+	warnLag, err := commitSingleMsg(diff, mset, subject, reply, hdr, msg, mt, node, term, r, lseq)
 	mset.clMu.Unlock()
+	if warnLag {
+		mset.srv.RateLimitWarnf("JetStream stream '%s > %s' has high message lag", jsa.acc().Name, name)
+	}
 	return err
 }
 

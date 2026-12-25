@@ -1122,15 +1122,16 @@ func recalculateClusteredSeq(mset *stream, needStreamLock bool) (lseq uint64) {
 
 // commitSingleMsg commits and proposes a single message to the node.
 // This is reused both for normal publishing into a stream, and for fast batch publishing.
-// mset.clMu lock must be held.
+// mset.clMu lock must be held. The returned bool reports whether the caller should emit a
+// high-message-lag warning after releasing mset.clMu.
 func commitSingleMsg(
-	diff *batchStagedDiff, mset *stream, subject string, reply string, hdr []byte, msg []byte, name string,
-	jsa *jsAccount, mt *msgTrace, node RaftNode, term uint64, replicas int, lseq uint64,
-) error {
+	diff *batchStagedDiff, mset *stream, subject string, reply string, hdr []byte, msg []byte,
+	mt *msgTrace, node RaftNode, term uint64, replicas int, lseq uint64,
+) (bool, error) {
 	// Do proposal.
 	esm := encodeStreamMsgAllowCompress(subject, reply, hdr, msg, mset.clseq, time.Now().UnixNano(), false)
 	if err := node.Propose(term, esm); err != nil {
-		return err
+		return false, err
 	}
 
 	var mtKey uint64
@@ -1148,9 +1149,5 @@ func commitSingleMsg(
 
 	// Check to see if we are being overrun.
 	// TODO(dlc) - Make this a limit where we drop messages to protect ourselves, but allow to be configured.
-	if mset.clseq-(lseq+mset.clfs) > streamLagWarnThreshold {
-		lerr := fmt.Errorf("JetStream stream '%s > %s' has high message lag", jsa.acc().Name, name)
-		mset.srv.RateLimitWarnf("%s", lerr.Error())
-	}
-	return nil
+	return mset.shouldWarnHighLagLocked(lseq), nil
 }
