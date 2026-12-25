@@ -5557,6 +5557,49 @@ func TestMQTTWillRetainPermViolation(t *testing.T) {
 	testMQTTDisconnect(t, mcs, nil)
 }
 
+func TestMQTTRetainedMsgReloadWithoutPublishPermissions(t *testing.T) {
+	template := `
+		port: -1
+		jetstream {
+			store_dir = %q
+		}
+		server_name: mqtt
+		authorization {
+			users = [
+				{user: mqtt, password: pass, permissions: {subscribe: ["foo", "%s"]}}
+			]
+		}
+		mqtt {
+			port: -1
+		}
+	`
+	tdir := t.TempDir()
+	conf := createConfFile(t, fmt.Appendf(nil, template, tdir, "bar"))
+
+	s, o := RunServerWithConfig(conf)
+	defer testMQTTShutdownServer(s)
+
+	ci := &mqttConnInfo{cleanSess: true, user: "mqtt", pass: "pass"}
+	mc, r := testMQTTConnect(t, ci, o.MQTT.Host, o.MQTT.Port)
+	defer mc.Close()
+	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
+	testMQTTPublish(t, mc, r, 1, false, true, "foo", 1, []byte("msg"))
+	testMQTTDisconnect(t, mc, nil)
+	mc.Close()
+
+	// The user has no publish permissions, so it can publish on any subject
+	// and the reload must neither fail nor remove the retained message.
+	reloadUpdateConfig(t, s, conf, fmt.Sprintf(template, tdir, "baz"))
+
+	mcs, rs := testMQTTConnect(t, ci, o.MQTT.Host, o.MQTT.Port)
+	defer mcs.Close()
+	testMQTTCheckConnAck(t, rs, mqttConnAckRCConnectionAccepted, false)
+	testMQTTSub(t, 1, mcs, rs, []*mqttFilter{{filter: "foo", qos: 1}}, []byte{1})
+	pflags, _ := testMQTTGetPubMsg(t, mcs, rs, "foo", []byte("msg"))
+	require_True(t, mqttIsRetained(pflags))
+	testMQTTDisconnect(t, mcs, nil)
+}
+
 func TestMQTTPublishRetain(t *testing.T) {
 	o := testMQTTDefaultOptions()
 	s := testMQTTRunServer(t, o)
