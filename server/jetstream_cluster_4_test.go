@@ -13626,3 +13626,153 @@ func TestJetStreamClusterConsumerAssignmentNormalizedOnApply(t *testing.T) {
 		return nil
 	})
 }
+
+func TestJetStreamClusterInflightCleanupAfterLeaderChange(t *testing.T) {
+	t.Run("concurrent commit", testJetStreamClusterInflightCleanupConcurrentCommit)
+
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	nc, js := jsClientConnectNewAPI(t, c.randomServer())
+	defer nc.Close()
+	ctx := t.Context()
+	_, err := js.CreateStream(ctx, jetstream.StreamConfig{
+		Name:             "TEST",
+		Subjects:         []string{"foo.>"},
+		Replicas:         3,
+		Storage:          jetstream.MemoryStorage,
+		SubjectTransform: &jetstream.SubjectTransformConfig{Source: "foo.>", Destination: "bar.>"},
+	})
+	require_NoError(t, err)
+
+	pa, err := js.Publish(ctx, "foo.check", nil, jetstream.WithExpectLastSequencePerSubject(0))
+	require_NoError(t, err)
+	target := c.randomNonStreamLeader(globalAccountName, "TEST")
+	require_NotNil(t, target)
+
+	publishCtx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer func() {
+		cancel()
+		wg.Wait()
+	}()
+	started := make(chan error, 2)
+	for worker := range 2 {
+		wg.Go(func() {
+			for i := 0; ; i++ {
+				// Each subject is new, and publish errors are expected during leader changes.
+				_, err := js.Publish(publishCtx, fmt.Sprintf("foo.%d.%d", worker, i), nil, jetstream.WithExpectLastSequencePerSubject(0))
+				if i == 0 {
+					started <- err
+				}
+				if publishCtx.Err() != nil {
+					return
+				}
+			}
+		})
+	}
+	for range 2 {
+		require_NoError(t, <-started)
+	}
+	c.stepDownStreamLeader(nc, globalAccountName, "TEST", target)
+	cancel()
+	wg.Wait()
+
+	_, err = js.Publish(ctx, "foo.check", nil, jetstream.WithExpectLastSequencePerSubject(pa.Sequence))
+	require_NoError(t, err)
+
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		for _, s := range c.servers {
+			mset, err := s.globalAccount().lookupStream("TEST")
+			if err != nil {
+				return err
+			}
+			mset.clMu.Lock()
+			pending := len(mset.inflightTransform) + len(mset.inflight) + len(mset.clusteredCounterTotal) +
+				len(mset.expectedPerSubjectSequence) + len(mset.expectedPerSubjectInProcess)
+			mset.clMu.Unlock()
+			if pending != 0 {
+				return fmt.Errorf("expected no inflight state on %s, got %d entries", s, pending)
+			}
+		}
+		return nil
+	})
+}
+
+func testJetStreamClusterInflightCleanupConcurrentCommit(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	mset, err := s.globalAccount().addStream(&StreamConfig{
+		Name:             "TEST",
+		Subjects:         []string{"foo.>"},
+		Storage:          MemoryStorage,
+		SubjectTransform: &SubjectTransformConfig{Source: "foo.>", Destination: "bar.>"},
+	})
+	require_NoError(t, err)
+	js := s.getJetStream()
+
+	stored := make(chan uint64)
+	committing := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for seq := range stored {
+			// Stage the next proposal while the previous entry is being applied.
+			diff := &batchStagedDiff{
+				inflight:           map[string]*inflightSubjectRunningTotal{"bar.next": {bytes: memStoreMsgSizeRaw(len("bar.next"), 0, 0), ops: 1}},
+				inflightTransform:  map[uint64]string{seq: "bar.next"},
+				counter:            map[string]*msgCounterRunningTotal{"bar.next": {total: big.NewInt(1), ops: 1}},
+				expectedPerSubject: map[string]*batchExpectedPerSubject{"bar.next": {clseq: seq}},
+			}
+			mset.clMu.Lock()
+			committing <- struct{}{}
+			diff.commit(mset)
+			mset.clMu.Unlock()
+		}
+	})
+	defer func() {
+		mset.store.RegisterStorageUpdates(mset.storeUpdates)
+		close(stored)
+		wg.Wait()
+	}()
+
+	// Synchronize with the proposal after storing the previous entry, before its inflight cleanup.
+	mset.store.RegisterStorageUpdates(func(md, bd int64, seq uint64, subj string) {
+		mset.storeUpdates(md, bd, seq, subj)
+		if md == 1 && subj == "bar.previous" {
+			stored <- seq
+			<-committing
+		}
+	})
+	apply := func(subject string, lseq uint64) {
+		t.Helper()
+		msg := encodeStreamMsg(subject, _EMPTY_, nil, nil, lseq, time.Now().UnixNano(), false)
+		mset.isolateMu.Lock()
+		err := js.applyStreamMsgOp(mset, streamMsgOp, msg[1:], false, false)
+		mset.isolateMu.Unlock()
+		require_NoError(t, err)
+	}
+	inflight := func() [5]int {
+		mset.clMu.Lock()
+		defer mset.clMu.Unlock()
+		return [5]int{len(mset.inflightTransform), len(mset.inflight), len(mset.clusteredCounterTotal),
+			len(mset.expectedPerSubjectSequence), len(mset.expectedPerSubjectInProcess)}
+	}
+
+	const iterations = 200
+	for i := range uint64(iterations) {
+		// Simulate the apply goroutine clearing clustered state on a leader change.
+		mset.clMu.Lock()
+		mset.inflightTransform = nil
+		mset.inflight = nil
+		mset.clusteredCounterTotal = nil
+		mset.expectedPerSubjectSequence = nil
+		mset.expectedPerSubjectInProcess = nil
+		mset.clMu.Unlock()
+
+		apply("foo.previous", 2*i)
+		require_Equal(t, inflight(), [5]int{1, 1, 1, 1, 1})
+		apply("foo.next", 2*i+1)
+		require_Equal(t, inflight(), [5]int{})
+	}
+	require_Equal(t, mset.store.State().LastSeq, uint64(2*iterations))
+}
