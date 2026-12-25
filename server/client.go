@@ -721,10 +721,17 @@ func (c *client) setTraceLevel() {
 	}
 }
 
+// assignCID sets the connection id if not already set. Lock should be held.
+func (c *client) assignCID() {
+	if c.cid == 0 {
+		c.cid = atomic.AddUint64(&c.srv.gcid, 1)
+	}
+}
+
 // Lock should be held
 func (c *client) initClient() {
 	s := c.srv
-	c.cid = atomic.AddUint64(&s.gcid, 1)
+	c.assignCID()
 
 	// Outbound data structure setup
 	c.out.sg = sync.NewCond(&c.mu)

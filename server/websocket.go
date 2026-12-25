@@ -1410,6 +1410,9 @@ func (s *Server) createWSClient(conn net.Conn, ws *websocket) *client {
 
 	c := &client{srv: s, nc: conn, opts: defaultOpts, mpay: maxPay, msubs: maxSubs, start: now, last: now, ws: ws}
 
+	c.mu.Lock()
+	c.assignCID()
+	c.mu.Unlock()
 	c.registerWithAccount(s.globalAccount())
 
 	var info Info
