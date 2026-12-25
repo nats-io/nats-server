@@ -960,34 +960,26 @@ func TestJetStreamClusterStreamLagWarning(t *testing.T) {
 	}
 }
 
-func TestStreamShouldWarnHighLagLocked(t *testing.T) {
+func TestJetStreamClusterStreamShouldWarnHighLagLocked(t *testing.T) {
 	mset := &stream{
 		clseq: streamLagWarnThreshold,
 		clfs:  0,
 	}
 
 	// At or below threshold: never warn.
-	if mset.shouldWarnHighLagLocked(0) {
-		t.Fatalf("expected no warning at threshold")
-	}
+	require_False(t, mset.shouldWarnHighLagLocked(0))
 
 	// Above threshold: warn on first breach, then suppress within streamLagWarnInterval.
 	mset.clseq = streamLagWarnThreshold + 1
-	if !mset.shouldWarnHighLagLocked(0) {
-		t.Fatalf("expected warning on first threshold breach")
-	}
+	require_True(t, mset.shouldWarnHighLagLocked(0))
 	for range 100 {
 		mset.clseq++
-		if mset.shouldWarnHighLagLocked(0) {
-			t.Fatalf("expected warning to be rate-limited within interval")
-		}
+		require_False(t, mset.shouldWarnHighLagLocked(0))
 	}
 
 	// Once the interval elapses, allow the next warning.
 	mset.clLagWarned = mset.clLagWarned.Add(-streamLagWarnInterval)
-	if !mset.shouldWarnHighLagLocked(0) {
-		t.Fatalf("expected warning after interval elapsed")
-	}
+	require_True(t, mset.shouldWarnHighLagLocked(0))
 }
 
 // https://github.com/nats-io/nats-server/issues/3603
