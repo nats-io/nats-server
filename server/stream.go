@@ -877,27 +877,9 @@ func (a *Account) addStreamWithAssignmentAndMode(config *StreamConfig, fsConfig 
 		return nil, ApiErrors[JSStreamReplicasNotSupportedErr]
 	}
 
-	// Make sure we are ok when these are done in parallel.
-	// We used to call Add(1) in the "else" clause of the "if loaded"
-	// statement. This caused a data race because it was possible
-	// that one go routine stores (with count==0) and another routine
-	// gets "loaded==true" and calls wg.Wait() while the other routine
-	// then calls wg.Add(1). It also could mean that two routines execute
-	// the rest of the code concurrently.
-	swg := &sync.WaitGroup{}
-	swg.Add(1)
-	v, loaded := jsa.inflight.LoadOrStore(cfg.Name, swg)
-	wg := v.(*sync.WaitGroup)
-	if loaded {
-		wg.Wait()
-		// This waitgroup is "thrown away" (since there was an existing one).
-		swg.Done()
-	} else {
-		defer func() {
-			jsa.inflight.Delete(cfg.Name)
-			wg.Done()
-		}()
-	}
+	// Make sure we are ok when these are done in parallel, including against a
+	// concurrent delete that has not yet finished removing the stream directory.
+	defer jsa.acquireInflight(cfg.Name)()
 
 	// Note that isClustered will be false during recovery, even if we're part of a cluster. It shouldn't be used then.
 	js, isClustered := jsa.jetStreamAndClustered()
@@ -1199,7 +1181,7 @@ func (a *Account) addStreamWithAssignmentAndMode(config *StreamConfig, fsConfig 
 	// This can be called though before we actually setup clustering, so check both.
 	if singleServerMode {
 		if err := mset.setLeader(true, 0); err != nil {
-			mset.stop(true, false)
+			mset.stopInternal(true, false, false)
 			return nil, err
 		}
 	}
@@ -8843,14 +8825,39 @@ func (mset *stream) delete() error {
 	return mset.stop(true, true)
 }
 
+// acquireInflight serializes create and delete operations for the named stream.
+// The returned function must be called once the operation completes.
+func (jsa *jsAccount) acquireInflight(name string) func() {
+	swg := &sync.WaitGroup{}
+	swg.Add(1)
+	for {
+		v, loaded := jsa.inflight.LoadOrStore(name, swg)
+		if !loaded {
+			return func() {
+				jsa.inflight.Delete(name)
+				swg.Done()
+			}
+		}
+		v.(*sync.WaitGroup).Wait()
+	}
+}
+
 // Internal function to stop or delete the stream.
 func (mset *stream) stop(deleteFlag, advisory bool) error {
+	return mset.stopInternal(deleteFlag, advisory, deleteFlag)
+}
+
+func (mset *stream) stopInternal(deleteFlag, advisory, holdInflight bool) error {
 	mset.mu.RLock()
 	js, jsa, name, offlineReason := mset.js, mset.jsa, mset.cfg.Name, mset.offlineReason
 	mset.mu.RUnlock()
 
 	if jsa == nil {
 		return NewJSNotEnabledForAccountError()
+	}
+
+	if deleteFlag && holdInflight {
+		defer jsa.acquireInflight(name)()
 	}
 
 	isShuttingDown := js.isShuttingDown()
