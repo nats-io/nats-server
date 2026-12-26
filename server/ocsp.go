@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -179,8 +180,7 @@ func (oc *OCSPMonitor) getRemoteStatus() ([]byte, *ocsp.Response, error) {
 		overrideURLs = config.OverrideURLs
 	}
 	getRequestBytes := func(u string, reqDER []byte, hc *http.Client) ([]byte, error) {
-		reqEnc := base64.StdEncoding.EncodeToString(reqDER)
-		u = fmt.Sprintf("%s/%s", u, reqEnc)
+		u = buildOCSPGetURL(u, reqDER)
 		start := time.Now()
 		resp, err := hc.Get(u)
 		if err != nil {
@@ -190,8 +190,8 @@ func (oc *OCSPMonitor) getRemoteStatus() ([]byte, *ocsp.Response, error) {
 
 		oc.srv.Debugf("Received OCSP response (method=GET, status=%v, url=%s, duration=%.3fs)",
 			resp.StatusCode, u, time.Since(start).Seconds())
-		if resp.StatusCode > 299 {
-			return nil, fmt.Errorf("non-ok http status on GET request (reqlen=%d): %d", len(reqEnc), resp.StatusCode)
+		if resp.StatusCode < 200 || resp.StatusCode > 299 {
+			return nil, fmt.Errorf("non-ok http status on GET request (reqlen=%d): %d", base64.StdEncoding.EncodedLen(len(reqDER)), resp.StatusCode)
 		}
 		return io.ReadAll(resp.Body)
 	}
@@ -212,7 +212,7 @@ func (oc *OCSPMonitor) getRemoteStatus() ([]byte, *ocsp.Response, error) {
 
 		oc.srv.Debugf("Received OCSP response (method=POST, status=%v, url=%s, duration=%.3fs)",
 			resp.StatusCode, u, time.Since(start).Seconds())
-		if resp.StatusCode > 299 {
+		if resp.StatusCode < 200 || resp.StatusCode > 299 {
 			return nil, fmt.Errorf("non-ok http status on POST request (reqlen=%d): %d", len(body), resp.StatusCode)
 		}
 		return io.ReadAll(resp.Body)
@@ -279,6 +279,13 @@ func (oc *OCSPMonitor) getRemoteStatus() ([]byte, *ocsp.Response, error) {
 	oc.mu.Unlock()
 
 	return raw, resp, nil
+}
+
+// buildOCSPGetURL builds an RFC 6960 Appendix A.1 OCSP GET request URL
+// with the base64-encoded DER request percent-encoded in the path segment.
+func buildOCSPGetURL(responderURL string, reqDER []byte) string {
+	reqEnc := base64.StdEncoding.EncodeToString(reqDER)
+	return fmt.Sprintf("%s/%s", strings.TrimSuffix(responderURL, "/"), url.QueryEscape(reqEnc))
 }
 
 func (oc *OCSPMonitor) run() {
