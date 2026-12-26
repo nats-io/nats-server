@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -2746,4 +2747,22 @@ func TestBuildinfoFormatRevision(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBuildOCSPGetURL(t *testing.T) {
+	// Standard base64 of these bytes is "+//+Pj8=", exercising '+', '/', and '='.
+	der := []byte{0xfb, 0xff, 0xfe, 0x3e, 0x3f}
+	want := "http://ocsp.example.com/%2B%2F%2F%2BPj8%3D"
+
+	require_Equal(t, buildOCSPGetURL("http://ocsp.example.com/", der), want)
+
+	got := buildOCSPGetURL("http://ocsp.example.com", der)
+	require_Equal(t, got, want)
+
+	idx := strings.LastIndexByte(got, '/')
+	unescaped, err := url.QueryUnescape(got[idx+1:])
+	require_NoError(t, err)
+	decoded, err := base64.StdEncoding.DecodeString(unescaped)
+	require_NoError(t, err)
+	require_True(t, bytes.Equal(decoded, der))
 }
