@@ -606,6 +606,7 @@ type stream struct {
 	active    bool                    // Indicates that there are active internal subscriptions (for the subject filters)
 	// and/or mirror/sources consumers are scheduled to be established or already started.
 	closed        atomic.Bool // Set to true when stop() is called on the stream.
+	deleted       atomic.Bool // Set to true when stop() deletes the stream.
 	cisrun        atomic.Bool // Indicates one checkInterestState is already running.
 	restoring     bool
 	restoreLeader bool
@@ -852,6 +853,25 @@ func (a *Account) addStreamWithAssignment(config *StreamConfig, fsConfig *FileSt
 	return a.addStreamWithAssignmentAndMode(config, fsConfig, sa, pedantic, recovering, false)
 }
 
+// acquireStreamInflight serializes create, stop, and delete operations for the
+// same stream name within an account so a recreated stream cannot overlap with
+// an ongoing stop or directory removal of the previous stream.
+func (jsa *jsAccount) acquireStreamInflight(name string) func() {
+	swg := &sync.WaitGroup{}
+	swg.Add(1)
+	for {
+		v, loaded := jsa.inflight.LoadOrStore(name, swg)
+		if !loaded {
+			break
+		}
+		v.(*sync.WaitGroup).Wait()
+	}
+	return func() {
+		jsa.inflight.Delete(name)
+		swg.Done()
+	}
+}
+
 func (a *Account) addStreamWithAssignmentAndMode(config *StreamConfig, fsConfig *FileStoreConfig, sa *streamAssignment, pedantic, recovering, restoring bool) (*stream, error) {
 	s, jsa, err := a.checkForJetStream()
 	if err != nil {
@@ -877,27 +897,9 @@ func (a *Account) addStreamWithAssignmentAndMode(config *StreamConfig, fsConfig 
 		return nil, ApiErrors[JSStreamReplicasNotSupportedErr]
 	}
 
-	// Make sure we are ok when these are done in parallel.
-	// We used to call Add(1) in the "else" clause of the "if loaded"
-	// statement. This caused a data race because it was possible
-	// that one go routine stores (with count==0) and another routine
-	// gets "loaded==true" and calls wg.Wait() while the other routine
-	// then calls wg.Add(1). It also could mean that two routines execute
-	// the rest of the code concurrently.
-	swg := &sync.WaitGroup{}
-	swg.Add(1)
-	v, loaded := jsa.inflight.LoadOrStore(cfg.Name, swg)
-	wg := v.(*sync.WaitGroup)
-	if loaded {
-		wg.Wait()
-		// This waitgroup is "thrown away" (since there was an existing one).
-		swg.Done()
-	} else {
-		defer func() {
-			jsa.inflight.Delete(cfg.Name)
-			wg.Done()
-		}()
-	}
+	// Serialize concurrent creates, stops, and deletes for the same stream name.
+	release := jsa.acquireStreamInflight(cfg.Name)
+	defer release()
 
 	// Note that isClustered will be false during recovery, even if we're part of a cluster. It shouldn't be used then.
 	js, isClustered := jsa.jetStreamAndClustered()
@@ -1144,7 +1146,7 @@ func (a *Account) addStreamWithAssignmentAndMode(config *StreamConfig, fsConfig 
 	}
 	if err := mset.setupStore(fsCfg, recovering || restoring); err != nil {
 		// Resources have not been reserved, and an existing directory may contain recovery data.
-		mset.stop(false, false)
+		mset.doStop(false, false, js.isShuttingDown())
 		if removeStoreDir {
 			os.RemoveAll(storeDir)
 		}
@@ -1199,7 +1201,7 @@ func (a *Account) addStreamWithAssignmentAndMode(config *StreamConfig, fsConfig 
 	// This can be called though before we actually setup clustering, so check both.
 	if singleServerMode {
 		if err := mset.setLeader(true, 0); err != nil {
-			mset.stop(true, false)
+			mset.doStop(true, false, js.isShuttingDown())
 			return nil, err
 		}
 	}
@@ -8846,6 +8848,26 @@ func (mset *stream) delete() error {
 // Internal function to stop or delete the stream.
 func (mset *stream) stop(deleteFlag, advisory bool) error {
 	mset.mu.RLock()
+	js, jsa, name := mset.js, mset.jsa, mset.cfg.Name
+	mset.mu.RUnlock()
+
+	if jsa == nil {
+		return NewJSNotEnabledForAccountError()
+	}
+
+	// Capture shuttingDown before deciding whether to serialize on jsa.inflight.
+	// During shutdown, a non-delete stop waits on monitorStream via stopMonitoring(),
+	// which could otherwise deadlock with a monitor goroutine deleting the stream.
+	isShuttingDown := js.isShuttingDown()
+	if deleteFlag || !isShuttingDown {
+		release := jsa.acquireStreamInflight(name)
+		defer release()
+	}
+	return mset.doStop(deleteFlag, advisory, isShuttingDown)
+}
+
+func (mset *stream) doStop(deleteFlag, advisory, isShuttingDown bool) error {
+	mset.mu.RLock()
 	js, jsa, name, offlineReason := mset.js, mset.jsa, mset.cfg.Name, mset.offlineReason
 	mset.mu.RUnlock()
 
@@ -8853,12 +8875,14 @@ func (mset *stream) stop(deleteFlag, advisory bool) error {
 		return NewJSNotEnabledForAccountError()
 	}
 
-	isShuttingDown := js.isShuttingDown()
+	if mset.deleted.Load() || (deleteFlag && mset.deleted.Swap(true)) {
+		return nil
+	}
 
 	// Remove from our account map first.
 	jsa.mu.Lock()
 	// Preserve in the account if it's marked offline, to have it remain queryable.
-	if deleteFlag || offlineReason == _EMPTY_ {
+	if (deleteFlag || offlineReason == _EMPTY_) && jsa.streams[name] == mset {
 		delete(jsa.streams, name)
 	}
 	accName := jsa.account.Name

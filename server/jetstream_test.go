@@ -29036,6 +29036,113 @@ func TestJetStreamConcurrentDeleteAndCreateStream(t *testing.T) {
 	require_NoError(t, js.DeleteStream(name2))
 }
 
+func TestJetStreamConcurrentDeleteAndCreateSameStream(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	ncDel := clientConnectToServer(t, s)
+	defer ncDel.Close()
+	jsDel, err := jetstream.New(ncDel)
+	require_NoError(t, err)
+
+	ncCreate := clientConnectToServer(t, s)
+	defer ncCreate.Close()
+	jsCreate, err := jetstream.New(ncCreate)
+	require_NoError(t, err)
+
+	cfg := jetstream.StreamConfig{
+		Name:        "TEST",
+		Subjects:    []string{"test.*"},
+		Storage:     jetstream.FileStorage,
+		Compression: jetstream.S2Compression,
+	}
+
+	ctx := t.Context()
+	for attempt := 1; attempt <= 200; attempt++ {
+		st, err := jsCreate.CreateStream(ctx, cfg)
+		require_NoError(t, err)
+
+		for j := range 3 {
+			_, err := st.CreateConsumer(ctx, jetstream.ConsumerConfig{
+				Durable: fmt.Sprintf("C%d", j),
+			})
+			require_NoError(t, err)
+		}
+		for j := range 5 {
+			_, err := jsCreate.Publish(ctx, "test.a", fmt.Appendf(nil, `{"i":%d}`, j))
+			require_NoError(t, err)
+		}
+
+		origCreated := st.CachedInfo().Created
+		doneDel := make(chan error, 1)
+		go func() {
+			doneDel <- jsDel.DeleteStream(ctx, cfg.Name)
+		}()
+
+		var recreated jetstream.Stream
+		for range 50 {
+			cs, err := jsCreate.CreateStream(ctx, cfg)
+			if err != nil {
+				continue
+			}
+			inf, err := cs.Info(ctx)
+			if err == nil && inf.Created.After(origCreated) {
+				recreated = cs
+				break
+			}
+		}
+
+		require_NoError(t, <-doneDel)
+		if recreated == nil {
+			recreated, err = jsCreate.CreateStream(ctx, cfg)
+			require_NoError(t, err)
+		}
+
+		inf, err := recreated.Info(ctx)
+		require_NoError(t, err)
+		require_Equal(t, inf.State.Msgs, 0)
+		require_Equal(t, inf.State.LastSeq, 0)
+
+		pubCtx, cancel := context.WithTimeout(ctx, time.Second)
+		ack, err := jsCreate.Publish(pubCtx, "test.a", []byte(`{"probe":1}`))
+		cancel()
+		require_NoError(t, err)
+		require_Equal(t, ack.Sequence, 1)
+
+		require_NoError(t, jsDel.DeleteStream(ctx, cfg.Name))
+	}
+
+	// Deleting an already-deleted stream reference must not remove or wipe a recreated stream.
+	acc := s.GlobalAccount()
+	mset, err := acc.addStream(&StreamConfig{
+		Name:     cfg.Name,
+		Subjects: cfg.Subjects,
+		Storage:  FileStorage,
+	})
+	require_NoError(t, err)
+	require_NoError(t, mset.delete())
+
+	mset2, err := acc.addStream(&StreamConfig{
+		Name:     cfg.Name,
+		Subjects: cfg.Subjects,
+		Storage:  FileStorage,
+	})
+	require_NoError(t, err)
+	require_NoError(t, mset.delete())
+
+	got, err := acc.lookupStream(cfg.Name)
+	require_NoError(t, err)
+	require_True(t, got == mset2)
+
+	pubCtx, cancel := context.WithTimeout(ctx, time.Second)
+	ack, err := jsCreate.Publish(pubCtx, "test.a", []byte(`{"probe":2}`))
+	cancel()
+	require_NoError(t, err)
+	require_Equal(t, ack.Sequence, 1)
+
+	require_NoError(t, mset2.delete())
+}
+
 // All sources share one inbound queue. A message rejected for one source must not
 // drop the messages of other sources behind it, or those get their consumer recreated too.
 func TestJetStreamSourceRejectedMsgKeepsRestOfBatch(t *testing.T) {
