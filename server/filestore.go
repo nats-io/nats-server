@@ -193,9 +193,10 @@ type fileStore struct {
 	syncMu      sync.Mutex // Serializes background and explicit block syncs.
 	cfg         FileStreamInfo
 	fcfg        FileStoreConfig
-	syncAlways  atomic.Bool // Effective SyncAlways behavior for lock-free reads.
-	syncOnFlush atomic.Bool // Effective sync on flush behavior. True only if SyncAlways and replicas > 1.
-	logBacked   bool        // Writes are backed by the stream's Raft log, which relaxes SyncAlways and allows async flush.
+	syncAlways  atomic.Bool   // Effective SyncAlways behavior for lock-free reads.
+	syncOnFlush atomic.Bool   // Effective sync on flush behavior. True only if SyncAlways and replicas > 1.
+	compression atomic.Uint32 // Effective compression algorithm for lock-free reads.
+	logBacked   bool          // Writes are backed by the stream's Raft log, which relaxes SyncAlways and allows async flush.
 	prf         keyGen
 	oldprf      keyGen
 	aek         cipher.AEAD
@@ -475,6 +476,7 @@ func newFileStoreWithCreatedAndMode(fcfg FileStoreConfig, cfg StreamConfig, crea
 	}
 	fs.syncAlways.Store(fcfg.SyncAlways && !fcfg.SyncOnFlush)
 	fs.syncOnFlush.Store(fcfg.SyncOnFlush)
+	fs.compression.Store(uint32(fcfg.Compression))
 	// A replicated stream is created clustered, the stream updates it when its write mode changes.
 	fs.logBacked = cfg.Replicas > 1
 
@@ -825,6 +827,8 @@ func (fs *fileStore) UpdateConfig(cfg *StreamConfig) error {
 		fs.mu.Unlock()
 		return err
 	}
+	fs.fcfg.Compression = cfg.Compression
+	fs.compression.Store(uint32(cfg.Compression))
 
 	// Recover per-message state like TTLs and schedules.
 	if err := fs.recoverPerMessageState(); err != nil {
@@ -8280,7 +8284,7 @@ func (mb *msgBlock) recompressOnDiskIfNeeded() error {
 		return nil
 	}
 
-	alg := mb.fs.fcfg.Compression
+	alg := StoreCompression(mb.fs.compression.Load())
 
 	// Open up the file block and read in the entire contents into memory.
 	// One of two things will happen:
@@ -8349,7 +8353,7 @@ func (mb *msgBlock) atomicOverwriteFile(buf []byte, allowCompress bool) error {
 	}
 
 	alg := NoCompression
-	if calg := mb.fs.fcfg.Compression; calg != NoCompression && allowCompress {
+	if calg := StoreCompression(mb.fs.compression.Load()); calg != NoCompression && allowCompress {
 		alg = calg
 		// The original buffer at this point is uncompressed, so we will now compress
 		// it if needed. Note that if the selected algorithm is NoCompression, the

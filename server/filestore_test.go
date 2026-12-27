@@ -20300,3 +20300,316 @@ func TestFileStoreLoadLastSeqKVCreateRejectsUnreadableBlock(t *testing.T) {
 	require_True(t, err != nil)
 	require_True(t, s.JetStreamEnabled())
 }
+
+func TestFileStoreUpdateConfigCompression(t *testing.T) {
+	checkCompressed := func(mb *msgBlock) (bool, error) {
+		mb.mu.Lock()
+		defer mb.mu.Unlock()
+		buf, err := mb.loadBlock(nil)
+		if err != nil {
+			return false, err
+		}
+		if err = mb.encryptOrDecryptIfNeeded(buf); err != nil {
+			return false, err
+		}
+		var meta CompressionInfo
+		if n, err := meta.UnmarshalMetadata(buf); err != nil {
+			return false, err
+		} else if n == 0 {
+			return false, nil
+		}
+		return meta.Algorithm != NoCompression, nil
+	}
+
+	payloadFor := func(seq uint64) []byte {
+		return bytes.Repeat(fmt.Appendf(nil, "msg-%04d-", seq), 16)
+	}
+
+	verifyAllMsgs := func(t *testing.T, fs *fileStore, total uint64) {
+		t.Helper()
+		fs.mu.RLock()
+		for _, mb := range fs.blks {
+			mb.mu.Lock()
+			mb.clearCacheAndOffset()
+			mb.mu.Unlock()
+		}
+		fs.mu.RUnlock()
+
+		var smv StoreMsg
+		for seq := uint64(1); seq <= total; seq++ {
+			sm, err := fs.LoadMsg(seq, &smv)
+			require_NoError(t, err)
+			require_Equal(t, string(sm.msg), string(payloadFor(seq)))
+		}
+	}
+
+	for _, cipher := range []StoreCipher{NoCipher, AES, ChaCha} {
+		t.Run(cipher.String(), func(t *testing.T) {
+			fcfg := FileStoreConfig{
+				StoreDir:    t.TempDir(),
+				BlockSize:   512,
+				Cipher:      cipher,
+				Compression: NoCompression,
+			}
+			cfg := StreamConfig{
+				Name:        "TEST",
+				Subjects:    []string{"foo"},
+				Storage:     FileStorage,
+				Compression: NoCompression,
+			}
+			created := time.Now().UTC()
+			fs, err := newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+			require_NoError(t, err)
+			defer func() {
+				if fs != nil {
+					fs.Stop()
+				}
+			}()
+
+			var total uint64
+			rollToBlock := func(targetBlocks int) {
+				t.Helper()
+				for fs.numMsgBlocks() < targetBlocks {
+					seq, _, err := fs.StoreMsg("foo", nil, payloadFor(total+1), 0)
+					require_NoError(t, err)
+					total = seq
+				}
+			}
+
+			blockByIndex := func(idx uint32) *msgBlock {
+				t.Helper()
+				fs.mu.RLock()
+				defer fs.mu.RUnlock()
+				mb := fs.bim[idx]
+				require_NotNil(t, mb)
+				return mb
+			}
+
+			// Roll block 1 while compression is disabled.
+			rollToBlock(2)
+			mb1 := blockByIndex(1)
+			compressed, err := checkCompressed(mb1)
+			require_NoError(t, err)
+			require_False(t, compressed)
+
+			// Enable compression dynamically without restarting.
+			cfg.Compression = S2Compression
+			require_NoError(t, fs.UpdateConfig(&cfg))
+			require_Equal(t, fs.fileStoreConfig().Compression, S2Compression)
+
+			// Roll block 2; it should be compressed on disk.
+			rollToBlock(3)
+			mb2 := blockByIndex(2)
+			checkFor(t, 2*time.Second, 25*time.Millisecond, func() error {
+				c, err := checkCompressed(mb2)
+				if err != nil {
+					return err
+				}
+				if !c {
+					return errors.New("block 2 not compressed yet")
+				}
+				return nil
+			})
+			// Block 1 remains uncompressed and active block 3 remains uncompressed.
+			compressed, err = checkCompressed(mb1)
+			require_NoError(t, err)
+			require_False(t, compressed)
+			compressed, err = checkCompressed(blockByIndex(3))
+			require_NoError(t, err)
+			require_False(t, compressed)
+
+			verifyAllMsgs(t, fs, total)
+
+			// Restart with S2Compression and verify mixed blocks remain readable.
+			require_NoError(t, fs.Stop())
+			fcfg.Compression = cfg.Compression
+			fs, err = newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+			require_NoError(t, err)
+			verifyAllMsgs(t, fs, total)
+
+			// Disable compression dynamically without restarting.
+			cfg.Compression = NoCompression
+			require_NoError(t, fs.UpdateConfig(&cfg))
+			require_Equal(t, fs.fileStoreConfig().Compression, NoCompression)
+
+			// Roll block 3; it should stay uncompressed on disk.
+			rollToBlock(4)
+			mb3 := blockByIndex(3)
+			mb3.mu.Lock()
+			require_NoError(t, mb3.recompressOnDiskIfNeeded())
+			mb3.mu.Unlock()
+			compressed, err = checkCompressed(mb3)
+			require_NoError(t, err)
+			require_False(t, compressed)
+			// Previously compressed block 2 remains compressed and readable.
+			compressed, err = checkCompressed(blockByIndex(2))
+			require_NoError(t, err)
+			require_True(t, compressed)
+
+			// Failed writeStreamMeta must not change effective compression.
+			metaTmpDir := filepath.Join(fcfg.StoreDir, JetStreamMetaFile+metaTmpSuffix)
+			require_NoError(t, os.Mkdir(metaTmpDir, defaultDirPerms))
+			cfg.Compression = S2Compression
+			require_True(t, fs.UpdateConfig(&cfg) != nil)
+			require_NoError(t, os.Remove(metaTmpDir))
+			require_Equal(t, fs.fileStoreConfig().Compression, NoCompression)
+			require_Equal(t, StoreCompression(fs.compression.Load()), NoCompression)
+			cfg.Compression = NoCompression
+
+			verifyAllMsgs(t, fs, total)
+
+			// Restart with NoCompression and verify all messages remain readable.
+			require_NoError(t, fs.Stop())
+			fcfg.Compression = cfg.Compression
+			fs, err = newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+			require_NoError(t, err)
+			verifyAllMsgs(t, fs, total)
+		})
+	}
+}
+
+func TestFileStoreUpdateConfigCompressionRace(t *testing.T) {
+	fcfg := FileStoreConfig{
+		StoreDir:    t.TempDir(),
+		BlockSize:   256,
+		Compression: S2Compression,
+	}
+	cfg := StreamConfig{
+		Name:        "TEST",
+		Subjects:    []string{"foo"},
+		Storage:     FileStorage,
+		Compression: S2Compression,
+	}
+	fs, err := newFileStore(fcfg, cfg)
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	payload := bytes.Repeat([]byte("a"), 128)
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range 200 {
+			ncfg := cfg
+			if i%2 == 0 {
+				ncfg.Compression = NoCompression
+			} else {
+				ncfg.Compression = S2Compression
+			}
+			_ = fs.UpdateConfig(&ncfg)
+		}
+		close(stop)
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_, _, _ = fs.StoreMsg("foo", nil, payload, 0)
+		}
+	}()
+
+	wg.Wait()
+}
+
+func TestFileStoreStreamUpdateCompression(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	scfg := &nats.StreamConfig{
+		Name:        "TEST",
+		Subjects:    []string{"foo"},
+		Storage:     nats.FileStorage,
+		MaxBytes:    100_000,
+		Compression: nats.NoCompression,
+	}
+	_, err := js.AddStream(scfg)
+	require_NoError(t, err)
+
+	mset, err := s.GlobalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	fs := mset.store.(*fileStore)
+
+	isBlockCompressed := func(idx uint32) (bool, error) {
+		fs.mu.RLock()
+		mb := fs.bim[idx]
+		fs.mu.RUnlock()
+		if mb == nil {
+			return false, fmt.Errorf("block %d not found", idx)
+		}
+		mb.mu.Lock()
+		defer mb.mu.Unlock()
+		buf, err := mb.loadBlock(nil)
+		if err != nil {
+			return false, err
+		}
+		var meta CompressionInfo
+		n, err := meta.UnmarshalMetadata(buf)
+		if err != nil {
+			return false, err
+		}
+		return n > 0 && meta.Algorithm != NoCompression, nil
+	}
+
+	var total uint64
+	payload := bytes.Repeat([]byte("x"), 8*1024)
+	publishUntilBlocks := func(target int) {
+		t.Helper()
+		for fs.numMsgBlocks() < target {
+			pa, err := js.Publish("foo", payload)
+			require_NoError(t, err)
+			total = pa.Sequence
+		}
+	}
+
+	// Block 1 rolled with NoCompression.
+	publishUntilBlocks(2)
+	c, err := isBlockCompressed(1)
+	require_NoError(t, err)
+	require_False(t, c)
+
+	// Enable S2Compression via JetStream API without restarting.
+	scfg.Compression = nats.S2Compression
+	_, err = js.UpdateStream(scfg)
+	require_NoError(t, err)
+
+	// Block 2 rolled after update should be compressed.
+	publishUntilBlocks(3)
+	checkFor(t, 2*time.Second, 25*time.Millisecond, func() error {
+		c, err := isBlockCompressed(2)
+		if err != nil {
+			return err
+		}
+		if !c {
+			return errors.New("block 2 not compressed yet")
+		}
+		return nil
+	})
+
+	// Disable compression via JetStream API without restarting.
+	scfg.Compression = nats.NoCompression
+	_, err = js.UpdateStream(scfg)
+	require_NoError(t, err)
+
+	// Block 3 rolled after disabling should stay uncompressed.
+	publishUntilBlocks(4)
+	c, err = isBlockCompressed(3)
+	require_NoError(t, err)
+	require_False(t, c)
+
+	for seq := uint64(1); seq <= total; seq++ {
+		msg, err := js.GetMsg("TEST", seq)
+		require_NoError(t, err)
+		require_Equal(t, len(msg.Data), len(payload))
+	}
+}
