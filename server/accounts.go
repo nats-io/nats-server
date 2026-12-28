@@ -805,13 +805,17 @@ func (a *Account) numLocalLeafNodes() int {
 
 // MaxTotalConnectionsReached returns if we have reached our limit for number of connections.
 func (a *Account) MaxTotalConnectionsReached() bool {
-	var mtce bool
 	a.mu.RLock()
-	if a.mconns != jwt.NoLimit {
-		mtce = len(a.clients)-int(a.sysclients)+int(a.nrclients) >= int(a.mconns)
-	}
+	mtce := a.maxTotalConnectionsReached()
 	a.mu.RUnlock()
 	return mtce
+}
+
+func (a *Account) maxTotalConnectionsReached() bool {
+	if a.mconns != jwt.NoLimit {
+		return len(a.clients)-int(a.sysclients)+int(a.nrclients) >= int(a.mconns)
+	}
+	return false
 }
 
 // maxTotalConnectionsExceeded returns true if the account has more client
@@ -1211,6 +1215,27 @@ func (a *Account) Interest(subject string) int {
 // Returns previous total.
 func (a *Account) addClient(c *client) int {
 	a.mu.Lock()
+	return a.addClientLocked(c)
+}
+
+// addClientWithLimits atomically checks account connection and leafnode limits
+// and registers the client under the account lock.
+func (a *Account) addClientWithLimits(c *client) (int, error) {
+	a.mu.Lock()
+	if _, exists := a.clients[c]; !exists {
+		if c.kind == CLIENT && a.maxTotalConnectionsReached() {
+			a.mu.Unlock()
+			return 0, ErrTooManyAccountConnections
+		} else if c.kind == LEAF && a.maxTotalLeafNodesReached() {
+			a.mu.Unlock()
+			return 0, ErrTooManyAccountConnections
+		}
+	}
+	return a.addClientLocked(c), nil
+}
+
+// Lock should be held on entry; released before returning.
+func (a *Account) addClientLocked(c *client) int {
 	n := len(a.clients)
 
 	// Could come here earlier than the account is registered with the server.

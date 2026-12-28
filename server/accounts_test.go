@@ -58,6 +58,99 @@ func TestRegisterDuplicateAccounts(t *testing.T) {
 	}
 }
 
+func TestAccountRegisterConcurrentLimits(t *testing.T) {
+	const (
+		bursts      = 20
+		concurrency = 12
+	)
+
+	t.Run("max_leafnodes", func(t *testing.T) {
+		for range bursts {
+			s, acc, _ := simpleAccountServer(t)
+			acc.mu.Lock()
+			acc.mleafs = 1
+			acc.mu.Unlock()
+
+			start := make(chan struct{})
+			var (
+				wg        sync.WaitGroup
+				succeeded atomic.Int32
+				rejected  atomic.Int32
+			)
+
+			for range concurrency {
+				nc1, nc2 := net.Pipe()
+				defer nc1.Close()
+				defer nc2.Close()
+				c := &client{kind: LEAF, srv: s, nc: nc1}
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					err := c.registerWithAccount(acc)
+					if err == nil {
+						succeeded.Add(1)
+					} else if errors.Is(err, ErrTooManyAccountConnections) {
+						rejected.Add(1)
+					} else {
+						t.Errorf("unexpected error: %v", err)
+					}
+				}()
+			}
+
+			close(start)
+			wg.Wait()
+
+			require_Equal(t, succeeded.Load(), 1)
+			require_Equal(t, rejected.Load(), concurrency-1)
+			require_Equal(t, acc.NumLeafNodes(), 1)
+		}
+	})
+
+	t.Run("max_connections", func(t *testing.T) {
+		for range bursts {
+			s, acc, _ := simpleAccountServer(t)
+			acc.mu.Lock()
+			acc.mconns = 1
+			acc.mu.Unlock()
+
+			start := make(chan struct{})
+			var (
+				wg        sync.WaitGroup
+				succeeded atomic.Int32
+				rejected  atomic.Int32
+			)
+
+			for range concurrency {
+				nc1, nc2 := net.Pipe()
+				defer nc1.Close()
+				defer nc2.Close()
+				c := &client{kind: CLIENT, srv: s, nc: nc1}
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					err := c.registerWithAccount(acc)
+					if err == nil {
+						succeeded.Add(1)
+					} else if errors.Is(err, ErrTooManyAccountConnections) {
+						rejected.Add(1)
+					} else {
+						t.Errorf("unexpected error: %v", err)
+					}
+				}()
+			}
+
+			close(start)
+			wg.Wait()
+
+			require_Equal(t, succeeded.Load(), 1)
+			require_Equal(t, rejected.Load(), concurrency-1)
+			require_Equal(t, acc.NumConnections(), 1)
+		}
+	})
+}
+
 func TestAccountIsolation(t *testing.T) {
 	s, fooAcc, barAcc := simpleAccountServer(t)
 	cfoo, crFoo, _ := newClientForServer(s)
