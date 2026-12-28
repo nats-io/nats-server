@@ -7662,6 +7662,7 @@ func (js *jetStream) processConsumerAssignment(ca *consumerAssignment) {
 
 	// Normalize before storing, older proposers may not have applied all defaults.
 	if ca.Config != nil && ca.unsupported == nil {
+		clearLegacyPushLimits(ca.Config)
 		normalizeConsumerConfig(ca.Config)
 	}
 

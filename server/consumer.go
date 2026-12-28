@@ -617,6 +617,14 @@ const (
 	JsDefaultPinnedTTL = 2 * time.Minute
 )
 
+// Older servers accepted these limits on push consumers but never used them.
+func clearLegacyPushLimits(config *ConsumerConfig) {
+	if config.DeliverSubject != _EMPTY_ && (config.MaxRequestBatch != 0 || config.MaxRequestExpires != 0) {
+		config.MaxRequestBatch = 0
+		config.MaxRequestExpires = 0
+	}
+}
+
 // normalizeConsumerConfig sets the defaults that only depend on the config itself,
 // so they can also be applied to replicated consumer assignments.
 func normalizeConsumerConfig(config *ConsumerConfig) {
@@ -652,6 +660,15 @@ func setConsumerConfigDefaults(config *ConsumerConfig, streamCfg *StreamConfig, 
 			return NewJSPedanticError(errors.New("max_ack_pending must be set to -1"))
 		}
 		config.MaxAckPending = -1
+	}
+	// Reject pull limits on push consumers before normalizing negative values.
+	if config.DeliverSubject != _EMPTY_ {
+		if config.MaxRequestBatch != 0 {
+			return NewJSStreamInvalidConfigError(errors.New("max_batch requires a pull consumer"))
+		}
+		if config.MaxRequestExpires != 0 {
+			return NewJSStreamInvalidConfigError(errors.New("max_expires requires a pull consumer"))
+		}
 	}
 	if config.MaxRequestBatch < 0 {
 		if pedantic {
@@ -1100,6 +1117,9 @@ func (mset *stream) addConsumerWithAssignmentAndMode(config *ConsumerConfig, ona
 	// Make sure we have sane defaults. Do so with the JS lock, otherwise a
 	// badly timed meta snapshot can result in a race condition.
 	mset.js.mu.Lock()
+	if isRecovering || restoring || ca != nil {
+		clearLegacyPushLimits(config)
+	}
 	err := setConsumerConfigDefaults(config, &cfg, srvLim, selectedLimits, pedantic)
 	mset.js.mu.Unlock()
 	if err != nil {
