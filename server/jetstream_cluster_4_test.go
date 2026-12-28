@@ -13626,3 +13626,62 @@ func TestJetStreamClusterConsumerAssignmentNormalizedOnApply(t *testing.T) {
 		return nil
 	})
 }
+
+func TestJetStreamClusterLegacyPushRequestLimitsScaleUp(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Replicas: 3})
+	require_NoError(t, err)
+	for _, s := range c.servers {
+		c.waitOnStreamCurrent(s, globalAccountName, "TEST")
+	}
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{
+		Durable: "C", DeliverSubject: "out", AckPolicy: nats.AckExplicitPolicy,
+		Replicas: 1, InactiveThreshold: time.Hour,
+	})
+	require_NoError(t, err)
+	c.waitOnConsumerLeader(globalAccountName, "TEST", "C")
+	leader := c.consumerLeader(globalAccountName, "TEST", "C")
+
+	// Simulate an older meta leader scaling up a push consumer with pull limits.
+	mljs, cc := c.leader().getJetStreamCluster()
+	mljs.mu.Lock()
+	ca := mljs.consumerAssignmentOrInflight(globalAccountName, "TEST", "C").copyGroup()
+	cfg := *ca.Config
+	cfg.MaxRequestBatch = 10
+	cfg.MaxRequestExpires = time.Second
+	cfg.Replicas = 3
+	ca.Config = &cfg
+	ca.Group.Peers = []string{leader.NodeName()}
+	for _, s := range c.servers {
+		if s != leader {
+			ca.Group.Peers = append(ca.Group.Peers, s.NodeName())
+		}
+	}
+	ca.Group.Preferred = leader.NodeName()
+	ca.Group.Name = groupNameForConsumer(ca.Group.Peers, ca.Group.Storage)
+	err = cc.meta.Propose(cc.term, encodeAddConsumerAssignment(ca))
+	mljs.mu.Unlock()
+	require_NoError(t, err)
+
+	for _, s := range c.servers {
+		mset, err := s.globalAccount().lookupStream("TEST")
+		require_NoError(t, err)
+		var cfg ConsumerConfig
+		checkFor(t, 10*time.Second, 100*time.Millisecond, func() error {
+			if o := mset.lookupConsumer("C"); o != nil {
+				cfg = o.config()
+			}
+			if cfg.Replicas != 3 {
+				return fmt.Errorf("waiting for consumer replica on %s", s.Name())
+			}
+			return nil
+		})
+		require_Equal(t, cfg.MaxRequestBatch, 0)
+		require_Equal(t, cfg.MaxRequestExpires, time.Duration(0))
+		require_Equal(t, cfg.InactiveThreshold, time.Hour)
+	}
+}

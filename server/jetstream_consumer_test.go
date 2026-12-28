@@ -15903,3 +15903,87 @@ func TestJetStreamConsumerPushDidNotDeliverNoRequeue(t *testing.T) {
 	natsFlush(t, nc)
 	requireNotRequeued(o)
 }
+
+func TestJetStreamConsumerPushRequestLimits(t *testing.T) {
+	for _, replicas := range []int{1, 3} {
+		t.Run(fmt.Sprintf("R%d", replicas), func(t *testing.T) {
+			var s *Server
+			if replicas == 1 {
+				s = RunBasicJetStreamServer(t)
+				defer s.Shutdown()
+			} else {
+				c := createJetStreamClusterExplicit(t, "R3S", replicas)
+				defer c.shutdown()
+				s = c.randomServer()
+			}
+			nc, js := jsClientConnect(t, s)
+			defer nc.Close()
+			_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Replicas: replicas, Storage: nats.MemoryStorage})
+			require_NoError(t, err)
+
+			for _, tc := range []struct {
+				name   string
+				field  string
+				limits ConsumerConfig
+			}{
+				{"batch", "max_batch", ConsumerConfig{MaxRequestBatch: 10}},
+				{"negative_batch", "max_batch", ConsumerConfig{MaxRequestBatch: -1}},
+				{"expires", "max_expires", ConsumerConfig{MaxRequestExpires: time.Second}},
+				{"negative_expires", "max_expires", ConsumerConfig{MaxRequestExpires: -time.Second}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					cfg := tc.limits
+					cfg.Durable = tc.name
+					cfg.DeliverSubject = "out"
+					cfg.AckPolicy = AckExplicit
+					req := CreateConsumerRequest{Stream: "TEST", Config: cfg, Action: ActionCreate}
+					_, apiErr := addConsumerWithError(t, nc, &req)
+					require_NotNil(t, apiErr)
+					require_Contains(t, apiErr.Error(), tc.field)
+
+					req.Config.MaxRequestBatch = 0
+					req.Config.MaxRequestExpires = 0
+					_, apiErr = addConsumerWithError(t, nc, &req)
+					require_True(t, apiErr == nil)
+
+					req.Config = cfg
+					req.Action = ActionUpdate
+					_, apiErr = addConsumerWithError(t, nc, &req)
+					require_NotNil(t, apiErr)
+					require_Contains(t, apiErr.Error(), tc.field)
+				})
+			}
+		})
+	}
+}
+
+func TestJetStreamConsumerPushRequestLimitsRecovery(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	mset, err := s.globalAccount().addStream(&StreamConfig{Name: "TEST", Storage: FileStorage})
+	require_NoError(t, err)
+
+	legacy := ConsumerConfig{Durable: "legacy", DeliverSubject: "out", MaxRequestBatch: 10, MaxRequestExpires: time.Second}
+	o, err := mset.addConsumerForRestore(&legacy)
+	require_NoError(t, err)
+	cfg := o.config()
+	require_Equal(t, cfg.MaxRequestBatch, 0)
+	require_Equal(t, cfg.MaxRequestExpires, time.Duration(0))
+
+	// Simulate a consumer persisted by an older server.
+	cfg.MaxRequestBatch = 10
+	cfg.MaxRequestExpires = time.Second
+	require_NoError(t, o.store.UpdateConfig(&cfg))
+	sd := s.JetStreamConfig().StoreDir
+	s.Shutdown()
+
+	s = RunJetStreamServerOnPort(-1, sd)
+	defer s.Shutdown()
+	mset, err = s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	o = mset.lookupConsumer("legacy")
+	require_NotNil(t, o)
+	cfg = o.config()
+	require_Equal(t, cfg.MaxRequestBatch, 0)
+	require_Equal(t, cfg.MaxRequestExpires, time.Duration(0))
+}
