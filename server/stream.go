@@ -9751,6 +9751,7 @@ func (a *Account) RestoreStream(ncfg *StreamConfig, r io.Reader) (*stream, error
 			// the consumer can reconnect. We will create it as a durable and switch it.
 			cfg.ConsumerConfig.Durable = ofi.Name()
 		}
+		clearLegacyPushLimits(&cfg.ConsumerConfig)
 		obs, err := mset.addConsumer(&cfg.ConsumerConfig)
 		if err != nil {
 			mset.stop(true, false)

@@ -16,6 +16,7 @@
 package server
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	crand "crypto/rand"
@@ -30003,5 +30004,45 @@ func TestJetStreamDirectGetGenHeader(t *testing.T) {
 		require_Equal(t, string(genDirectGetHeader(hdr, dgb, "S", "foo.bar", uint64(22), ts, uint64(10), uint64(21))), string(want))
 		// The stored header must not be modified.
 		require_Equal(t, string(hdr), string(orig))
+	}
+}
+
+func TestJetStreamRestoreV1LegacyPushLimits(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	// Build v1 metadata directly since new servers reject these push limits.
+	cfg := StreamConfig{Name: "S", Subjects: []string{"events"}, Storage: MemoryStorage}
+	cc := ConsumerConfig{
+		Durable: "C", DeliverSubject: "deliver", AckPolicy: AckExplicit,
+		MaxRequestBatch: 10, MaxRequestExpires: time.Second,
+	}
+	var snapshot bytes.Buffer
+	w := s2.NewWriter(&snapshot)
+	tw := tar.NewWriter(w)
+	write := func(name string, data []byte) {
+		t.Helper()
+		require_NoError(t, tw.WriteHeader(&tar.Header{Name: name, Mode: 0600, Size: int64(len(data))}))
+		_, err := tw.Write(data)
+		require_NoError(t, err)
+	}
+	sm, err := json.Marshal(FileStreamInfo{StreamConfig: cfg})
+	require_NoError(t, err)
+	cm, err := json.Marshal(FileConsumerInfo{ConsumerConfig: cc})
+	require_NoError(t, err)
+	write(JetStreamMetaFile, sm)
+	write(consumerDir+"/C/"+JetStreamMetaFile, cm)
+	write(consumerDir+"/C/"+JetStreamMetaFileSum, nil)
+	require_NoError(t, tw.Close())
+	require_NoError(t, w.Close())
+
+	mset, err := s.GlobalAccount().RestoreStream(&cfg, &snapshot)
+	require_NoError(t, err)
+	o := mset.lookupConsumer("C")
+	if o == nil {
+		t.Fatal("missing restored consumer")
+	}
+	if got := o.config(); got.DeliverSubject != cc.DeliverSubject || got.MaxRequestBatch != 0 || got.MaxRequestExpires != 0 {
+		t.Fatalf("unexpected restored push config: %+v", got)
 	}
 }
