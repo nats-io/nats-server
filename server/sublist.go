@@ -22,6 +22,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"unicode/utf8"
+
+	"github.com/nats-io/nats-server/v2/internal/subject"
 )
 
 // Sublist is a routing mechanism to handle subject distribution and
@@ -562,6 +564,39 @@ func (s *Sublist) MatchBytes(subject []byte) *SublistResult {
 	return s.match(bytesToString(subject), true, true)
 }
 
+// MatchFilter returns the subscriptions that cover the given filter. Unlike
+// Match, wildcards in the filter are not treated as literal tokens, so "foo.>"
+// is covered by "foo.>" or ">" but not by "foo.*". Results are not cached.
+func (s *Sublist) MatchFilter(filter string) *SublistResult {
+	tsa := [32]string{}
+	tokens := tsa[:0]
+	start := 0
+	for i := 0; i < len(filter); i++ {
+		if filter[i] == btsep {
+			if i-start == 0 {
+				return emptyResult
+			}
+			tokens = append(tokens, filter[start:i])
+			start = i + 1
+		}
+	}
+	if start >= len(filter) {
+		return emptyResult
+	}
+	tokens = append(tokens, filter[start:])
+
+	result := &SublistResult{}
+
+	s.RLock()
+	matchFilterLevel(s.root, tokens, result)
+	s.RUnlock()
+
+	if len(result.psubs) == 0 && len(result.qsubs) == 0 {
+		return emptyResult
+	}
+	return result
+}
+
 // HasInterest will return whether or not there is any interest in the subject.
 // In cases where more detail is not required, this may be faster than Match.
 func (s *Sublist) HasInterest(subject string) bool {
@@ -597,21 +632,10 @@ func (s *Sublist) match(subject string, doLock bool, doCopyOnCache bool) *Sublis
 	}
 
 	tsa := [32]string{}
-	tokens := tsa[:0]
-	start := 0
-	for i := 0; i < len(subject); i++ {
-		if subject[i] == btsep {
-			if i-start == 0 {
-				return emptyResult
-			}
-			tokens = append(tokens, subject[start:i])
-			start = i + 1
-		}
-	}
-	if start >= len(subject) {
+	tokens := tokenizeSubjectIntoSliceNoEmpty(tsa[:0], subject)
+	if tokens == nil {
 		return emptyResult
 	}
-	tokens = append(tokens, subject[start:])
 
 	// FIXME(dlc) - Make shared pool between sublist and client readLoop?
 	result := &SublistResult{}
@@ -683,21 +707,10 @@ func (s *Sublist) hasInterest(subject string, doLock bool, np, nq *int) bool {
 	}
 
 	tsa := [32]string{}
-	tokens := tsa[:0]
-	start := 0
-	for i := 0; i < len(subject); i++ {
-		if subject[i] == btsep {
-			if i-start == 0 {
-				return false
-			}
-			tokens = append(tokens, subject[start:i])
-			start = i + 1
-		}
-	}
-	if start >= len(subject) {
+	tokens := tokenizeSubjectIntoSliceNoEmpty(tsa[:0], subject)
+	if tokens == nil {
 		return false
 	}
-	tokens = append(tokens, subject[start:])
 
 	if doLock {
 		s.RLock()
@@ -843,6 +856,40 @@ func matchLevel(l *level, toks []string, results *SublistResult) {
 	}
 	if pwc != nil {
 		addNodeToResults(pwc, results)
+	}
+}
+
+// matchFilterLevel collects the subscriptions that cover the filter tokens.
+// It only descends into nodes that are at least as broad as the filter token:
+// a full wildcard is only covered by a full wildcard, a partial wildcard by
+// either wildcard, and a literal by itself or either wildcard.
+func matchFilterLevel(l *level, toks []string, results *SublistResult) {
+	if l == nil || len(toks) == 0 {
+		return
+	}
+	if l.fwc != nil {
+		addNodeToResults(l.fwc, results)
+	}
+	t, last := toks[0], len(toks) == 1
+	if t == fwcs {
+		return
+	}
+	if n := l.pwc; n != nil {
+		if last {
+			addNodeToResults(n, results)
+		} else {
+			matchFilterLevel(n.next, toks[1:], results)
+		}
+	}
+	if t == pwcs {
+		return
+	}
+	if n := l.nodes[t]; n != nil {
+		if last {
+			addNodeToResults(n, results)
+		} else {
+			matchFilterLevel(n.next, toks[1:], results)
+		}
 	}
 }
 
@@ -1485,17 +1532,12 @@ func tokenAt(subject string, index uint8) string {
 	return _EMPTY_
 }
 
-// use similar to append. meaning, the updated slice will be returned
-func tokenizeSubjectIntoSlice(tts []string, subject string) []string {
-	start := 0
-	for i := 0; i < len(subject); i++ {
-		if subject[i] == btsep {
-			tts = append(tts, subject[start:i])
-			start = i + 1
-		}
-	}
-	tts = append(tts, subject[start:])
-	return tts
+func tokenizeSubjectIntoSlice(tts []string, subj string) []string {
+	return subject.Tokenize(tts, subj)
+}
+
+func tokenizeSubjectIntoSliceNoEmpty(tts []string, subj string) []string {
+	return subject.TokenizeNoEmpty(tts, subj)
 }
 
 // SubjectMatchesFilter returns true if the subject matches the provided

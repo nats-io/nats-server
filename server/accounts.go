@@ -98,7 +98,9 @@ type Account struct {
 	jsLimits     map[string]JetStreamAccountLimits
 	nrgAccount   string
 	limits
-	expired        atomic.Bool
+	expired atomic.Bool
+	// Set when the resolver deleted the account, until a claims update applies new claims.
+	removed        atomic.Bool
 	incomplete     bool
 	signingKeys    map[string]jwt.Scope
 	signingKeyPubs map[string]string
@@ -3787,7 +3789,8 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 		a.mu.RLock()
 		replaced := a.claimJWT != rawClaimJWT
 		a.mu.RUnlock()
-		if replaced {
+		// The claims of an account the resolver deleted aren't reapplied.
+		if replaced || a.removed.Load() {
 			a.cmu.Unlock()
 			return nil
 		}
@@ -3847,6 +3850,8 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
 		// Stored before cmu is released below, so claims reapplied meanwhile aren't older ones.
 		a.claimJWT = rawClaimJWT
 	}
+	// New claims bring back an account the resolver deleted.
+	a.removed.Store(false)
 	// Clone to update, only select certain fields.
 	old := &Account{
 		Name:        a.Name,
@@ -5064,6 +5069,10 @@ func removeCb(s *Server, pubKey string) {
 	}
 	a := v.(*Account)
 	s.Debugf("Disable account %s due to remove", pubKey)
+	// Under the claim-update lock, so a reload reapplying the old claims either finishes first or sees it.
+	a.cmu.Lock()
+	a.removed.Store(true)
+	a.cmu.Unlock()
 	a.mu.Lock()
 	// lock out new clients
 	a.msubs = 0

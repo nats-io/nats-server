@@ -394,13 +394,14 @@ func TestMonitorVarzAlgorithms(t *testing.T) {
 
 		changeCurrentConfigContentWithNewContent(t, conf, []byte(`
 			listen: 127.0.0.1:-1
-			allowed_algorithms: ["ML-DSA-65", "ed25519-nkey"]
+			allowed_algorithms: ["ed25519-nkey", "ML-DSA-65"]
 		`))
 		require_NoError(t, s.Reload())
 		v, err = s.Varz(nil)
 		require_NoError(t, err)
-		// A reload sorts list options to compare them.
-		require_Equal(t, strings.Join(v.AllowedAlgorithms, ","), "ML-DSA-65,ed25519-nkey")
+		// Shown in the configured order, though a reload sorts list options to compare them.
+		require_Equal(t, strings.Join(v.AllowedAlgorithms, ","), "ed25519-nkey,ML-DSA-65")
+		require_Equal(t, strings.Join(s.getOpts().AllowedAlgorithms, ","), "ed25519-nkey,ML-DSA-65")
 		// The server's own key is kept through a reload.
 		require_Equal(t, strings.Join(v.KeyAlgorithms, ","), "ed25519")
 	})
@@ -3193,6 +3194,32 @@ func TestMonitorCluster(t *testing.T) {
 		v = pollVarz(t, s, mode, varzURL, nil)
 		check(t, v)
 	}
+}
+
+func TestMonitorClusterURLsRouteAddressList(t *testing.T) {
+	resetPreviousHTTPConnections()
+
+	tmpl := `
+		listen: "127.0.0.1:-1"
+		http: "127.0.0.1:-1"
+		cluster { name: "A", listen: "127.0.0.1:-1", routes: [[%s], "nats://127.0.0.1:3"] }
+	`
+	s, _, conf := runReloadServerWithContent(t, fmt.Appendf(nil, tmpl, `"nats://127.0.0.1:1"`))
+	defer s.Shutdown()
+
+	varzURL := fmt.Sprintf("http://127.0.0.1:%d/varz", s.MonitorAddr().Port)
+	checkURLs := func(expected ...string) {
+		t.Helper()
+		for mode := range 2 {
+			v := pollVarz(t, s, mode, varzURL, nil)
+			require_Equal(t, strings.Join(v.Cluster.URLs, ","), strings.Join(expected, ","))
+		}
+	}
+	checkURLs("127.0.0.1:1", "127.0.0.1:3")
+
+	// A reload that only changes a route's other addresses must show up too.
+	reloadUpdateConfig(t, s, conf, fmt.Sprintf(tmpl, `"nats://127.0.0.1:1", "nats://127.0.0.1:2"`))
+	checkURLs("127.0.0.1:1", "127.0.0.1:3", "127.0.0.1:2")
 }
 
 func TestMonitorClusterURLs(t *testing.T) {

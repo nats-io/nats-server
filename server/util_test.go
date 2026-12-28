@@ -90,6 +90,18 @@ func TestParseHostPort(t *testing.T) {
 	check("", 0, "", 0, true)
 }
 
+func TestParseHostPorts(t *testing.T) {
+	hps, err := parseHostPorts("a:1, [::1]:2 , [::1]", 4222)
+	require_NoError(t, err)
+	require_Len(t, len(hps), 3)
+	require_Equal(t, hps[0], hostPort{"a", 1})
+	require_Equal(t, hps[1], hostPort{"::1", 2})
+	require_Equal(t, hps[2], hostPort{"::1", 4222})
+
+	_, err = parseHostPorts("a:1,", 4222)
+	require_Error(t, err)
+}
+
 func TestURLsAreEqual(t *testing.T) {
 	check := func(t *testing.T, u1Str, u2Str string, expectedSame bool) {
 		t.Helper()

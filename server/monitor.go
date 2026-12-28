@@ -1775,7 +1775,7 @@ func (s *Server) createVarz(pcpu float64, rss int64) *Varz {
 		varz.Cluster.Name = _EMPTY_
 	}
 	if len(opts.Routes) > 0 {
-		varz.Cluster.URLs = urlsToStrings(opts.Routes)
+		varz.Cluster.URLs = urlsToStrings(allRouteURLs(opts))
 	}
 	if l := len(gw.Gateways); l > 0 {
 		rgwa := make([]RemoteGatewayOptsVarz, l)
@@ -1854,7 +1854,6 @@ func (s *Server) updateVarzConfigReloadableFields(v *Varz) {
 	v.TrustedOperatorsClaim = opts.TrustedOperators
 	v.AllowedAlgorithms = nil
 	// Shown as accepted, with "ed25519" expanded to also include "ed25519-nkey".
-	// Read from the policy, since a reload sorts opts.AllowedAlgorithms in place to compare it.
 	var expandedAlgs []string
 	if p := s.allowedPolicy.Load(); p != nil {
 		expandedAlgs = p.algs
@@ -1882,7 +1881,7 @@ func (s *Server) updateVarzConfigReloadableFields(v *Varz) {
 	v.FeatureFlags = opts.getMergedFeatureFlags()
 	// Update route URLs if applicable
 	if s.varzUpdateRouteURLs {
-		v.Cluster.URLs = urlsToStrings(opts.Routes)
+		v.Cluster.URLs = urlsToStrings(allRouteURLs(opts))
 		s.varzUpdateRouteURLs = false
 	}
 	if s.sys != nil && s.sys.account != nil {

@@ -500,13 +500,29 @@ func runServerWaitingForRouting(t *testing.T) *Server {
 	return RunServer(&o)
 }
 
-// requireRaftNodeReleased checks that a stopped node closed its WAL and its
-// commit file, if it had one, and is no longer registered with the server.
+// requireRaftNodeReleased checks that a stopped node closed its transport, WAL
+// and commit file, if it had one, and is no longer registered with the server,
+// nor are its queues.
 func requireRaftNodeReleased(t *testing.T, s *Server, n *raft) {
 	t.Helper()
 	n.RLock()
+	tr := n.t.(*defaultTransport)
+	c, acc := tr.c, tr.acc
 	fs, cf := n.wal.(*fileStore), n.cf
+	subjects := []string{n.vsubj, n.vreply, n.asubj, n.areply}
+	queues := []string{n.reqs.name, n.votes.name, n.prop.name, n.entry.name, n.resp.name, n.apply.name}
 	n.RUnlock()
+	require_True(t, c == nil)
+	// Subscriptions are only removed while the server isn't shutting down.
+	if acc != nil && !s.isShuttingDown() {
+		for _, subject := range subjects {
+			require_Len(t, len(acc.sl.Match(subject).psubs), 0)
+		}
+	}
+	for _, name := range queues {
+		_, ok := s.ipQueues.Load(name)
+		require_False(t, ok)
+	}
 	require_True(t, fs.isClosed())
 	if cf != nil {
 		_, err := cf.Stat()

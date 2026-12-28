@@ -11280,6 +11280,22 @@ func TestNRGReleasesWALWhenRunNotStarted(t *testing.T) {
 	requireRaftNodeReleased(t, s, n)
 }
 
+func TestNRGReleasesWALOnInitNoSystemAccount(t *testing.T) {
+	o := DefaultTestOptions
+	o.Port = -1
+	o.NoSystemAccount = true
+	s := RunServer(&o)
+	defer s.Shutdown()
+
+	fs, err := newFileStore(FileStoreConfig{StoreDir: t.TempDir(), srv: s}, StreamConfig{Name: "RAFT", Storage: FileStorage})
+	require_NoError(t, err)
+	cfg := &RaftConfig{Name: "TEST", Store: t.TempDir(), Log: fs}
+
+	_, err = s.initRaftNode(globalAccountName, cfg, pprofLabels{})
+	require_Error(t, err, ErrNoSysAccount)
+	require_True(t, fs.isClosed())
+}
+
 // createClusterWithoutJetStream creates a routed cluster without a meta group, which would be slow to elect under long election timeouts.
 func createClusterWithoutJetStream(t *testing.T) *cluster {
 	modify := func(_, _, _, conf string) string { return strings.Replace(conf, "jetstream:", "#jetstream:", 1) }

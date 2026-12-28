@@ -726,6 +726,69 @@ func TestClientAdvertiseErrorOnStartup(t *testing.T) {
 	// Set invalid address
 	opts.ClientAdvertise = "addr:::123"
 	testFatalErrorOnStart(t, opts, "ClientAdvertise")
+
+	opts = DefaultOptions()
+	opts.ClientAdvertise = "addr:1,addr:::123"
+	testFatalErrorOnStart(t, opts, "ClientAdvertise")
+}
+
+func TestClientAdvertiseMultipleConnectURLs(t *testing.T) {
+	opts := DefaultOptions()
+	opts.Port = 4222
+	opts.ClientAdvertise = "a.example.com:7777, b.example.com"
+	s := New(opts)
+	defer s.Shutdown()
+
+	s.mu.Lock()
+	urls := s.getClientConnectURLs()
+	host, port := s.info.Host, s.info.Port
+	s.mu.Unlock()
+	require_Len(t, len(urls), 2)
+	require_Equal(t, urls[0], "a.example.com:7777")
+	require_Equal(t, urls[1], "b.example.com:4222")
+	require_Equal(t, host, "a.example.com")
+	require_Equal(t, port, 7777)
+}
+
+func TestClientAdvertiseMultipleInCluster(t *testing.T) {
+	optsA := DefaultOptions()
+	srvA := RunServer(optsA)
+	defer srvA.Shutdown()
+
+	nc := natsConnect(t, srvA.ClientURL())
+	defer nc.Close()
+
+	optsB := DefaultOptions()
+	optsB.ClientAdvertise = "srvB1:4222,srvB2:4222"
+	optsB.Routes = RoutesFromStr(fmt.Sprintf("nats://127.0.0.1:%d", optsA.Cluster.Port))
+	srvB := RunServer(optsB)
+	defer srvB.Shutdown()
+
+	checkClusterFormed(t, srvA, srvB)
+
+	checkURLs := func(expected ...string) {
+		t.Helper()
+		checkFor(t, 2*time.Second, 15*time.Millisecond, func() error {
+			srvs := nc.DiscoveredServers()
+			slices.Sort(srvs)
+			if !slices.Equal(srvs, expected) {
+				return fmt.Errorf("Expected %q, got %q", expected, srvs)
+			}
+			return nil
+		})
+	}
+	checkURLs("nats://srvB1:4222", "nats://srvB2:4222")
+
+	srvB.Shutdown()
+	checkNumRoutes(t, srvA, 0)
+	checkFor(t, 2*time.Second, 15*time.Millisecond, func() error {
+		srvA.mu.Lock()
+		defer srvA.mu.Unlock()
+		if n := len(srvA.clientConnectURLsMap); n != 0 {
+			return fmt.Errorf("Expected no connect URLs from peers, got %d", n)
+		}
+		return nil
+	})
 }
 
 func TestNoDeadlockOnStartFailure(t *testing.T) {

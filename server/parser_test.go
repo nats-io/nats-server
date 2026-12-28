@@ -16,6 +16,7 @@ package server
 import (
 	"bytes"
 	"fmt"
+	"net"
 	"testing"
 	"time"
 
@@ -809,6 +810,27 @@ func TestParsePingNoAuthUserEnforcesUserRestrictions(t *testing.T) {
 			require_False(t, c.flags.isSet(connectReceived))
 		}
 	})
+}
+
+func TestParseLeafInfoBeforeConnect(t *testing.T) {
+	opts := defaultServerOptions
+	opts.LeafNode.Compression.Mode = CompressionS2Auto
+	nc, peer := net.Pipe()
+	defer nc.Close()
+	defer peer.Close()
+
+	c := &client{
+		srv:   New(&opts),
+		kind:  LEAF,
+		nc:    nc,
+		leaf:  &leaf{},
+		mcl:   MAX_CONTROL_LINE_SIZE,
+		flags: expectConnect | skipFlushOnClose,
+	}
+
+	// The next INFO must be rejected at its first byte, even in the same read.
+	require_Error(t, c.parse([]byte("INFO {\"compression\":\"off\"}\r\nI")), ErrAuthentication)
+	require_True(t, c.flags.isSet(compressionNegotiated))
 }
 
 func TestParsePingAllowedAfterConnectForNonClients(t *testing.T) {

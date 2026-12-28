@@ -5456,6 +5456,8 @@ func TestJWTAccountFetchTimeout(t *testing.T) {
 			srv, _ := RunServerWithConfig(conf)
 			defer srv.Shutdown()
 			updateJwt(t, srv.ClientURL(), sysCreds, sysjwt, 1) // update system account jwt
+			l := &captureWarnLogger{warn: make(chan string, 10)}
+			srv.SetLogger(l, false, false)
 			start := time.Now()
 			nc, err := nats.Connect(srv.ClientURL(), nats.UserCredentials(aCreds1))
 			if err == nil {
@@ -5467,6 +5469,84 @@ func TestJWTAccountFetchTimeout(t *testing.T) {
 				t.Fatal("expected timeout earlier")
 			}
 			defer nc.Close()
+			warn := require_ChanRead(t, l.warn, time.Second)
+			require_Equal(t, warn, fmt.Sprintf("Account %q fetch failed: fetching jwt timed out", apub))
+		})
+	}
+}
+
+func TestJWTAccountFetchFailedWarningQuotesAccount(t *testing.T) {
+	conf := createConfFile(t, []byte(fmt.Sprintf(`
+		listen: 127.0.0.1:-1
+		operator: %s
+		resolver: MEMORY
+	`, ojwt)))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+	l := &captureWarnLogger{warn: make(chan string, 10)}
+	s.SetLogger(l, false, false)
+
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	seed, _ := ukp.Seed()
+	uclaim := newJWTTestUserClaims()
+	uclaim.Subject, _ = ukp.PublicKey()
+	uclaim.IssuerAccount = "A\n[INF] forged"
+	ujwt, err := uclaim.Encode(akp)
+	require_NoError(t, err)
+
+	_, err = nats.Connect(s.ClientURL(), nats.UserCredentials(genCredsFile(t, ujwt, seed)))
+	require_Error(t, err)
+	warn := require_ChanRead(t, l.warn, time.Second)
+	require_Equal(t, warn, `Account "A\n[INF] forged" fetch failed: will only fetch valid account keys`)
+}
+
+func TestJWTAuthErrorLogsUserAndAccount(t *testing.T) {
+	conf := createConfFile(t, []byte(fmt.Sprintf(`
+		listen: 127.0.0.1:-1
+		operator: %s
+		resolver: MEMORY
+	`, ojwt)))
+	s, o := RunServerWithConfig(conf)
+	defer s.Shutdown()
+	l := &captureErrorLogger{errCh: make(chan string, 10)}
+	s.SetLogger(l, false, false)
+
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	apub, _ := akp.PublicKey()
+	skp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	upub, _ := ukp.PublicKey()
+
+	for _, test := range []struct {
+		name          string
+		signer        nkeys.KeyPair
+		issuerAccount string
+		opts          ClientOpts
+		user          string
+	}{
+		{"account key", akp, _EMPTY_, ClientOpts{}, fmt.Sprintf("JWT User %q", upub)},
+		{"signing key", skp, apub, ClientOpts{}, fmt.Sprintf("JWT User %q", upub)},
+		{"with nkey", akp, _EMPTY_, ClientOpts{Nkey: upub}, fmt.Sprintf("Nkey %q", upub)},
+		{"with username", akp, _EMPTY_, ClientOpts{Username: "alice"}, `User "alice"`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			uclaim := newJWTTestUserClaims()
+			uclaim.Subject = upub
+			uclaim.IssuerAccount = test.issuerAccount
+			ujwt, err := uclaim.Encode(test.signer)
+			require_NoError(t, err)
+			test.opts.JWT = ujwt
+			connect, err := json.Marshal(test.opts)
+			require_NoError(t, err)
+
+			c, err := net.Dial("tcp", net.JoinHostPort(o.Host, strconv.Itoa(o.Port)))
+			require_NoError(t, err)
+			defer c.Close()
+			_, err = fmt.Fprintf(c, "CONNECT %s\r\n", connect)
+			require_NoError(t, err)
+			line := require_ChanRead(t, l.errCh, time.Second)
+			require_Contains(t, line, fmt.Sprintf("authentication error - %s, Account %q", test.user, apub))
 		})
 	}
 }
@@ -7312,6 +7392,39 @@ func TestJWTOperatorPinnedAccounts(t *testing.T) {
 	reloadUpdateConfig(t, srv, conf, fmt.Sprintf(cfgFmt, pubs[2], pubs[3]))
 	connectPass(kps[0], kps[2], kps[3]) // make sure user from accounts listed and system account (index 0) work
 	connectFail(kps[1])                 // make sure the other user does not work
+}
+
+func TestJWTOperatorPinnedAccountsLogQuotesAccount(t *testing.T) {
+	_, pinned := createKey(t)
+	conf := createConfFile(t, []byte(fmt.Sprintf(`
+		listen: 127.0.0.1:-1
+		operator: %s
+		resolver: MEMORY
+		resolver_pinned_accounts: [%s]
+	`, ojwt, pinned)))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+	l := &captureDebugLogger{dbgCh: make(chan string, 100)}
+	s.SetLogger(l, true, false)
+
+	akp, _ := createKey(t)
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	seed, _ := ukp.Seed()
+	uclaim := newJWTTestUserClaims()
+	uclaim.Subject, _ = ukp.PublicKey()
+	uclaim.IssuerAccount = "A\nforged"
+	ujwt, err := uclaim.Encode(akp)
+	require_NoError(t, err)
+
+	_, err = nats.Connect(s.ClientURL(), nats.UserCredentials(genCredsFile(t, ujwt, seed)))
+	require_Error(t, err)
+	for {
+		line := require_ChanRead(t, l.dbgCh, time.Second)
+		if strings.Contains(line, "not listed as operator pinned account") {
+			require_Contains(t, line, `Account "A\nforged" not listed`)
+			return
+		}
+	}
 }
 
 func TestJWTNoSystemAccountButNatsResolver(t *testing.T) {
@@ -9446,11 +9559,17 @@ func TestJWTAccountNATSResolverSyncKeepsDeletedAccount(t *testing.T) {
 	accKp, accPub := createKey(t)
 	accJwt := encodeClaim(t, jwt.NewAccountClaims(accPub), accPub)
 	accCreds := newUser(t, accKp)
+	_, oldPub := createKey(t)
+	oldJwt := encodeClaim(t, jwt.NewAccountClaims(oldPub), oldPub)
 
 	dirs := []string{t.TempDir(), t.TempDir(), t.TempDir()}
 	for _, dir := range dirs {
 		writeJWT(t, dir, syspub, sysJwt)
 		writeJWT(t, dir, accPub, accJwt)
+	}
+	// An older version deleted this account on S1 and S2 by renaming its JWT, which isn't a delete proof.
+	for _, dir := range dirs[:2] {
+		require_NoError(t, os.WriteFile(filepath.Join(dir, oldPub+fileExtension+deletedSuffix), []byte(oldJwt), 0600))
 	}
 	conf := func(name, dir, routes string) string {
 		return createConfFile(t, []byte(fmt.Sprintf(`
@@ -9510,6 +9629,8 @@ func TestJWTAccountNATSResolverSyncKeepsDeletedAccount(t *testing.T) {
 	// S3 comes back with the deleted account still on disk.
 	s3, _ = RunServerWithConfig(conf3)
 	defer s3.Shutdown()
+	l := &captureErrorLogger{errCh: make(chan string, 100)}
+	s3.SetLogger(l, false, false)
 	checkClusterFormed(t, s1, s2, s3)
 
 	// Sync must apply the delete on S3, and not bring the account back on S1 and S2.
@@ -9524,6 +9645,12 @@ func TestJWTAccountNATSResolverSyncKeepsDeletedAccount(t *testing.T) {
 	for _, s := range []*Server{s1, s2, s3} {
 		_, err = nats.Connect(s.ClientURL(), nats.UserCredentials(accCreds), nats.NoReconnect())
 		require_Error(t, err)
+	}
+	// The sync that applied the delete didn't send the older version's tombstone, which S3 would refuse.
+	for len(l.errCh) > 0 {
+		if e := <-l.errCh; strings.Contains(e, "Merging resulted in error") {
+			t.Fatalf("Unexpected error: %s", e)
+		}
 	}
 }
 
@@ -12449,11 +12576,15 @@ func TestJWTOverlappingClaimsUpdatesKeepNewestClaims(t *testing.T) {
 		reload         bool
 		gateSvcExp     bool // block directly on the service exporter lookup to hit the cmu generation gate
 		svcBeforeBlock bool // install svc.old before blocking on missingAcc to verify retirement of detached subs
+		olderEndsFirst bool // release the overtaken older update before the newer one
 	}{
-		{"update arrives during reload reapply", true, false, false},
-		{"second update ends before the first", false, false, false},
-		{"service exporter fetch blocked hits cmu generation gate", false, true, false},
-		{"fast service import before slow stream import retires old subs", false, false, true},
+		{"update arrives during reload reapply", true, false, false, false},
+		{"second update ends before the first", false, false, false, false},
+		{"service exporter fetch blocked hits cmu generation gate", false, true, false, false},
+		{"fast service import before slow stream import retires old subs", false, false, true, false},
+		{"update arrives during reload reapply, reload ends first", true, false, false, true},
+		{"second update ends after the first", false, false, false, true},
+		{"fast service import before slow stream import, older ends first", false, false, true, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			_, missingAcc, _ := NewJwtAccountClaim("missing")
@@ -12578,6 +12709,11 @@ func TestJWTOverlappingClaimsUpdatesKeepNewestClaims(t *testing.T) {
 				<-resolver.blocked
 				// Revocation and DisallowBearer must already be enforced before Phase 3 finishes!
 				require_True(t, acc.checkUserRevoked(userPub, issuedAt))
+				if test.olderEndsFirst {
+					// Overtaken, the older update must leave svc.old and its claims to the newer one.
+					resolver.release(0)
+					require_NoError(t, <-older)
+				}
 				resolver.release(1)
 				require_NoError(t, <-newer)
 			}
@@ -12599,8 +12735,10 @@ func TestJWTOverlappingClaimsUpdatesKeepNewestClaims(t *testing.T) {
 			}
 
 			// Now release older and confirm nothing regresses or leaks.
-			resolver.release(0)
-			require_NoError(t, <-older)
+			if !test.olderEndsFirst {
+				resolver.release(0)
+				require_NoError(t, <-older)
+			}
 
 			acc.mu.RLock()
 			claimJWT := acc.claimJWT

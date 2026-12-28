@@ -55,6 +55,7 @@ type pubArg struct {
 	delivered bool // Only used for service imports
 	jsReply   bool // Only used for service imports, the original reply was a JetStream subject
 	respGrant bool // Only used for service imports, only allowed as a response by allow_responses
+	skipPS    bool // Skip delivery to plain subscribers
 }
 
 // Parser constants
@@ -205,10 +206,12 @@ func (c *client) parse(buf []byte) error {
 							}
 						}
 					case LEAF:
-						// Compressed inbound leaf-node negotiation may require INFO
-						// before CONNECT. Without compression, leaf connections must
-						// still start with CONNECT.
-						ok = (b == 'I' || b == 'i') && needsCompression(s.getOpts().LeafNode.Compression.Mode)
+						// Allow only the compression negotiation INFO before CONNECT.
+						if (b == 'I' || b == 'i') && needsCompression(s.getOpts().LeafNode.Compression.Mode) {
+							c.mu.Lock()
+							ok = !c.flags.isSet(compressionNegotiated)
+							c.mu.Unlock()
+						}
 					}
 					if !ok {
 						goto authErr
@@ -543,7 +546,7 @@ func (c *client) parse(buf []byte) error {
 			c.pa.arg, c.pa.pacache, c.pa.origin, c.pa.account, c.pa.subject, c.pa.mapped = nil, nil, nil, nil, nil, nil
 			c.pa.reply, c.pa.hdr, c.pa.size, c.pa.szb, c.pa.hdb, c.pa.queues = nil, -1, 0, nil, nil, nil
 			c.pa.trace = nil
-			c.pa.delivered, c.pa.jsReply, c.pa.respGrant = false, false, false
+			c.pa.delivered, c.pa.jsReply, c.pa.respGrant, c.pa.skipPS = false, false, false, false
 			lmsg = false
 		case OP_A:
 			switch b {

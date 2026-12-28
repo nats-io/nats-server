@@ -3596,16 +3596,21 @@ func TestRouteParseOriginClusterMsgArgs(t *testing.T) {
 		pacache string
 		reply   string
 		queues  [][]byte
+		skipPS  bool
 	}{
-		{true, "ORIGIN foo 12 345\r\n", "MY_ACCOUNT foo", _EMPTY_, nil},
-		{true, "ORIGIN foo bar 12 345\r\n", "MY_ACCOUNT foo", "bar", nil},
-		{true, "ORIGIN foo + bar queue1 queue2 12 345\r\n", "MY_ACCOUNT foo", "bar", [][]byte{[]byte("queue1"), []byte("queue2")}},
-		{true, "ORIGIN foo | queue1 queue2 12 345\r\n", "MY_ACCOUNT foo", _EMPTY_, [][]byte{[]byte("queue1"), []byte("queue2")}},
+		{true, "ORIGIN foo 12 345\r\n", "MY_ACCOUNT foo", _EMPTY_, nil, false},
+		{true, "ORIGIN foo bar 12 345\r\n", "MY_ACCOUNT foo", "bar", nil, false},
+		{true, "ORIGIN foo + bar queue1 queue2 12 345\r\n", "MY_ACCOUNT foo", "bar", [][]byte{[]byte("queue1"), []byte("queue2")}, false},
+		{true, "ORIGIN foo - bar queue1 queue2 12 345\r\n", "MY_ACCOUNT foo", "bar", [][]byte{[]byte("queue1"), []byte("queue2")}, true},
+		{true, "ORIGIN foo | queue1 queue2 12 345\r\n", "MY_ACCOUNT foo", _EMPTY_, [][]byte{[]byte("queue1"), []byte("queue2")}, false},
+		{true, "ORIGIN foo / queue1 queue2 12 345\r\n", "MY_ACCOUNT foo", _EMPTY_, [][]byte{[]byte("queue1"), []byte("queue2")}, true},
 
-		{false, "ORIGIN MY_ACCOUNT foo 12 345\r\n", "MY_ACCOUNT foo", _EMPTY_, nil},
-		{false, "ORIGIN MY_ACCOUNT foo bar 12 345\r\n", "MY_ACCOUNT foo", "bar", nil},
-		{false, "ORIGIN MY_ACCOUNT foo + bar queue1 queue2 12 345\r\n", "MY_ACCOUNT foo", "bar", [][]byte{[]byte("queue1"), []byte("queue2")}},
-		{false, "ORIGIN MY_ACCOUNT foo | queue1 queue2 12 345\r\n", "MY_ACCOUNT foo", _EMPTY_, [][]byte{[]byte("queue1"), []byte("queue2")}},
+		{false, "ORIGIN MY_ACCOUNT foo 12 345\r\n", "MY_ACCOUNT foo", _EMPTY_, nil, false},
+		{false, "ORIGIN MY_ACCOUNT foo bar 12 345\r\n", "MY_ACCOUNT foo", "bar", nil, false},
+		{false, "ORIGIN MY_ACCOUNT foo + bar queue1 queue2 12 345\r\n", "MY_ACCOUNT foo", "bar", [][]byte{[]byte("queue1"), []byte("queue2")}, false},
+		{false, "ORIGIN MY_ACCOUNT foo - bar queue1 queue2 12 345\r\n", "MY_ACCOUNT foo", "bar", [][]byte{[]byte("queue1"), []byte("queue2")}, true},
+		{false, "ORIGIN MY_ACCOUNT foo | queue1 queue2 12 345\r\n", "MY_ACCOUNT foo", _EMPTY_, [][]byte{[]byte("queue1"), []byte("queue2")}, false},
+		{false, "ORIGIN MY_ACCOUNT foo / queue1 queue2 12 345\r\n", "MY_ACCOUNT foo", _EMPTY_, [][]byte{[]byte("queue1"), []byte("queue2")}, true},
 	} {
 		t.Run(test.args, func(t *testing.T) {
 			c := &client{kind: ROUTER, route: &route{}}
@@ -3615,27 +3620,16 @@ func TestRouteParseOriginClusterMsgArgs(t *testing.T) {
 			if err := c.processRoutedOriginClusterMsgArgs([]byte(test.args)); err != nil {
 				t.Fatalf("Error processing: %v", err)
 			}
-			if string(c.pa.origin) != "ORIGIN" {
-				t.Fatalf("Invalid origin: %q", c.pa.origin)
-			}
-			if string(c.pa.account) != "MY_ACCOUNT" {
-				t.Fatalf("Invalid account: %q", c.pa.account)
-			}
-			if string(c.pa.subject) != "foo" {
-				t.Fatalf("Invalid subject: %q", c.pa.subject)
-			}
-			if string(c.pa.reply) != test.reply {
-				t.Fatalf("Invalid reply: %q", c.pa.reply)
-			}
+			require_Equal(t, string(c.pa.origin), "ORIGIN")
+			require_Equal(t, string(c.pa.account), "MY_ACCOUNT")
+			require_Equal(t, string(c.pa.subject), "foo")
+			require_Equal(t, string(c.pa.reply), test.reply)
 			if !reflect.DeepEqual(c.pa.queues, test.queues) {
 				t.Fatalf("Invalid queues: %v", c.pa.queues)
 			}
-			if c.pa.hdr != 12 {
-				t.Fatalf("Invalid header size: %v", c.pa.hdr)
-			}
-			if c.pa.size != 345 {
-				t.Fatalf("Invalid size: %v", c.pa.size)
-			}
+			require_Equal(t, c.pa.hdr, 12)
+			require_Equal(t, c.pa.size, 345)
+			require_Equal(t, c.pa.skipPS, test.skipPS)
 		})
 	}
 }
@@ -6049,7 +6043,7 @@ func TestRouteLogsRemoteURL(t *testing.T) {
 	checkNoticeContains(t, l, "Route connection created ("+routeHost+")")
 
 	s1.Shutdown()
-	checkNoticeContains(t, l, "Router connection closed: "+ClientClosed.String()+" - Remote: "+s1.Name()+", Host: "+routeHost)
+	checkNoticeContains(t, l, fmt.Sprintf("Router connection closed: %s - Remote: %q, Host: %s", ClientClosed, s1.Name(), routeHost))
 	s2.Shutdown()
 	checkNoticeNotContains(t, l, remoteURLLogUser, remoteURLLogPassword)
 }
@@ -6080,6 +6074,445 @@ func TestRouteCompressionReconnectAfterWriteError(t *testing.T) {
 
 			// The first connection failed, so this requires a reconnect.
 			checkClusterFormed(t, s1, s2)
+		})
+	}
+}
+
+func TestRouteSvcImportResponseNotDroppedDueToRouteToRoutePlainSubSuppression(t *testing.T) {
+	tmpl := `
+		server_name: %s
+		listen: 127.0.0.1:-1
+		cluster {
+			name: local
+			listen: 127.0.0.1:-1
+			%s
+		}
+		accounts: {
+			SERVICE {
+				users [{user: "svc", password: "pwd"}]
+				exports = [
+					{service: "req.*"}
+				]
+			}
+			REQUESTOR {
+				users [{user: "req", password: "pwd"}]
+				imports = [
+					{service: {account: "SERVICE", subject: "req.echo"}, to: "request"}
+				]
+			}
+		}
+	`
+	for _, test := range []struct {
+		name    string
+		s1IsOld bool
+		s2IsOld bool
+	}{
+		{"all new", false, false},
+		{"s1 is old", true, false},
+		{"s2 is old", false, true},
+		{"all old", true, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			conf := createConfFile(t, fmt.Appendf(nil, tmpl, "S1", _EMPTY_))
+			o1 := LoadConfig(conf)
+			if test.s1IsOld {
+				o1.overrideProto = setServerProtoForTest(RouteProtoSkipPlainSubs - 1)
+			}
+			s1 := RunServer(o1)
+			defer s1.Shutdown()
+
+			routes := fmt.Sprintf("routes: [nats://127.0.0.1:%d]", o1.Cluster.Port)
+			conf = createConfFile(t, fmt.Appendf(nil, tmpl, "S2", routes))
+			o2 := LoadConfig(conf)
+			if test.s2IsOld {
+				o2.overrideProto = setServerProtoForTest(RouteProtoSkipPlainSubs - 1)
+			}
+			s2 := RunServer(o2)
+			defer s2.Shutdown()
+			checkClusterFormed(t, s1, s2)
+
+			responder := natsConnect(t, s2.ClientURL(), nats.UserInfo("svc", "pwd"))
+			defer responder.Close()
+			natsSub(t, responder, "req.echo", func(m *nats.Msg) { m.Respond(m.Data) })
+			natsFlush(t, responder)
+
+			checkSubInterest(t, s1, "SERVICE", "req.echo", time.Second)
+
+			reqOnS2 := natsConnect(t, s2.ClientURL(), nats.UserInfo("req", "pwd"))
+			defer reqOnS2.Close()
+			qsub := natsQueueSubSync(t, reqOnS2, "my.replies", "queue")
+			sub := natsSubSync(t, reqOnS2, "my.replies")
+			natsFlush(t, reqOnS2)
+			checkSubInterest(t, s1, "REQUESTOR", "my.replies", time.Second)
+
+			requestor := natsConnect(t, s1.ClientURL(), nats.UserInfo("req", "pwd"))
+			defer requestor.Close()
+			rsub := natsSubSync(t, requestor, "my.replies")
+			natsFlush(t, requestor)
+			checkSubInterest(t, s2, "REQUESTOR", "my.replies", time.Second)
+
+			natsPubReq(t, requestor, "request", "my.replies", []byte("hello"))
+
+			for i, sub := range []*nats.Subscription{rsub, sub, qsub} {
+				resp, err := sub.NextMsg(time.Second)
+				if err != nil {
+					t.Logf("Failed to get message for sub[%d]", i)
+				}
+				require_NoError(t, err)
+				require_Equal(t, "hello", string(resp.Data))
+			}
+		})
+	}
+}
+
+// https://github.com/nats-io/nats-server/issues/9006
+func TestRouteAndLeafQueueUnsubCloseRace(t *testing.T) {
+	o1 := DefaultOptions()
+	o1.Cluster.Name = "hub"
+	o1.Cluster.Host = "127.0.0.1"
+	o1.Cluster.Port = -1
+	o1.LeafNode.Host = "127.0.0.1"
+	o1.LeafNode.Port = -1
+	s1 := RunServer(o1)
+	defer s1.Shutdown()
+
+	o2 := DefaultOptions()
+	o2.Cluster.Name = "hub"
+	o2.Cluster.Host = "127.0.0.1"
+	o2.Cluster.Port = -1
+	o2.Routes = RoutesFromStr(fmt.Sprintf("nats://127.0.0.1:%d", o1.Cluster.Port))
+	s2 := RunServer(o2)
+	defer s2.Shutdown()
+
+	checkClusterFormed(t, s1, s2)
+
+	leaf, _ := runSolicitLeafServer(o1)
+	defer leaf.Shutdown()
+	checkLeafNodeConnected(t, leaf)
+
+	localReq := natsConnect(t, s1.ClientURL())
+	defer localReq.Close()
+	peerReq := natsConnect(t, s2.ClientURL())
+	defer peerReq.Close()
+	leafReq := natsConnect(t, leaf.ClientURL())
+	defer leafReq.Close()
+
+	const (
+		numSubjs = 40
+		iters    = 30
+	)
+
+	for _, mode := range []string{"unsub_then_close", "drain_then_close", "autounsub_then_close"} {
+		t.Run(mode, func(t *testing.T) {
+			for iter := range iters {
+				old := natsConnect(t, s1.ClientURL())
+				stay := natsConnect(t, s1.ClientURL())
+
+				oldCID, err := old.GetClientID()
+				require_NoError(t, err)
+
+				subjects := make([]string, numSubjs)
+				oldSubs := make([]*nats.Subscription, numSubjs)
+				for i := range numSubjs {
+					subj := fmt.Sprintf("rpc.%s.%d.%d", mode, iter, i)
+					subjects[i] = subj
+					oldSubs[i], err = old.QueueSubscribe(subj, "q", func(m *nats.Msg) {
+						_ = m.Respond([]byte("old"))
+					})
+					require_NoError(t, err)
+					_, err = stay.QueueSubscribe(subj, "q", func(m *nats.Msg) {
+						_ = m.Respond([]byte("survivor"))
+					})
+					require_NoError(t, err)
+				}
+				natsFlush(t, old)
+				natsFlush(t, stay)
+
+				checkFor(t, 2*time.Second, 2*time.Millisecond, func() error {
+					for _, idx := range []int{0, numSubjs - 1} {
+						if _, err := peerReq.Request(subjects[idx], nil, 100*time.Millisecond); err != nil {
+							return err
+						}
+						if _, err := leafReq.Request(subjects[idx], nil, 100*time.Millisecond); err != nil {
+							return err
+						}
+					}
+					return nil
+				})
+
+				ctx, cancel := context.WithCancel(context.Background())
+				var trafficWG sync.WaitGroup
+				for w := range 2 {
+					trafficWG.Add(1)
+					go func(worker int) {
+						defer trafficWG.Done()
+						i := worker
+						for ctx.Err() == nil {
+							subj := subjects[i%len(subjects)]
+							i++
+							_ = localReq.PublishRequest(subj, "_INBOX.discard", []byte("req"))
+						}
+					}(w)
+				}
+
+				for _, sub := range oldSubs {
+					switch mode {
+					case "drain_then_close":
+						_ = sub.Drain()
+					case "autounsub_then_close":
+						_ = sub.AutoUnsubscribe(1)
+					default:
+						_ = sub.Unsubscribe()
+					}
+				}
+				old.Close()
+
+				cancel()
+				trafficWG.Wait()
+
+				checkFor(t, 2*time.Second, 2*time.Millisecond, func() error {
+					if c := s1.getClient(oldCID); c != nil {
+						c.sendRTTPing()
+						return fmt.Errorf("client %d still registered", oldCID)
+					}
+					return nil
+				})
+
+				acc := s1.globalAccount()
+				for _, subj := range subjects {
+					checkFor(t, 2*time.Second, 5*time.Millisecond, func() error {
+						acc.mu.RLock()
+						n := acc.rm[keyRoutedSub+" "+subj+" q"]
+						acc.mu.RUnlock()
+						if n != 1 {
+							return fmt.Errorf("expected route map count 1 for %q, got %d", subj, n)
+						}
+						return nil
+					})
+
+					msg, err := peerReq.Request(subj, nil, time.Second)
+					require_NoError(t, err)
+					require_Equal(t, string(msg.Data), "survivor")
+
+					msg, err = leafReq.Request(subj, nil, time.Second)
+					require_NoError(t, err)
+					require_Equal(t, string(msg.Data), "survivor")
+				}
+
+				stay.Close()
+			}
+		})
+	}
+}
+
+// routeAddrSwitch has a server B with a route that lists two addresses of A, each of which can be taken down.
+type routeAddrSwitch struct {
+	optsA, optsB         *Options
+	srvA, srvB           *Server
+	addr1, addr2         string
+	addr1Down, addr2Down atomic.Bool
+	dials                atomic.Int32
+}
+
+// startRouteAddrSwitch starts B while A's first address is down, so its routes go through the second.
+func startRouteAddrSwitch(t *testing.T) *routeAddrSwitch {
+	t.Helper()
+	ras := &routeAddrSwitch{optsA: DefaultOptions(), optsB: DefaultOptions()}
+	t.Cleanup(func() {
+		ras.srvB.Shutdown()
+		ras.srvA.Shutdown()
+	})
+	ras.srvA = RunServer(ras.optsA)
+	ras.addr1 = fmt.Sprintf("127.0.0.1:%d", ras.optsA.Cluster.Port)
+	ras.addr2 = fmt.Sprintf("127.0.0.2:%d", ras.optsA.Cluster.Port)
+	ras.addr1Down.Store(true)
+	addRouteAddrs(ras.optsB, ras.addr1, ras.addr2)
+	ras.optsB.Cluster.dialer = ras.dial
+	ras.srvB = RunServer(ras.optsB)
+	checkClusterFormed(t, ras.srvA, ras.srvB)
+	checkRoutesThrough(t, ras.srvB, ras.addr2)
+	return ras
+}
+
+// reloadB reloads B with a route that lists the given addresses, or no route without any.
+func (ras *routeAddrSwitch) reloadB(t *testing.T, addrs ...string) {
+	t.Helper()
+	newOpts := ras.optsB.Clone()
+	newOpts.Routes, newOpts.RouteAlternates = nil, nil
+	if len(addrs) > 0 {
+		addRouteAddrs(newOpts, addrs...)
+	}
+	require_NoError(t, ras.srvB.ReloadOptions(newOpts))
+}
+
+// dial redirects the second address to the first, as A only listens on that one.
+func (ras *routeAddrSwitch) dial(network, address string, timeout time.Duration) (net.Conn, error) {
+	ras.dials.Add(1)
+	switch {
+	case address == ras.addr1 && ras.addr1Down.Load(), address == ras.addr2 && ras.addr2Down.Load():
+		return nil, fmt.Errorf("network down")
+	case address == ras.addr2:
+		address = ras.addr1
+	}
+	return net.DialTimeout(network, address, timeout)
+}
+
+// addRouteAddrs adds a route to o that lists the given addresses.
+func addRouteAddrs(o *Options, addrs ...string) {
+	urls := RoutesFromStr("nats://" + strings.Join(addrs, ",nats://"))
+	o.Routes = append(o.Routes, urls[0])
+	if len(urls) > 1 {
+		if o.RouteAlternates == nil {
+			o.RouteAlternates = make(map[string][]*url.URL)
+		}
+		o.RouteAlternates[urls[0].String()] = urls[1:]
+	}
+}
+
+func clusterRoutes(s *Server) (routes []*client) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	s.forEachRoute(func(r *client) { routes = append(routes, r) })
+	return routes
+}
+
+// checkRoutesThrough waits for s to have all its routes to a peer through host.
+func checkRoutesThrough(t *testing.T, s *Server, host string) {
+	t.Helper()
+	checkFor(t, 5*time.Second, 15*time.Millisecond, func() error {
+		var n int
+		for _, r := range clusterRoutes(s) {
+			r.mu.Lock()
+			if r.route.url != nil && r.route.url.Host == host {
+				n++
+			}
+			r.mu.Unlock()
+		}
+		if n != DEFAULT_ROUTE_POOL_SIZE+1 {
+			return fmt.Errorf("Expected %d routes through %s, got %d", DEFAULT_ROUTE_POOL_SIZE+1, host, n)
+		}
+		return nil
+	})
+}
+
+func TestRouteReconnectThroughRouteAddressList(t *testing.T) {
+	ras := startRouteAddrSwitch(t)
+
+	// The second address goes down, every lost route must reconnect through the first.
+	ras.addr1Down.Store(false)
+	ras.addr2Down.Store(true)
+	for _, r := range clusterRoutes(ras.srvB) {
+		r.closeConnection(ClientClosed)
+	}
+	checkRoutesThrough(t, ras.srvB, ras.addr1)
+	checkClusterFormed(t, ras.srvA, ras.srvB)
+}
+
+func TestRouteTriesNextAddressWhenNotAccepted(t *testing.T) {
+	optsA := DefaultOptions()
+	srvA := RunServer(optsA)
+	defer srvA.Shutdown()
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require_NoError(t, err)
+	defer l.Close()
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			conn.Close()
+		}
+	}()
+	closes := l.Addr().String()
+
+	optsC := DefaultOptions()
+	optsC.Cluster.Name = "other"
+	srvC := RunServer(optsC)
+	defer srvC.Shutdown()
+	otherCluster := fmt.Sprintf("127.0.0.1:%d", optsC.Cluster.Port)
+
+	// Rejecting credentials happens after exchanging INFOs, which is when compression is negotiated.
+	optsD := DefaultOptions()
+	optsD.Cluster.Username, optsD.Cluster.Password = "user", "pwd"
+	srvD := RunServer(optsD)
+	defer srvD.Shutdown()
+	rejects := fmt.Sprintf("127.0.0.1:%d", optsD.Cluster.Port)
+
+	for _, test := range []struct {
+		name        string
+		compression string
+		badAddrs    []string
+	}{
+		{"closes connections", CompressionAccept, []string{closes}},
+		{"other cluster", CompressionAccept, []string{otherCluster}},
+		{"rejects credentials", CompressionAccept, []string{rejects}},
+		{"rejects credentials with s2_auto", CompressionS2Auto, []string{rejects}},
+		{"all", CompressionAccept, []string{closes, otherCluster, rejects}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			optsB := DefaultOptions()
+			optsB.Cluster.Compression.Mode = test.compression
+			optsB.Cluster.Compression.RTTThresholds = defaultCompressionS2AutoRTTThresholds
+			addRouteAddrs(optsB, append(test.badAddrs, fmt.Sprintf("127.0.0.1:%d", optsA.Cluster.Port))...)
+			srvB := RunServer(optsB)
+			defer srvB.Shutdown()
+			checkClusterFormed(t, srvA, srvB)
+		})
+	}
+}
+
+type failingResolver struct{}
+
+func (r *failingResolver) LookupHost(ctx context.Context, host string) ([]string, error) {
+	return nil, fmt.Errorf("no such host")
+}
+
+func TestRouteAddressListTLSName(t *testing.T) {
+	type peer struct{ cert, key, host string }
+	for _, test := range []struct {
+		name  string
+		ca    string
+		peers []peer
+	}{
+		// Each certificate is only valid for its own hostname, not for the IP.
+		{"hostname per route", "sans/ca.pem", []peer{
+			{"sans/dev.pem", "sans/dev-key.pem", "app.nats.dev"},
+			{"sans/prod.pem", "sans/prod-key.pem", "app.nats.prod"},
+		}},
+		// The certificate is only valid for the IP, not for the hostname listed with it.
+		{"falls back to IP", "ca.pem", []peer{
+			{"server-iponly.pem", "server-key-iponly.pem", "a.example.com"},
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			opts := func(p peer) *Options {
+				const dir = "../test/configs/certs/"
+				tc, err := GenTLSConfig(&TLSConfigOpts{CertFile: dir + p.cert, KeyFile: dir + p.key, CaFile: dir + test.ca, Verify: true})
+				require_NoError(t, err)
+				tc.RootCAs = tc.ClientCAs
+				o := DefaultOptions()
+				o.Cluster.TLSConfig, o.Cluster.TLSTimeout = tc, 2
+				return o
+			}
+			// The hostnames don't resolve, so B can only connect to the IPs.
+			optsB := opts(test.peers[0])
+			optsB.Cluster.resolver = &failingResolver{}
+			var ips []string
+			for _, p := range test.peers {
+				o := opts(p)
+				s := RunServer(o)
+				defer s.Shutdown()
+				ip := fmt.Sprintf("127.0.0.1:%d", o.Cluster.Port)
+				addRouteAddrs(optsB, ip, p.host+":6222")
+				ips = append(ips, ip)
+			}
+			srvB := RunServer(optsB)
+			defer srvB.Shutdown()
+			for _, ip := range ips {
+				checkRoutesThrough(t, srvB, ip)
+			}
 		})
 	}
 }

@@ -36,6 +36,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unique"
 
 	"github.com/nats-io/nkeys"
 
@@ -1521,6 +1522,23 @@ func TestLeafNodePermissions(t *testing.T) {
 			checkSubs(ln1.globalAccount(), 10)
 		})
 	}
+}
+
+func TestLeafNodePermissionsAllowBroaderSubscription(t *testing.T) {
+	s := New(&Options{})
+	c := &client{srv: s, kind: LEAF}
+	c.setPermissions(&Permissions{
+		Subscribe: &SubjectPermission{Allow: []string{"foo.*"}},
+	})
+	require_True(t, c.canSubscribe("foo.>"))
+}
+
+func TestLeafNodePermissionsInboundMessageUsesLiteralMatch(t *testing.T) {
+	c := &client{kind: LEAF}
+	c.setPermissions(&Permissions{
+		Subscribe: &SubjectPermission{Deny: []string{"foo.*"}},
+	})
+	require_False(t, c.leafReceiveAllowed([]byte("foo.>")))
 }
 
 func TestLeafNodePermissionsConcurrentAccess(t *testing.T) {
@@ -15318,9 +15336,31 @@ func TestLeafNodeLogsRemoteURL(t *testing.T) {
 	checkNoticeContains(t, l, "Leafnode connection created for account: $G ("+leafHost+")")
 
 	s1.Shutdown()
-	checkNoticeContains(t, l, "Leafnode connection closed: "+ClientClosed.String()+" - Remote: "+s1.Name()+", Host: "+leafHost)
+	checkNoticeContains(t, l, fmt.Sprintf("Leafnode connection closed: %s - Remote: %q, Host: %s", ClientClosed, s1.Name(), leafHost))
 	s2.Shutdown()
 	checkNoticeNotContains(t, l, remoteURLLogUser, remoteURLLogPassword)
+}
+
+func TestLeafNodeLogsQuoteRemoteName(t *testing.T) {
+	conf := createConfFile(t, []byte(`
+		listen: 127.0.0.1:-1
+		server_name: S
+		accounts { SYS { users: [{user: sys, password: pwd}] } }
+		system_account: SYS
+		leafnodes { listen: 127.0.0.1:-1 }
+	`))
+	s, l := runServerWithNoticeLogger(t, LoadConfig(conf))
+	defer s.Shutdown()
+
+	c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", s.getOpts().LeafNode.Port))
+	require_NoError(t, err)
+	defer c.Close()
+	_, err = c.Write([]byte(`CONNECT {"user":"sys","pass":"pwd","name":"a\nforged"}` + "\r\nPING\r\n"))
+	require_NoError(t, err)
+	checkNoticeContains(t, l, `System account connected from "a\nforged"`)
+
+	require_NoError(t, c.Close())
+	checkNoticeContains(t, l, `Remote: "a\nforged"`)
 }
 
 // A leafnode can send a pull request with an _R_ reply and its own Nats-Request-Info.
@@ -15389,6 +15429,66 @@ func TestLeafNodeJetStreamPullForgedRequestInfo(t *testing.T) {
 	oc.mu.RUnlock()
 	require_Equal(t, acc, "JS")
 	require_Equal(t, interest, "_R_.forged")
+}
+
+// The remote account is only sent by the accepting side to the soliciting side,
+// so it should only be recorded for solicited leafnode connections.
+func TestLeafNodeRemoteAccountOnlyFromSolicited(t *testing.T) {
+	hubConf := createConfFile(t, []byte(`
+		listen: 127.0.0.1:-1
+		accounts {
+			A { users = [ { user: a, password: a } ] }
+			B { users = [ { user: b, password: b } ] }
+		}
+		leafnodes { listen: 127.0.0.1:-1 }
+	`))
+	hub, ho := RunServerWithConfig(hubConf)
+	defer hub.Shutdown()
+
+	// An accepted leafnode connection sending a remote account in an INFO.
+	lc, err := net.DialTimeout("tcp", net.JoinHostPort(ho.LeafNode.Host, fmt.Sprintf("%d", ho.LeafNode.Port)), 2*time.Second)
+	require_NoError(t, err)
+	defer lc.Close()
+	br := bufio.NewReader(lc)
+	_, err = br.ReadString('\n')
+	require_NoError(t, err)
+	_, err = lc.Write([]byte("CONNECT {\"name\":\"leaf\",\"user\":\"a\",\"pass\":\"a\",\"headers\":true}\r\nPING\r\n"))
+	require_NoError(t, err)
+	checkLeafNodeConnected(t, hub)
+
+	// Send it twice, since the first INFO after CONNECT may be handled as part
+	// of the compression negotiation, then wait for the PONG to know it was processed.
+	info := "INFO {\"remote_account\":\"B\"}\r\n"
+	_, err = lc.Write([]byte(info + info + "PING\r\n"))
+	require_NoError(t, err)
+	require_NoError(t, lc.SetReadDeadline(time.Now().Add(2*time.Second)))
+	for pongs := 0; pongs < 2; {
+		l, err := br.ReadString('\n')
+		require_NoError(t, err)
+		if strings.HasPrefix(l, "PONG") {
+			pongs++
+		}
+	}
+	v, _ := hub.leafRemoteAccounts.Load("A")
+	require_True(t, v == nil)
+
+	// A soliciting leafnode still records the account it is bound to.
+	leafConf := createConfFile(t, fmt.Appendf(nil, `
+		listen: 127.0.0.1:-1
+		accounts { LOCAL { users = [ { user: l, password: l } ] } }
+		leafnodes { remotes [ { url: "nats://a:a@127.0.0.1:%d", account: LOCAL } ] }
+	`, ho.LeafNode.Port))
+	leaf, _ := RunServerWithConfig(leafConf)
+	defer leaf.Shutdown()
+	checkLeafNodeConnected(t, leaf)
+	checkFor(t, 2*time.Second, 20*time.Millisecond, func() error {
+		if v, _ := leaf.leafRemoteAccounts.Load("LOCAL"); v != "A" {
+			return fmt.Errorf("expected remote account A, got %v", v)
+		}
+		return nil
+	})
+	v, _ = hub.leafRemoteAccounts.Load("A")
+	require_True(t, v == nil)
 }
 
 func TestLeafNodeConnectInfoNotDelayedBySendingSubs(t *testing.T) {
@@ -15479,6 +15579,386 @@ func (c *failFirstWriteConn) Write(b []byte) (int, error) {
 		return 0, fmt.Errorf("broken pipe")
 	}
 	return c.Conn.Write(b)
+}
+
+// https://github.com/nats-io/nats-server/issues/9006
+func TestLeafNodeUnsubCloseRace(t *testing.T) {
+	o1 := DefaultOptions()
+	o1.Cluster.Name = "hub"
+	o1.Cluster.Host = "127.0.0.1"
+	o1.Cluster.Port = -1
+	o1.LeafNode.Host = "127.0.0.1"
+	o1.LeafNode.Port = -1
+	h1 := RunServer(o1)
+	defer h1.Shutdown()
+
+	o2 := DefaultOptions()
+	o2.Cluster.Name = "hub"
+	o2.Cluster.Host = "127.0.0.1"
+	o2.Cluster.Port = -1
+	o2.Routes = RoutesFromStr(fmt.Sprintf("nats://127.0.0.1:%d", o1.Cluster.Port))
+	h2 := RunServer(o2)
+	defer h2.Shutdown()
+
+	checkClusterFormed(t, h1, h2)
+
+	stayLeaf, _ := runSolicitLeafServer(o1)
+	defer stayLeaf.Shutdown()
+	checkLeafNodeConnected(t, stayLeaf)
+
+	// Grab the stayLeaf connection on h1 so we can verify its smap count directly.
+	var hubStayLeaf *client
+	checkFor(t, 2*time.Second, 5*time.Millisecond, func() error {
+		h1.mu.Lock()
+		for _, c := range h1.leafs {
+			c.mu.Lock()
+			ready := c.leaf.smap != nil
+			c.mu.Unlock()
+			if ready {
+				hubStayLeaf = c
+				break
+			}
+		}
+		h1.mu.Unlock()
+		if hubStayLeaf == nil {
+			return fmt.Errorf("stayLeaf not yet registered on hub")
+		}
+		return nil
+	})
+
+	localPub := natsConnect(t, h1.ClientURL())
+	defer localPub.Close()
+	peerReq := natsConnect(t, h2.ClientURL())
+	defer peerReq.Close()
+	leafReq := natsConnect(t, stayLeaf.ClientURL())
+	defer leafReq.Close()
+
+	const numSubjs = 20
+
+	for iter := range 15 {
+		stay := natsConnect(t, h1.ClientURL())
+
+		u, err := url.Parse(fmt.Sprintf("nats-leaf://%s:%d", o1.LeafNode.Host, o1.LeafNode.Port))
+		require_NoError(t, err)
+		lo := DefaultOptions()
+		lo.Port = -1
+		lo.LeafNode.ReconnectInterval = 5 * time.Second
+		lo.LeafNode.Remotes = []*RemoteLeafOpts{{URLs: []*url.URL{u}}}
+		leaf := RunServer(lo)
+		checkLeafNodeConnected(t, leaf)
+
+		// Grab the spoke's outbound leaf connection to close its socket right after LS-.
+		var spokeConn *client
+		leaf.mu.Lock()
+		for _, c := range leaf.leafs {
+			spokeConn = c
+			break
+		}
+		leaf.mu.Unlock()
+		require_NotNil(t, spokeConn)
+
+		lc := natsConnect(t, leaf.ClientURL())
+		subjects := make([]string, numSubjs)
+		leafSubs := make([]*nats.Subscription, 0, numSubjs*2)
+		for i := range numSubjs {
+			subj := fmt.Sprintf("leaf.race.%d.%d", iter, i)
+			subjects[i] = subj
+			_, err := stay.QueueSubscribe(subj, "q", func(m *nats.Msg) {
+				_ = m.Respond([]byte("survivor"))
+			})
+			require_NoError(t, err)
+			for range 2 {
+				sub, err := lc.QueueSubscribe(subj, "q", func(m *nats.Msg) {
+					_ = m.Respond([]byte("leaf"))
+				})
+				require_NoError(t, err)
+				leafSubs = append(leafSubs, sub)
+			}
+		}
+		natsFlush(t, stay)
+		natsFlush(t, lc)
+
+		// Find the newly connected leaf client on h1 that owns the subscriptions with qw == 2.
+		var hubLeaf *client
+		checkFor(t, 2*time.Second, 5*time.Millisecond, func() error {
+			h1.mu.Lock()
+			for _, c := range h1.leafs {
+				if c == hubStayLeaf {
+					continue
+				}
+				c.mu.Lock()
+				sub, ok := c.subs[subjects[numSubjs-1]+" q"]
+				ready := ok && sub.qw == 2
+				c.mu.Unlock()
+				if ready {
+					hubLeaf = c
+					break
+				}
+			}
+			h1.mu.Unlock()
+			if hubLeaf == nil {
+				return fmt.Errorf("leaf subs with qw=2 not yet registered on hub")
+			}
+			return nil
+		})
+
+		checkSubInterest(t, h2, globalAccountName, subjects[numSubjs-1], 2*time.Second)
+		checkFor(t, 2*time.Second, 5*time.Millisecond, func() error {
+			hubStayLeaf.mu.Lock()
+			sn := hubStayLeaf.leaf.smap[unique.Make(subjects[numSubjs-1]+" q")]
+			hubStayLeaf.mu.Unlock()
+			if sn != 3 {
+				return fmt.Errorf("expected smap count 3 before race, got %d", sn)
+			}
+			return nil
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var trafficWG sync.WaitGroup
+		for w := range 2 {
+			trafficWG.Add(1)
+			go func(worker int) {
+				defer trafficWG.Done()
+				i := worker
+				for ctx.Err() == nil {
+					_ = localPub.PublishRequest(subjects[i%len(subjects)], "_INBOX.discard", []byte("req"))
+					i++
+				}
+			}(w)
+		}
+
+		for _, sub := range leafSubs {
+			_ = sub.Unsubscribe()
+		}
+		natsFlush(t, lc)
+		spokeConn.mu.Lock()
+		nc := spokeConn.nc
+		spokeConn.mu.Unlock()
+		if nc != nil {
+			_ = nc.Close()
+		}
+
+		cancel()
+		trafficWG.Wait()
+
+		checkFor(t, 2*time.Second, 5*time.Millisecond, func() error {
+			hubLeaf.mu.Lock()
+			subsCleared := hubLeaf.subs == nil
+			hubLeaf.mu.Unlock()
+			if !subsCleared {
+				hubLeaf.sendRTTPing()
+				return fmt.Errorf("departing leaf still cleaning up subs")
+			}
+			return nil
+		})
+
+		acc := h1.globalAccount()
+		for _, subj := range subjects {
+			checkFor(t, 2*time.Second, 5*time.Millisecond, func() error {
+				acc.mu.RLock()
+				n := acc.rm[keyRoutedSub+" "+subj+" q"]
+				acc.mu.RUnlock()
+				if n != 1 {
+					return fmt.Errorf("expected route map count 1 for %q, got %d", subj, n)
+				}
+				hubStayLeaf.mu.Lock()
+				sn := hubStayLeaf.leaf.smap[unique.Make(subj+" q")]
+				hubStayLeaf.mu.Unlock()
+				if sn != 1 {
+					return fmt.Errorf("expected smap count 1 for %q, got %d", subj, sn)
+				}
+				return nil
+			})
+
+			msg, err := peerReq.Request(subj, nil, time.Second)
+			require_NoError(t, err)
+			require_Equal(t, string(msg.Data), "survivor")
+
+			msg, err = leafReq.Request(subj, nil, time.Second)
+			require_NoError(t, err)
+			require_Equal(t, string(msg.Data), "survivor")
+		}
+
+		lc.Close()
+		stay.Close()
+		leaf.Shutdown()
+	}
+}
+
+func TestLeafNodeReceiveAllowedDoesNotAliasReadBuffer(t *testing.T) {
+	checkCacheHealthy := func(t *testing.T, name string, sl *Sublist) {
+		t.Helper()
+		checkFor(t, 2*time.Second, 5*time.Millisecond, func() error {
+			if atomic.LoadInt32(&sl.ccSweep) != 0 {
+				return fmt.Errorf("%s cache sweep still running", name)
+			}
+			return nil
+		})
+		sl.RLock()
+		defer sl.RUnlock()
+		require_True(t, len(sl.cache) <= slCacheMax)
+		for k := range sl.cache {
+			_, ok := sl.cache[k]
+			require_True(t, ok)
+		}
+	}
+
+	t.Run("direct", func(t *testing.T) {
+		allow := NewSublistWithCache()
+		require_NoError(t, allow.Insert(&subscription{subject: []byte(">")}))
+		deny := NewSublistWithCache()
+		require_NoError(t, deny.Insert(&subscription{subject: []byte("blocked.>")}))
+
+		c := &client{
+			kind: LEAF,
+			perms: &permissions{
+				sub: perm{
+					allow: allow,
+					deny:  deny,
+				},
+			},
+		}
+
+		buf := make([]byte, 64)
+		// Single-entry check: mutating buf after leafReceiveAllowed must not mutate cached keys.
+		subj := append(buf[:0], "inbox.original"...)
+		c.mu.RLock()
+		allowed := c.leafReceiveAllowed(subj)
+		c.mu.RUnlock()
+		require_True(t, allowed)
+		for i := range subj {
+			subj[i] = 'X'
+		}
+		for _, sl := range []*Sublist{allow, deny} {
+			sl.RLock()
+			_, ok := sl.cache["inbox.original"]
+			sl.RUnlock()
+			require_True(t, ok)
+		}
+
+		// Bounded-growth check: reusing the same buffer for many unique subjects must keep caches bounded.
+		total := slCacheMax * 4
+		for i := 0; i < total; i++ {
+			subj = fmt.Appendf(buf[:0], "inbox.%023d", i)
+			c.mu.RLock()
+			allowed := c.leafReceiveAllowed(subj)
+			c.mu.RUnlock()
+			require_True(t, allowed)
+			// Simulate readLoop reusing the parse buffer immediately after processing.
+			for j := range subj {
+				subj[j] = 'Z'
+			}
+		}
+
+		checkCacheHealthy(t, "allow", allow)
+		checkCacheHealthy(t, "deny", deny)
+	})
+
+	t.Run("hub_dial_spoke", func(t *testing.T) {
+		spokeConf := createConfFile(t, []byte(`
+			server_name: "SPOKE"
+			listen: "127.0.0.1:-1"
+			accounts {
+				A {
+					users = [
+						{ user: "a", password: "a" }
+						{
+							user: "leaf"
+							password: "pwd"
+							permissions: {
+								publish: { allow: [">"], deny: ["blocked.>"] }
+								subscribe: { allow: [">"] }
+							}
+						}
+					]
+				}
+			}
+			leafnodes {
+				listen: "127.0.0.1:-1"
+				compression: off
+			}
+		`))
+		spoke, ospoke := RunServerWithConfig(spokeConf)
+		defer spoke.Shutdown()
+
+		hubConf := createConfFile(t, fmt.Appendf(nil, `
+			server_name: "HUB"
+			listen: "127.0.0.1:-1"
+			accounts {
+				A {
+					users = [ { user: "a", password: "a" } ]
+				}
+			}
+			leafnodes {
+				compression: off
+				remotes = [
+					{
+						url: "nats://leaf:pwd@127.0.0.1:%d"
+						account: A
+						compression: off
+						hub: true
+					}
+				]
+			}
+		`, ospoke.LeafNode.Port))
+		hub, _ := RunServerWithConfig(hubConf)
+		defer hub.Shutdown()
+
+		checkLeafNodeConnected(t, hub)
+		checkLeafNodeConnected(t, spoke)
+
+		var spokeLeaf *client
+		spoke.mu.Lock()
+		for _, spokeLeaf = range spoke.leafs {
+			break
+		}
+		spoke.mu.Unlock()
+		require_True(t, spokeLeaf != nil)
+		spokeLeaf.mu.RLock()
+		solicited := spokeLeaf.isSolicitedLeafNode()
+		spokeSide := spokeLeaf.isSpokeLeafNode()
+		var allow, deny *Sublist
+		if spokeLeaf.perms != nil {
+			allow = spokeLeaf.perms.sub.allow
+			deny = spokeLeaf.perms.sub.deny
+		}
+		spokeLeaf.mu.RUnlock()
+		require_False(t, solicited)
+		require_True(t, spokeSide)
+		require_True(t, allow != nil && allow.cache != nil && deny != nil && deny.cache != nil)
+
+		ncSpoke := natsConnect(t, spoke.ClientURL(), nats.UserInfo("a", "a"))
+		defer ncSpoke.Close()
+		ncHub := natsConnect(t, hub.ClientURL(), nats.UserInfo("a", "a"))
+		defer ncHub.Close()
+
+		total := slCacheMax * 4
+		var received atomic.Int64
+		done := make(chan struct{})
+		sub, err := ncSpoke.Subscribe("inbox.>", func(_ *nats.Msg) {
+			if received.Add(1) == int64(total) {
+				close(done)
+			}
+		})
+		require_NoError(t, err)
+		defer sub.Unsubscribe()
+		natsFlush(t, ncSpoke)
+		checkSubInterest(t, hub, "A", "inbox.>", 2*time.Second)
+
+		for i := 0; i < total; i++ {
+			require_NoError(t, ncHub.Publish(fmt.Sprintf("inbox.%023d", i), nil))
+		}
+		natsFlush(t, ncHub)
+
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			require_Equal(t, received.Load(), int64(total))
+		}
+
+		checkCacheHealthy(t, "allow", allow)
+		checkCacheHealthy(t, "deny", deny)
+	})
 }
 
 // leafDrainCounter counts how many times a subscriber got each sequence number sent by a leafDrainPublisher.

@@ -6061,7 +6061,31 @@ func (js *jetStream) applyStreamEntries(mset *stream, n RaftNode, ce *CommittedE
 					} else if sp.Request.Keep == 0 {
 						sp.Request.Sequence = purgeSeq
 					} else if isRecovering {
-						continue
+						// A purge that keeps the newest messages can't be replayed as proposed: messages
+						// stored since then would count towards the kept ones. Keep those as well, so the
+						// replay removes exactly what the purge removed, and nothing if that already
+						// reached the store. Skipping the replay loses the purge on a server whose store
+						// had not persisted it when the server stopped.
+						subj := sp.Request.Subject
+						if subj == _EMPTY_ {
+							subj = fwcs
+						}
+						mset.mu.RLock()
+						store := mset.store
+						mset.mu.RUnlock()
+						newer, err := store.FilteredState(sp.LastSeq+1, subj)
+						if err != nil {
+							return 0, err
+						}
+						req := *sp.Request
+						// Saturate: a keep that already covers every message must stay a no-op,
+						// not wrap around to zero and purge the whole stream.
+						if newer.Msgs > math.MaxUint64-req.Keep {
+							req.Keep = math.MaxUint64
+						} else {
+							req.Keep += newer.Msgs
+						}
+						sp.Request = &req
 					}
 				}
 
@@ -6403,24 +6427,7 @@ func (js *jetStream) processStreamLeaderChange(mset *stream, isLeader bool, term
 
 	// Clear inflight dedupe IDs, where seq=0.
 	mset.ddMu.Lock()
-	var removed int
-	for i := len(mset.ddarr) - 1; i >= mset.ddindex; i-- {
-		dde := mset.ddarr[i]
-		if dde.seq != 0 {
-			break
-		}
-		removed++
-		delete(mset.ddmap, dde.id)
-	}
-	if removed > 0 {
-		if len(mset.ddmap) > 0 {
-			mset.ddarr = mset.ddarr[:len(mset.ddarr)-removed]
-		} else {
-			mset.ddmap = nil
-			mset.ddarr = nil
-			mset.ddindex = 0
-		}
-	}
+	mset.clearStagedMsgIdsLocked()
 	mset.ddMu.Unlock()
 
 	// Clear inflight if we have it.
@@ -14545,7 +14552,7 @@ func (mset *stream) processCatchupMsg(msg []byte) (uint64, error) {
 	if len(hdr) > 0 {
 		if msgId := getMsgId(hdr); msgId != _EMPTY_ {
 			mset.ddMu.Lock()
-			mset.storeMsgIdLocked(&ddentry{msgId, seq, ts})
+			mset.storeAppliedMsgIdLocked(msgId, seq, ts, false)
 			mset.ddMu.Unlock()
 		}
 	}

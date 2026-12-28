@@ -33,6 +33,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1500,6 +1501,54 @@ func TestConfigReloadChangePermissions(t *testing.T) {
 	}
 }
 
+func TestConfigReloadRevokesSubscriptionNotCoveredByNewAllow(t *testing.T) {
+	config := func(allow string) []byte {
+		return fmt.Appendf(nil, `
+			listen: 127.0.0.1:-1
+			authorization {
+				users: [
+					{
+						user: subscriber
+						password: pass
+						permissions: {
+							subscribe: { allow: ["%s"] }
+						}
+					}
+					{ user: publisher, password: pass }
+				]
+			}
+		`, allow)
+	}
+
+	s, opts, configFile := runReloadServerWithContent(t, config("foo.>"))
+	defer s.Shutdown()
+
+	asyncErr := make(chan error, 1)
+	subscriber := natsConnect(t, fmt.Sprintf("nats://127.0.0.1:%d", opts.Port),
+		nats.UserInfo("subscriber", "pass"),
+		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+			asyncErr <- err
+		}))
+	defer subscriber.Close()
+
+	sub := natsSubSync(t, subscriber, "foo.>")
+	natsFlush(t, subscriber)
+
+	changeCurrentConfigContentWithNewContent(t, configFile, config("foo.*"))
+	require_NoError(t, s.Reload())
+
+	err := require_ChanRead(t, asyncErr, 5*time.Second)
+	require_Contains(t, strings.ToLower(err.Error()), `permissions violation for subscription to "foo.>"`)
+
+	publisher := natsConnect(t, fmt.Sprintf("nats://127.0.0.1:%d", opts.Port), nats.UserInfo("publisher", "pass"))
+	defer publisher.Close()
+	natsPub(t, publisher, "foo.bar.baz", []byte("secret"))
+	natsFlush(t, publisher)
+
+	_, err = sub.NextMsg(100 * time.Millisecond)
+	require_Error(t, err, nats.ErrTimeout)
+}
+
 func TestConfigReloadRevokesQueueSubscriptionWithQueueScopedDeny(t *testing.T) {
 	config := func(deny string) []byte {
 		return fmt.Appendf(nil, `
@@ -1859,6 +1908,171 @@ func TestConfigReloadClusterRoutes(t *testing.T) {
 	}
 }
 
+func TestConfigReloadRouteAddressList(t *testing.T) {
+	ras := startRouteAddrSwitch(t)
+	srvA, srvB := ras.srvA, ras.srvB
+
+	// Removing the address the routes use makes them reconnect through the address that stays.
+	ras.addr1Down.Store(false)
+	ras.reloadB(t, ras.addr1)
+	checkRoutesThrough(t, srvB, ras.addr1)
+	checkClusterFormed(t, srvA, srvB)
+
+	// Adding an address, or reordering them, leaves the routes as they are.
+	routes, dials := clusterRoutes(srvB), ras.dials.Load()
+	ras.reloadB(t, ras.addr1, ras.addr2)
+	ras.reloadB(t, ras.addr2, ras.addr1)
+	time.Sleep(100 * time.Millisecond)
+	require_True(t, slices.Equal(clusterRoutes(srvB), routes))
+	require_Equal(t, ras.dials.Load(), dials)
+
+	// Removing the route closes B's connections for good, although A may still connect to B.
+	ras.reloadB(t)
+	time.Sleep(100 * time.Millisecond)
+	for _, r := range clusterRoutes(srvB) {
+		require_False(t, r.isSolicitedRoute())
+	}
+}
+
+func TestConfigReloadRouteAddressListWhileDisconnected(t *testing.T) {
+	ras := startRouteAddrSwitch(t)
+
+	// Remove the address B lost its routes through while A is down.
+	ras.srvA.Shutdown()
+	checkNumRoutes(t, ras.srvB, 0)
+	ras.reloadB(t, ras.addr1)
+	time.Sleep(2 * routeReconnectDelay)
+
+	// B must still connect through the address that stays.
+	ras.addr1Down.Store(false)
+	ras.srvA = RunServer(ras.optsA)
+	checkClusterFormed(t, ras.srvA, ras.srvB)
+	checkRoutesThrough(t, ras.srvB, ras.addr1)
+}
+
+func TestConfigReloadMovesRouteAddress(t *testing.T) {
+	optsA := DefaultOptions()
+	srvA := RunServer(optsA)
+	defer srvA.Shutdown()
+	optsC := DefaultOptions()
+	srvC := RunServer(optsC)
+	defer srvC.Shutdown()
+
+	// The moving address reaches A at first, then C.
+	addrA := fmt.Sprintf("127.0.0.1:%d", optsA.Cluster.Port)
+	addrC := fmt.Sprintf("127.0.0.1:%d", optsC.Cluster.Port)
+	moving := fmt.Sprintf("127.0.0.2:%d", optsA.Cluster.Port)
+	var moved atomic.Bool
+	optsB := DefaultOptions()
+	optsB.Cluster.dialer = func(network, address string, timeout time.Duration) (net.Conn, error) {
+		switch {
+		case address == addrA && !moved.Load():
+			return nil, fmt.Errorf("network down")
+		case address == moving && !moved.Load():
+			address = addrA
+		case address == moving:
+			address = addrC
+		}
+		return net.DialTimeout(network, address, timeout)
+	}
+	addRouteAddrs(optsB, addrA, moving)
+	addRouteAddrs(optsB, addrC)
+	srvB := RunServer(optsB)
+	defer srvB.Shutdown()
+	checkClusterFormed(t, srvA, srvB, srvC)
+	checkRoutesThrough(t, srvB, moving)
+	before := clusterRoutes(srvB)
+
+	// B must reconnect to A through the address that stays, and keep its routes to C.
+	moved.Store(true)
+	newOpts := optsB.Clone()
+	newOpts.Routes, newOpts.RouteAlternates = nil, nil
+	addRouteAddrs(newOpts, addrA)
+	addRouteAddrs(newOpts, addrC, moving)
+	require_NoError(t, srvB.ReloadOptions(newOpts))
+	checkRoutesThrough(t, srvB, addrA)
+	checkClusterFormed(t, srvA, srvB, srvC)
+	var kept int
+	for _, r := range clusterRoutes(srvB) {
+		if slices.Contains(before, r) {
+			kept++
+		}
+	}
+	require_Equal(t, kept, DEFAULT_ROUTE_POOL_SIZE+1)
+}
+
+func TestConfigReloadRemovesRouteWhileConnecting(t *testing.T) {
+	optsA := DefaultOptions()
+	srvA := RunServer(optsA)
+	defer srvA.Shutdown()
+
+	// B's connections to A stay without A's INFO until they are released.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require_NoError(t, err)
+	defer l.Close()
+	accepted, release := make(chan struct{}, 10), make(chan struct{})
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- struct{}{}
+			go func() {
+				defer conn.Close()
+				<-release
+				peer, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", optsA.Cluster.Port))
+				if err != nil {
+					return
+				}
+				defer peer.Close()
+				go io.Copy(peer, conn)
+				io.Copy(conn, peer)
+			}()
+		}
+	}()
+
+	optsB := DefaultOptions()
+	optsB.Routes = RoutesFromStr("nats://" + l.Addr().String())
+	srvB := RunServer(optsB)
+	defer srvB.Shutdown()
+	// The first pool connection and the one for the system account.
+	for range 2 {
+		select {
+		case <-accepted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("B did not connect")
+		}
+	}
+
+	// Remove the route, then let the connections complete.
+	newOpts := optsB.Clone()
+	newOpts.Routes = nil
+	require_NoError(t, srvB.ReloadOptions(newOpts))
+	close(release)
+	time.Sleep(250 * time.Millisecond)
+	checkNumRoutes(t, srvB, 0)
+}
+
+func TestConfigReloadRemovedRouteRedactsPassword(t *testing.T) {
+	optsA := DefaultOptions()
+	srvA := RunServer(optsA)
+	defer srvA.Shutdown()
+
+	optsB := DefaultOptions()
+	optsB.Routes = RoutesFromStr(fmt.Sprintf("nats://%s:%s@127.0.0.1:%d", remoteURLLogUser, remoteURLLogPassword, optsA.Cluster.Port))
+	srvB, l := runServerWithNoticeLogger(t, optsB)
+	defer srvB.Shutdown()
+	checkClusterFormed(t, srvA, srvB)
+
+	newOpts := optsB.Clone()
+	newOpts.Routes = nil
+	require_NoError(t, srvB.ReloadOptions(newOpts))
+	checkNoticeContains(t, l, fmt.Sprintf("Removed route nats://%s:xxxxx@", remoteURLLogUser))
+	srvB.Shutdown()
+	checkNoticeNotContains(t, l, remoteURLLogPassword)
+}
+
 // Ensure Reload supports removing a solicited route. In this case from A->B
 // Test this by starting two servers in a cluster, ensuring messages flow between them.
 // Then stop server B, and have server A continue to try to connect. Reload A with a config
@@ -2144,6 +2358,13 @@ func TestConfigReloadClientAdvertise(t *testing.T) {
 	client_advertise: "me:-1"
 	`)
 	verify("me", orgPort)
+
+	// Update config with a list, the first address is used
+	reloadUpdateConfig(t, s, conf, `
+	listen: "0.0.0.0:-1"
+	client_advertise: ["me1:1", "me2:2"]
+	`)
+	verify("me1", 1)
 
 	// Now remove ClientAdvertise to check that original values
 	// are restored.
@@ -8614,6 +8835,107 @@ func TestConfigReloadPQAllowedAlgorithmsParentChainAndProxyKey(t *testing.T) {
 		require_Error(t, rerr)
 		ne, isNetErr := rerr.(net.Error)
 		require_False(t, isNetErr && ne.Timeout())
+	}
+}
+
+// A reload of the operator or of allowed_algorithms must not bring back an account the resolver deleted.
+func TestConfigReloadKeepsResolverDeletedAccountDeleted(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		operator bool   // re-sign the operator JWT
+		reload   string // config added on reload
+	}{
+		// Reloading the operator reapplies the claims of the loaded accounts.
+		{name: "operator", operator: true},
+		// Reloading allowed_algorithms rechecks the expiration of expired accounts.
+		{name: "allowed_algorithms", reload: `allowed_algorithms: ["ed25519", "ML-DSA-44"]`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			opKP, err := nkeys.CreateOperator()
+			require_NoError(t, err)
+			opPub, err := opKP.PublicKey()
+			require_NoError(t, err)
+			sysKP, err := nkeys.CreateAccount()
+			require_NoError(t, err)
+			sysPub, err := sysKP.PublicKey()
+			require_NoError(t, err)
+			accKP, err := nkeys.CreateAccount()
+			require_NoError(t, err)
+			accPub, err := accKP.PublicKey()
+			require_NoError(t, err)
+
+			dir := t.TempDir()
+			opFile := filepath.Join(dir, "op.jwt")
+			writeOperator := func(name string) {
+				oc := jwt.NewOperatorClaims(opPub)
+				oc.Name = name
+				oc.SystemAccount = sysPub
+				opJWT, err := oc.Encode(opKP)
+				require_NoError(t, err)
+				require_NoError(t, os.WriteFile(opFile, []byte(opJWT), 0600))
+			}
+			writeOperator("O")
+			sysJWT, err := jwt.NewAccountClaims(sysPub).Encode(opKP)
+			require_NoError(t, err)
+			jwtDir := filepath.Join(dir, "jwt")
+			require_NoError(t, os.MkdirAll(jwtDir, 0700))
+			writeJWT(t, jwtDir, sysPub, sysJWT)
+			conf := func(extra string) []byte {
+				return []byte(fmt.Sprintf(`
+					listen: 127.0.0.1:-1
+					operator: %q
+					system_account: %s
+					resolver: { type: full, dir: %q, allow_delete: true }
+					%s
+				`, opFile, sysPub, jwtDir, extra))
+			}
+			confFile := createConfFile(t, conf(_EMPTY_))
+			s, _ := RunServerWithConfig(confFile)
+			defer s.Shutdown()
+
+			sysCreds := newUser(t, sysKP)
+			accCreds := newUser(t, accKP)
+			accJWT, err := jwt.NewAccountClaims(accPub).Encode(opKP)
+			require_NoError(t, err)
+			require_Equal(t, updateJwt(t, s.ClientURL(), sysCreds, accJWT, 1), 1)
+			connect := func() error {
+				nc, err := nats.Connect(s.ClientURL(), nats.UserCredentials(accCreds), nats.NoReconnect())
+				if err == nil {
+					nc.Close()
+				}
+				return err
+			}
+			// Connecting loads the account.
+			require_NoError(t, connect())
+
+			nc := natsConnect(t, s.ClientURL(), nats.UserCredentials(sysCreds))
+			defer nc.Close()
+			delClaim := jwt.NewGenericClaims(opPub)
+			delClaim.Data["accounts"] = []string{accPub}
+			delJWT, err := delClaim.Encode(opKP)
+			require_NoError(t, err)
+			resp, err := nc.Request(accDeleteReqSubj, []byte(delJWT), time.Second)
+			require_NoError(t, err)
+			require_Contains(t, string(resp.Data), "deleted 1 accounts")
+			require_Error(t, connect())
+
+			if test.operator {
+				writeOperator("O2")
+			}
+			changeCurrentConfigContentWithNewContent(t, confFile, conf(test.reload))
+			require_NoError(t, s.Reload())
+			require_Error(t, connect())
+			v, ok := s.accounts.Load(accPub)
+			require_True(t, ok)
+			require_True(t, v.(*Account).IsExpired())
+
+			// A JWT issued after the delete brings the account back.
+			time.Sleep(time.Until(time.Unix(delClaim.IssuedAt+1, 0)))
+			accJWT, err = jwt.NewAccountClaims(accPub).Encode(opKP)
+			require_NoError(t, err)
+			require_Equal(t, updateJwt(t, s.ClientURL(), sysCreds, accJWT, 1), 1)
+			require_NoError(t, connect())
+		})
 	}
 }
 

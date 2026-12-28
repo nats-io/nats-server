@@ -4062,7 +4062,7 @@ func TestJetStreamSnapshotV2ClampsConsumerStateToStream(t *testing.T) {
 	err = o.setStoreState(&ConsumerState{
 		Delivered: SequencePair{Consumer: 3, Stream: 3},
 		AckFloor:  SequencePair{Consumer: 2, Stream: 2},
-		Pending: map[uint64]*Pending{
+		Pending: map[uint64]Pending{
 			3: {Sequence: 3, Timestamp: time.Now().UnixNano()},
 		},
 		Redelivered: map[uint64]uint64{1: 2, 3: 2},
@@ -4500,7 +4500,7 @@ func TestJetStreamRestoreV2StagesConsumerActivation(t *testing.T) {
 	o.mu.Lock()
 	err = o.setStoreState(&ConsumerState{
 		Delivered: SequencePair{Consumer: 1, Stream: 1},
-		Pending: map[uint64]*Pending{
+		Pending: map[uint64]Pending{
 			1: {Sequence: 1, Timestamp: time.Now().Add(-time.Hour).UnixNano()},
 		},
 	})
@@ -14519,6 +14519,52 @@ func TestJetStreamRestoreFormatDetectionBounded(t *testing.T) {
 	}
 	require_True(t, rresp.Error != nil)
 	require_Contains(t, rresp.Error.Description, "size limit")
+}
+
+func TestJetStreamRestoreNotStalledWhileStoringChunk(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}})
+	require_NoError(t, err)
+	// Large enough for the snapshot to span several S2 blocks.
+	msg := bytes.Repeat([]byte("A"), 4096)
+	for range 1000 {
+		_, err = js.Publish("foo", msg)
+		require_NoError(t, err)
+	}
+	sc, ss, snapshot := performStreamBackup(t, nc, "TEST")
+	require_NoError(t, js.DeleteStream("TEST"))
+
+	req, err := json.Marshal(&JSApiStreamRestoreRequest{Config: sc, State: ss})
+	require_NoError(t, err)
+	rmsg, err := nc.Request(fmt.Sprintf(JSApiStreamRestoreT, "TEST"), req, 5*time.Second)
+	require_NoError(t, err)
+	var rresp JSApiStreamRestoreResponse
+	require_NoError(t, json.Unmarshal(rmsg.Data, &rresp))
+	require_True(t, rresp.Error == nil)
+
+	// The restore takes the usage lock after reading its first S2 block. Holding it stops the restore
+	// from consuming the chunk being written for longer than the stall watchdog, like a slow store.
+	jsa := s.getJetStream().lookupAccount(s.GlobalAccount())
+	jsa.usageMu.Lock()
+	time.AfterFunc(jsRestoreActivityInterval+time.Second, jsa.usageMu.Unlock)
+
+	const chunk = 128 * 1024
+	for i := 0; i < len(snapshot); i += chunk {
+		rmsg, err = nc.Request(rresp.DeliverSubject, snapshot[i:min(i+chunk, len(snapshot))], 2*jsRestoreActivityInterval)
+		require_NoError(t, err)
+		require_Equal(t, string(rmsg.Data), _EMPTY_)
+	}
+	rmsg, err = nc.Request(rresp.DeliverSubject, nil, 5*time.Second)
+	require_NoError(t, err)
+	var cresp JSApiStreamCreateResponse
+	require_NoError(t, json.Unmarshal(rmsg.Data, &cresp))
+	require_True(t, cresp.Error == nil)
+	require_Equal(t, cresp.StreamInfo.State.Msgs, 1000)
 }
 
 func TestJetStreamRemoveExternalSource(t *testing.T) {

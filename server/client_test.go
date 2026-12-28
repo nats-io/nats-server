@@ -16,12 +16,17 @@ package server
 import (
 	"bufio"
 	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"net"
 	"net/url"
 	"os"
@@ -1180,6 +1185,33 @@ func TestClientQueueScopedSubscribeDenyBlocksOnlyMatchingQueue(t *testing.T) {
 			require_Equal(t, "secret", string(natsNexMsg(t, plain, time.Second).Data))
 		})
 	}
+}
+
+func TestClientCanSubscribeWildcardNotCoveredByAllow(t *testing.T) {
+	c := &client{}
+	c.setPermissions(&Permissions{
+		Subscribe: &SubjectPermission{Allow: []string{"foo.*"}},
+	})
+	require_True(t, c.canSubscribe("foo.bar"))
+	require_True(t, c.canSubscribe("foo.*"))
+	require_False(t, c.canSubscribe("foo.>"))
+	require_False(t, c.canSubscribe(">"))
+	require_False(t, c.canSubscribe("foo.bar.baz"))
+}
+
+func TestClientCanSubscribeWildcardNotCoveredByDeny(t *testing.T) {
+	c := &client{}
+	c.setPermissions(&Permissions{
+		Subscribe: &SubjectPermission{Deny: []string{"foo.*"}},
+	})
+	require_False(t, c.canSubscribe("foo.bar"))
+	require_False(t, c.canSubscribe("foo.*"))
+
+	// Broader than the deny, so allowed but filtered on delivery.
+	require_True(t, c.canSubscribe("foo.>"))
+	require_True(t, c.mperms != nil)
+	require_True(t, c.checkDenySub("foo.bar", _EMPTY_))
+	require_False(t, c.checkDenySub("foo.bar.baz", _EMPTY_))
 }
 
 func TestClientSetPermissionsClearsStaleMsgDenyState(t *testing.T) {
@@ -3049,6 +3081,69 @@ func TestClientConnectionName(t *testing.T) {
 			checkLog(" 5 6")
 		})
 	}
+}
+
+func TestClientLogsEscapeClientInfo(t *testing.T) {
+	s, err := NewServer(DefaultOptions())
+	require_NoError(t, err)
+	l := &DummyLogger{}
+	s.SetLogger(l, true, true)
+
+	c := &client{srv: s, kind: CLIENT}
+	c.ncs.Store(`cid:1 - "%s%d"`)
+	c.ncsAcc.Store("%s")
+	c.ncsUser.Store("user:%s\nforged")
+
+	c.Errorf("invalid %q", "a\nb")
+	l.CheckContent(t, `cid:1 - "%s%d" - invalid "a\nb"`)
+	expected := `cid:1 - "%s%d" - invalid "a\nb" - Account:"%s" - user:"%s\nforged"`
+	c.RateLimitWarnf("invalid %q", "a\nb")
+	l.CheckContent(t, expected)
+	c.rateLimitFormatWarnf("invalid %q", "a\nb")
+	l.CheckContent(t, expected)
+
+	c.ncsUser.Store("token")
+	c.RateLimitWarnf("other")
+	l.CheckContent(t, `cid:1 - "%s%d" - other - Account:"%s" - token`)
+}
+
+func TestClientTLSHandshakeErrorQuotesCertSubject(t *testing.T) {
+	tlsConfig, err := GenTLSConfig(&TLSConfigOpts{
+		CertFile: "../test/configs/certs/server-cert.pem",
+		KeyFile:  "../test/configs/certs/server-key.pem",
+		CaFile:   "../test/configs/certs/ca.pem",
+		Verify:   true,
+	})
+	require_NoError(t, err)
+	o := DefaultOptions()
+	o.TLSConfig = tlsConfig
+	s := RunServer(o)
+	defer s.Shutdown()
+	l := &captureErrorLogger{errCh: make(chan string, 10)}
+	s.SetLogger(l, false, false)
+
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	require_NoError(t, err)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "a\nforged"},
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	cert, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, key)
+	require_NoError(t, err)
+
+	nc, err := nats.Connect(s.ClientURL(), nats.Secure(&tls.Config{
+		InsecureSkipVerify: true,
+		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			return &tls.Certificate{Certificate: [][]byte{cert}, PrivateKey: key}, nil
+		},
+	}))
+	if err == nil {
+		nc.Close()
+	}
+	require_Error(t, err)
+	line := require_ChanRead(t, l.errCh, 2*time.Second)
+	require_Contains(t, line, "TLS handshake error", `("CN=a\nforged" SHA-256: `)
 }
 
 func TestClientLimits(t *testing.T) {
@@ -5509,4 +5604,42 @@ func TestMaxConnectLineEnforcementAndReload(t *testing.T) {
 	defer preAuth2.Close()
 	reloadMaxConnectLine(1024)
 	require_Contains(t, sendConnectOn(preAuth2, preAuth2Br, 1500, 0, false), "maximum control line exceeded")
+}
+
+func TestClientSubscribeWildcardNotCoveredByAllow(t *testing.T) {
+	opts := &Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true,
+		Users: []*User{
+			{
+				Username: "subscriber", Password: "pw",
+				Permissions: &Permissions{Subscribe: &SubjectPermission{Allow: []string{"foo.*"}}},
+			},
+			{
+				Username: "publisher", Password: "pw",
+				Permissions: &Permissions{Publish: &SubjectPermission{Allow: []string{"foo.>"}}},
+			},
+		}}
+	s := RunServer(opts)
+	defer s.Shutdown()
+	url := s.ClientURL()
+
+	subscriber, err := nats.Connect(url, nats.UserInfo("subscriber", "pw"))
+	require_NoError(t, err)
+	defer subscriber.Close()
+
+	_, err = subscriber.SubscribeSync("foo.bar.baz")
+	require_NoError(t, err)
+
+	sub, err := subscriber.SubscribeSync("foo.>")
+	require_NoError(t, err)
+	require_NoError(t, subscriber.Flush())
+
+	pub, err := nats.Connect(url, nats.UserInfo("publisher", "pw"))
+	require_NoError(t, err)
+	defer pub.Close()
+
+	require_NoError(t, pub.Publish("foo.secret.audit.data", []byte("TOP-SECRET")))
+	require_NoError(t, pub.Flush())
+
+	_, err = sub.NextMsg(time.Second)
+	require_Error(t, err, nats.ErrTimeout)
 }

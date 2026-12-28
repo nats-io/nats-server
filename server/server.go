@@ -77,6 +77,10 @@ const (
 	RouteProtoV2
 	// MsgTraceProto indicates that this server understands distributed message tracing.
 	MsgTraceProto
+	// RouteProtoSkipPlainSubs signals that the (route) connection knows how to
+	// handle an incoming message protocol with marker indicating that the server
+	// must skip processing of the plain subscribers.
+	RouteProtoSkipPlainSubs
 )
 
 // Will return the latest server-to-server protocol versions, unless the
@@ -84,7 +88,7 @@ const (
 func (s *Server) getServerProto() int {
 	opts := s.getOpts()
 	// Initialize with the latest protocol version.
-	proto := MsgTraceProto
+	proto := RouteProtoSkipPlainSubs
 	// For tests, we want to be able to make this server behave
 	// as an older server so check this option to see if we should override.
 	if opts.overrideProto < 0 {
@@ -2870,13 +2874,14 @@ func (s *Server) fetchRawAccountClaims(name string) (string, error) {
 	start := time.Now()
 	claimJWT, err := fetchAccount(accResolver, name)
 	fetchTime := time.Since(start)
+	// Quote the name, it can come from a user JWT that isn't verified yet.
 	if fetchTime > time.Second {
-		s.Warnf("Account [%s] fetch took %v", name, fetchTime)
+		s.Warnf("Account %q fetch took %v", name, fetchTime)
 	} else {
-		s.Debugf("Account [%s] fetch took %v", name, fetchTime)
+		s.Debugf("Account %q fetch took %v", name, fetchTime)
 	}
 	if err != nil {
-		s.Warnf("Account fetch failed: %v", err)
+		s.Warnf("Account %q fetch failed: %v", name, err)
 		return "", err
 	}
 	return claimJWT, nil
@@ -3747,12 +3752,12 @@ func (s *Server) setInfoHostPort() error {
 	// reload. So use of s.opts.Port is safe.
 	opts := s.getOpts()
 	if opts.ClientAdvertise != _EMPTY_ {
-		h, p, err := parseHostPort(opts.ClientAdvertise, opts.Port)
+		hps, err := parseHostPorts(opts.ClientAdvertise, opts.Port)
 		if err != nil {
 			return err
 		}
-		s.info.Host = h
-		s.info.Port = p
+		s.info.Host = hps[0].host
+		s.info.Port = hps[0].port
 	} else {
 		s.info.Host = opts.Host
 		s.info.Port = opts.Port
@@ -4942,7 +4947,7 @@ func (s *Server) startGoRoutine(f func(), tags ...pprofLabels) bool {
 // getClientConnectURLs returns suitable URLs for clients to connect to the listen
 // port based on the server options' Host and Port. If the Host corresponds to
 // "any" interfaces, this call returns the list of resolved IP addresses.
-// If ClientAdvertise is set, returns the client advertise host and port.
+// If ClientAdvertise is set, returns each client advertise host and port.
 // The server lock is assumed held on entry.
 func (s *Server) getClientConnectURLs() []string {
 	// Snapshot server options.
@@ -4961,11 +4966,13 @@ func (s *Server) getConnectURLs(advertise, host string, port int) ([]string, err
 
 	// short circuit if advertise is set
 	if advertise != "" {
-		h, p, err := parseHostPort(advertise, port)
+		hps, err := parseHostPorts(advertise, port)
 		if err != nil {
 			return nil, err
 		}
-		urls = append(urls, net.JoinHostPort(h, strconv.Itoa(p)))
+		for _, hp := range hps {
+			urls = append(urls, net.JoinHostPort(hp.host, strconv.Itoa(hp.port)))
+		}
 	} else {
 		sPort := strconv.Itoa(port)
 		_, ips, err := s.getNonLocalIPsIfHostIsIPAny(host, true)

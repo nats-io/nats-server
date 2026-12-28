@@ -559,8 +559,7 @@ removeLoop:
 // setting.
 type routesOption struct {
 	noopOption
-	add    []*url.URL
-	remove []*url.URL
+	old *Options
 }
 
 // Apply the route changes by adding and removing the necessary routes.
@@ -572,34 +571,59 @@ func (r *routesOption) Apply(server *Server) {
 		routes[i] = r
 		i++
 	})
-	// If there was a change, notify monitoring code that it should
-	// update the route URLs if /varz endpoint is inspected.
-	if len(r.add)+len(r.remove) > 0 {
-		server.varzUpdateRouteURLs = true
-	}
+	// Notify monitoring code that it should update the route URLs if /varz endpoint is inspected.
+	server.varzUpdateRouteURLs = true
 	server.mu.Unlock()
 
-	// Remove routes.
-	for _, remove := range r.remove {
-		for _, client := range routes {
-			var url *url.URL
-			client.mu.Lock()
-			if client.route != nil {
-				url = client.route.url
-			}
-			client.mu.Unlock()
-			if url != nil && urlsAreEqual(url, remove) {
-				// Do not attempt to reconnect when route is removed.
-				client.setNoReconnect()
-				client.closeConnection(RouteRemoved)
-				server.Noticef("Removed route %v", remove)
-			}
+	opts := server.getOpts()
+	contains := func(addrs []*url.URL, addr *url.URL) bool {
+		return slices.ContainsFunc(addrs, func(u *url.URL) bool { return urlsAreEqual(u, addr) })
+	}
+
+	// Remove the routes connected through an address that is no longer configured,
+	// or whose addresses are now split over several routes.
+	for _, client := range routes {
+		var rURL *url.URL
+		client.mu.Lock()
+		if client.route != nil {
+			rURL = client.route.url
+		}
+		client.mu.Unlock()
+		if rURL == nil {
+			continue
+		}
+		oldAddrs, newAddrs := routeAddrs(r.old, rURL), routeAddrs(opts, rURL)
+		if oldAddrs == nil {
+			continue
+		}
+		split := slices.ContainsFunc(oldAddrs, func(old *url.URL) bool {
+			return !contains(newAddrs, old) && routeAddrs(opts, old) != nil
+		})
+		if newAddrs != nil && !split {
+			continue
+		}
+		// Do not attempt to reconnect when route is removed.
+		client.setNoReconnect()
+		client.closeConnection(RouteRemoved)
+		server.Noticef("Removed route %v", rURL.Redacted())
+	}
+
+	// Solicit new routes. A route that lost an address is solicited again through the ones it keeps,
+	// since its connections, or attempts to connect, through the removed address have ended.
+	var add []*url.URL
+	for _, u := range opts.Routes {
+		oldAddrs, newAddrs := routeAddrs(r.old, u), routeAddrs(opts, u)
+		lostAddr := slices.ContainsFunc(oldAddrs, func(old *url.URL) bool {
+			return !contains(newAddrs, old)
+		})
+		if oldAddrs == nil || lostAddr {
+			add = append(add, u)
 		}
 	}
 
 	// Add routes.
 	server.mu.Lock()
-	server.solicitRoutes(r.add, server.getOpts().Cluster.PinnedAccounts)
+	server.solicitRoutes(add, opts.Cluster.PinnedAccounts)
 	server.mu.Unlock()
 
 	server.Noticef("Reloaded: cluster routes")
@@ -798,7 +822,8 @@ func (s *Server) enforceAllowedAlgorithmsAfterReload() {
 					acc.mu.RLock()
 					unchanged := acc.claimJWT == claimJWT
 					acc.mu.RUnlock()
-					if unchanged {
+					// An account the resolver deleted stays expired.
+					if unchanged && !acc.removed.Load() {
 						acc.checkExpiration(&ac.ClaimsData)
 					}
 					acc.cmu.Unlock()
@@ -2222,6 +2247,8 @@ func imposeOrder(value any) error {
 		slices.SortFunc(value, func(i, j *NkeyUser) int { return cmp.Compare(i.Nkey, j.Nkey) })
 	case []*url.URL:
 		slices.SortFunc(value, func(i, j *url.URL) int { return cmp.Compare(i.String(), j.String()) })
+	case map[string][]*url.URL:
+		// Keyed by route, and the order of a route's addresses is the order they are tried in.
 	case []string:
 		slices.Sort(value)
 	case []*jwt.OperatorClaims:
@@ -2262,6 +2289,7 @@ func diffOptions(s *Server, oldOpts, newOpts *Options) ([]option, error) {
 		jsFileLimitsChanged bool
 		jsStoreDirChanged   bool
 		jsLimitsUpdate      *jetStreamLimitsOption
+		routesChanged       bool
 	)
 	// A running server knows whether JetStream actually started.
 	if s != nil {
@@ -2289,6 +2317,11 @@ func diffOptions(s *Server, oldOpts, newOpts *Options) ([]option, error) {
 			oldValue = oldConfig.Field(i).Interface()
 			newValue = newConfig.Field(i).Interface()
 		)
+		// Compared sorted, but kept in the configured order, which varz shows.
+		if optName == "allowedalgorithms" {
+			oldValue = slices.Clone(oldValue.([]string))
+			newValue = slices.Clone(newValue.([]string))
+		}
 		if err := imposeOrder(oldValue); err != nil {
 			return nil, err
 		}
@@ -2407,9 +2440,12 @@ func diffOptions(s *Server, oldOpts, newOpts *Options) ([]option, error) {
 				}
 			}
 			diffOpts = append(diffOpts, co)
-		case "routes":
-			add, remove := diffRoutes(oldValue.([]*url.URL), newValue.([]*url.URL))
-			diffOpts = append(diffOpts, &routesOption{add: add, remove: remove})
+		case "routes", "routealternates":
+			// Both are applied by the same option.
+			if !routesChanged {
+				routesChanged = true
+				diffOpts = append(diffOpts, &routesOption{old: oldOpts})
+			}
 		case "maxconn":
 			diffOpts = append(diffOpts, &maxConnOption{newValue: newValue.(int)})
 		case "pidfile":
@@ -2426,7 +2462,7 @@ func diffOptions(s *Server, oldOpts, newOpts *Options) ([]option, error) {
 			}
 			diffOpts = append(diffOpts, &trustedOperatorsOption{})
 		case "allowedalgorithms":
-			diffOpts = append(diffOpts, &allowedAlgorithmsOption{newValue: newValue.([]string)})
+			diffOpts = append(diffOpts, &allowedAlgorithmsOption{newValue: newOpts.AllowedAlgorithms})
 		case "maxpayload":
 			diffOpts = append(diffOpts, &maxPayloadOption{newValue: newValue.(int32)})
 		case "pinginterval":
@@ -2439,7 +2475,7 @@ func diffOptions(s *Server, oldOpts, newOpts *Options) ([]option, error) {
 			cliAdv := newValue.(string)
 			if cliAdv != "" {
 				// Validate ClientAdvertise syntax
-				if _, _, err := parseHostPort(cliAdv, 0); err != nil {
+				if _, err := parseHostPorts(cliAdv, 0); err != nil {
 					return nil, fmt.Errorf("invalid ClientAdvertise value of %s, err=%v", cliAdv, err)
 				}
 			}
@@ -3676,34 +3712,6 @@ func validateClusterOpts(old, new ClusterOpts) error {
 		}
 	}
 	return nil
-}
-
-// diffRoutes diffs the old routes and the new routes and returns the ones that
-// should be added and removed from the server.
-func diffRoutes(old, new []*url.URL) (add, remove []*url.URL) {
-	// Find routes to remove.
-removeLoop:
-	for _, oldRoute := range old {
-		for _, newRoute := range new {
-			if urlsAreEqual(oldRoute, newRoute) {
-				continue removeLoop
-			}
-		}
-		remove = append(remove, oldRoute)
-	}
-
-	// Find routes to add.
-addLoop:
-	for _, newRoute := range new {
-		for _, oldRoute := range old {
-			if urlsAreEqual(oldRoute, newRoute) {
-				continue addLoop
-			}
-		}
-		add = append(add, newRoute)
-	}
-
-	return add, remove
 }
 
 func diffProxiesTrustedKeys(old, new []*ProxyConfig) ([]string, []string) {

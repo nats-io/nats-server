@@ -605,6 +605,57 @@ func TestSystemAccountDisconnectBadLogin(t *testing.T) {
 	}
 }
 
+func TestSystemAccountAuthErrorEventStatsRace(t *testing.T) {
+	s, opts := runTrustedServer(t)
+	defer s.Shutdown()
+
+	acc, akp := createAccount(s)
+	s.setSystemAccount(acc)
+
+	url := fmt.Sprintf("nats://%s:%d", opts.Host, opts.Port)
+	nc, err := nats.Connect(url, createUserCreds(t, s, akp))
+	if err != nil {
+		t.Fatalf("Error on connect: %v", err)
+	}
+	defer nc.Close()
+
+	cid, err := nc.GetClientID()
+	if err != nil {
+		t.Fatalf("Error getting client ID: %v", err)
+	}
+	c := s.getClient(cid)
+	if c == nil {
+		t.Fatalf("Did not find client %d", cid)
+	}
+
+	// The read loop updates the inbound stats atomically, while the auth error
+	// event path reads them. Exercise both concurrently so that running the
+	// test with -race catches non-atomic reads.
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 200; i++ {
+			nc.Publish("foo", []byte("hello"))
+		}
+		nc.Flush()
+	}()
+
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 200; i++ {
+			s.sendAuthErrorEvent(c, "test")
+		}
+	}()
+
+	close(start)
+	wg.Wait()
+}
+
 func TestSysSubscribeRace(t *testing.T) {
 	s, opts := runTrustedServer(t)
 	defer s.Shutdown()

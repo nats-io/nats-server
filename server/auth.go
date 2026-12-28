@@ -724,8 +724,14 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options, isR
 		// to the auth callout service.
 		if juc != nil && !acc.hasExternalAuth() {
 			if !authorized {
-				s.sendAccountAuthErrorEvent(c, c.acc, reason)
+				s.sendAccountAuthErrorEvent(c, acc, reason)
 			}
+			return
+		}
+		// In operator mode, a JWT is a sentinel for the account's auth callout.
+		// It must pass local validation before any credentials are delegated.
+		if juc != nil && !authorized {
+			s.sendAccountAuthErrorEvent(c, acc, reason)
 			return
 		}
 		// Check config-mode. The global account is a condition since users that
@@ -1031,7 +1037,7 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options, isR
 		}
 		if pinnedAcounts != nil {
 			if _, ok := pinnedAcounts[issuer]; !ok {
-				c.Debugf("Account %s not listed as operator pinned account", issuer)
+				c.Debugf("Account %q not listed as operator pinned account", issuer)
 				atomic.AddUint64(&s.pinnedAccFail, 1)
 				return false
 			}
@@ -1586,7 +1592,7 @@ func (s *Server) isRouterAuthorized(c *client) bool {
 				return _EMPTY_, false
 			}
 			if opts.Cluster.TLSCheckKnownURLs && isDNSAltName {
-				if dnsAltNameMatches(dnsAltNameLabels(user), opts.Routes) {
+				if dnsAltNameMatches(dnsAltNameLabels(user), allRouteURLs(opts)) {
 					return _EMPTY_, true
 				}
 			}

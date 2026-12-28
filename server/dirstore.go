@@ -228,6 +228,10 @@ func (store *DirJWTStore) SaveAct(hash string, theJWT string) error {
 }
 
 func (store *DirJWTStore) Close() {
+	// Config check mode makes a resolver without a store, and it can call Close.
+	if store == nil {
+		return
+	}
 	store.Lock()
 	defer store.Unlock()
 	if store.expiration != nil {
@@ -296,6 +300,7 @@ func (store *DirJWTStore) packWalk(maxJWTs int, tombstones bool, cb func(partial
 	store.Lock()
 	dir := store.directory
 	exp := store.expiration
+	verifyDelete := store.verifyDelete
 	store.Unlock()
 	add := func(line string) {
 		packMsg = append(packMsg, line)
@@ -338,6 +343,12 @@ func (store *DirJWTStore) packWalk(maxJWTs int, tombstones bool, cb func(partial
 				return err
 			}
 			pubKey := strings.TrimSuffix(filepath.Base(path), fileExtension+deletedSuffix)
+			// Peers refuse a tombstone that isn't a valid delete proof, like the deleted JWT older versions kept.
+			if verifyDelete != nil {
+				if _, err := verifyDelete(pubKey, string(jwtBytes)); err != nil {
+					return nil
+				}
+			}
 			add(fmt.Sprintf("%s%s|%s", packTombstonePrefix, pubKey, string(jwtBytes)))
 		}
 		return nil
@@ -420,23 +431,29 @@ func (store *DirJWTStore) Reload() error {
 	exp.lru = list.New()
 	exp.hash = [sha256.Size]byte{}
 	store.Unlock()
-	return filepath.Walk(store.directory, func(path string, info os.FileInfo, err error) error {
-		if strings.HasSuffix(path, fileExtension) {
-			if theJwt, err := os.ReadFile(path); err == nil {
-				hash := sha256.Sum256(theJwt)
-				_, file := filepath.Split(path)
-				pkey := strings.TrimSuffix(file, fileExtension)
-				notify := isCache // for cache, issue cb even when file not present (may have been evicted)
-				if i, ok := idx[pkey]; ok {
-					notify = !bytes.Equal(i.Value.(*jwtItem).hash[:], hash[:])
-				}
-				store.Lock()
-				exp.track(pkey, &hash, string(theJwt))
-				store.Unlock()
-				if notify && changed != nil {
-					changed(pkey)
-				}
-			}
+	return filepath.Walk(store.directory, func(path string, _ os.FileInfo, _ error) error {
+		if !strings.HasSuffix(path, fileExtension) {
+			return nil
+		}
+		// Read and track the file under the lock, so that a concurrent
+		// delete or update can't leave the index out of sync with the files.
+		store.Lock()
+		theJwt, err := os.ReadFile(path)
+		if err != nil {
+			store.Unlock()
+			return nil
+		}
+		hash := sha256.Sum256(theJwt)
+		_, file := filepath.Split(path)
+		pkey := strings.TrimSuffix(file, fileExtension)
+		exp.track(pkey, &hash, string(theJwt))
+		store.Unlock()
+		notify := isCache // for cache, issue cb even when file not present (may have been evicted)
+		if i, ok := idx[pkey]; ok {
+			notify = !bytes.Equal(i.Value.(*jwtItem).hash[:], hash[:])
+		}
+		if notify && changed != nil {
+			changed(pkey)
 		}
 		return nil
 	})
@@ -512,8 +529,11 @@ func (store *DirJWTStore) write(path string, publicKey string, theJWT string) (b
 			// this write is an update, move to back
 			it := v.Value.(*jwtItem)
 			oldHash := it.hash[:]
+			// Only skip the write if the file is actually there.
 			if bytes.Equal(oldHash, newHash[:]) {
-				return false, nil
+				if _, err := os.Stat(path); err == nil {
+					return false, nil
+				}
 			}
 		} else if int64(store.expiration.Len()) >= store.expiration.limit {
 			if !store.expiration.evictOnLimit {
@@ -521,7 +541,8 @@ func (store *DirJWTStore) write(path string, publicKey string, theJWT string) (b
 			}
 			// this write is an add, pick the least recently used value for removal
 			i := store.expiration.lru.Front().Value.(*jwtItem)
-			if err := os.Remove(store.pathForKey(i.publicKey)); err != nil {
+			// A missing file was already removed, so just stop tracking it.
+			if err := os.Remove(store.pathForKey(i.publicKey)); err != nil && !os.IsNotExist(err) {
 				return false, err
 			} else {
 				store.expiration.unTrack(i.publicKey)
@@ -1004,7 +1025,9 @@ func (store *DirJWTStore) startExpiring(reCheck time.Duration, limit int64, evic
 			if pq.Len() > 0 {
 				if it := pq.heap[0]; it.expiration <= now {
 					path := store.pathForKey(it.publicKey)
-					if err := os.Remove(path); err == nil {
+					// A missing file was already removed. Untrack it, or it
+					// would block expiration of all the entries behind it.
+					if err := os.Remove(path); err == nil || os.IsNotExist(err) {
 						heap.Pop(pq)
 						pq.unTrack(it.publicKey)
 						xorAssign(&pq.hash, it.hash)

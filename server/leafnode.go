@@ -1798,8 +1798,8 @@ func (c *client) processLeafnodeInfo(info *Info) {
 		// **  Not if "no advertise" is enabled.
 		// *** Not if leafnode's "no advertise" is enabled.
 		//
-		// Reject a cluster that contains spaces.
-		if info.Cluster != _EMPTY_ && strings.Contains(info.Cluster, " ") {
+		// Reject a cluster that contains protocol whitespace.
+		if strings.ContainsAny(info.Cluster, " \t\r\n") {
 			c.mu.Unlock()
 			c.sendErrAndErr(ErrClusterNameHasSpaces.Error())
 			c.closeConnection(ProtocolViolation)
@@ -1894,8 +1894,9 @@ func (c *client) processLeafnodeInfo(info *Info) {
 		resumeConnect = true
 	}
 
-	// Check if we have the remote account information and if so make sure it's stored.
-	if info.RemoteAccount != _EMPTY_ {
+	// If we solicited the connection, save the remote account from INFO.
+	// We use it to set the account in the client info header on requests.
+	if didSolicit && info.RemoteAccount != _EMPTY_ {
 		if c.acc == nil {
 			c.mu.Unlock()
 			c.sendErr("Authorization Violation")
@@ -2222,7 +2223,7 @@ func (s *Server) addLeafNodeConnection(c *client, srvName, clusterName string, c
 		// If domain names mismatch always deny. This applies to system accounts as well as non system accounts.
 		// Not having a system account, account or JetStream disabled is considered a mismatch as well.
 		if acc != nil && acc == sysAcc {
-			c.Noticef("System account connected from %s", srvDecorated())
+			c.Noticef("System account connected from %q", srvDecorated())
 			c.Noticef("JetStream not extended, domains differ")
 			c.mergeDenyPermissionsLocked(both, denyAllJs)
 			// When a remote with a system account is present in a server, unless otherwise disabled, the server will be
@@ -2247,7 +2248,7 @@ func (s *Server) addLeafNodeConnection(c *client, srvName, clusterName string, c
 		blockMappingOutgoing = true
 	} else if acc == sysAcc {
 		// system account and same domain
-		s.sys.client.Noticef("Extending JetStream domain %q as System Account connected from server %s",
+		s.sys.client.Noticef("Extending JetStream domain %q as System Account connected from server %q",
 			myRemoteDomain, srvDecorated())
 		// In an extension use case, pin leadership to server remotes connect to.
 		// Therefore, server with a remote that are not already in observer mode, need to be put into it.
@@ -2392,8 +2393,8 @@ func (c *client) processLeafNodeConnect(s *Server, arg []byte, lang string) erro
 		return err
 	}
 
-	// Reject a cluster that contains spaces.
-	if proto.Cluster != _EMPTY_ && strings.Contains(proto.Cluster, " ") {
+	// Reject a cluster that contains protocol whitespace.
+	if strings.ContainsAny(proto.Cluster, " \t\r\n") {
 		c.sendErrAndErr(ErrClusterNameHasSpaces.Error())
 		c.closeConnection(ProtocolViolation)
 		return ErrClusterNameHasSpaces
@@ -3344,6 +3345,8 @@ func (c *client) drainLeafNode(reason ClosedState) <-chan struct{} {
 	acc, spoke := c.acc, c.isSpokeLeafNode()
 	subs := make([]*subscription, 0, len(c.subs))
 	for sid, sub := range c.subs {
+		// Closed under the lock, so that an LS- processed at the same time does not remove its interest again.
+		sub.close()
 		subs = append(subs, sub)
 		delete(c.subs, sid)
 	}
@@ -3417,22 +3420,21 @@ func (c *client) processLeafUnsub(arg []byte) error {
 	// We store local subs by account and subject and optionally queue name.
 	// LS- will have the arg exactly as the key.
 	sub, ok := c.subs[string(arg)]
-	if !ok {
+	if !ok || sub.isClosed() {
 		// If not found, don't try to update routes/gws/leaf nodes.
 		c.mu.Unlock()
 		return nil
 	}
-	// Removed under the lock so that a drain does not remove it a second time.
-	delete(c.subs, string(arg))
 	c.mu.Unlock()
 
-	c.unsubscribe(acc, sub, true, true)
-	c.removeLeafSubInterest(acc, sub, spoke)
+	if c.unsubscribe(acc, sub, true, true) {
+		c.removeLeafSubInterest(acc, sub, spoke)
+	}
 	return nil
 }
 
-// removeLeafSubInterest removes the interest that a subscription of the other side, already removed from c.subs,
-// gave routes, gateways and other leafnode connections.
+// removeLeafSubInterest removes the interest that a subscription of the other side gave routes, gateways and other
+// leafnode connections.
 // Client lock MUST NOT be held on entry.
 func (c *client) removeLeafSubInterest(acc *Account, sub *subscription, spoke bool) {
 	delta := int32(1)
@@ -3756,7 +3758,7 @@ func (c *client) leafMsgAllowed() bool {
 // based on the permissions received over INFO and any local deny_imports.
 // At least a read lock must be held.
 func (c *client) leafReceiveAllowed(subject []byte) bool {
-	return c.canSubscribeInternal(bytesToString(subject))
+	return c.canSubscribeInternal(bytesToString(subject), false)
 }
 
 // Returns true if the hub side ACLs allow the remote leaf to send

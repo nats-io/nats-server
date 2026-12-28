@@ -1605,6 +1605,51 @@ func TestMQTTJWTWithAllowedConnectionTypes(t *testing.T) {
 	}
 }
 
+func TestMQTTJWTAuthErrorLogsAccount(t *testing.T) {
+	o := testMQTTDefaultOptions()
+	syskp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
+	syspub, _ := syskp.PublicKey()
+	sysjwt, err := jwt.NewAccountClaims(syspub).Encode(oKp)
+	require_NoError(t, err)
+	mr := &MemAccResolver{}
+	require_NoError(t, mr.Store(syspub, sysjwt))
+	o.SystemAccount = syspub
+	o.AccountResolver = mr
+	setupAddTrusted(o)
+	s := testMQTTRunServer(t, o)
+	defer testMQTTShutdownServer(s)
+	l := &captureErrorLogger{errCh: make(chan string, 10)}
+	s.SetLogger(l, false, false)
+
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
+	apub, _ := akp.PublicKey()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, oKp.Algorithm())
+	uclaim := newJWTTestUserClaims()
+	uclaim.Subject, _ = ukp.PublicKey()
+	ujwt, err := uclaim.Encode(akp)
+	require_NoError(t, err)
+
+	for _, test := range []struct {
+		name   string
+		pass   string
+		suffix string
+	}{
+		{"jwt", ujwt, fmt.Sprintf(`authentication error - User "alice", Account %q`, apub)},
+		{"opaque password", "secret", `authentication error - User "alice"`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ci := &mqttConnInfo{cleanSess: true, user: "alice", pass: test.pass}
+			mc, r := testMQTTConnect(t, ci, o.MQTT.Host, o.MQTT.Port)
+			defer mc.Close()
+			testMQTTCheckConnAck(t, r, mqttConnAckRCNotAuthorized, false)
+			line := require_ChanRead(t, l.errCh, time.Second)
+			require_True(t, strings.HasSuffix(line, test.suffix))
+			line = require_ChanRead(t, l.errCh, time.Second)
+			require_Contains(t, line, "unable to connect")
+		})
+	}
+}
+
 func TestMQTTJWTUserLimits(t *testing.T) {
 	o := testMQTTDefaultOptions()
 	syskp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
@@ -3736,6 +3781,7 @@ func TestMQTTClusterRetainedMsg(t *testing.T) {
 	testMQTTCheckPubMsg(t, mc, rc, "foo/bar", mqttPubQos1, []byte("retained"))
 
 	// Start a new subscription on server 1 and make sure we receive the retained message
+	testMQTTCheckRetainedIndexed(t, cl, cl.servers[0], "foo.bar")
 	mc2, rc2 := testMQTTConnect(t, &mqttConnInfo{cleanSess: true}, srv1Opts.MQTT.Host, srv1Opts.MQTT.Port)
 	defer mc2.Close()
 	testMQTTCheckConnAck(t, rc2, mqttConnAckRCConnectionAccepted, false)
@@ -3752,6 +3798,7 @@ func TestMQTTClusterRetainedMsg(t *testing.T) {
 	testMQTTDisconnect(t, mc, nil)
 	mc.Close()
 
+	testMQTTCheckRetainedIndexed(t, cl, cl.servers[1], "foo.bar")
 	// Reconnect to server where the retained message was published (server 2)
 	mc, rc = testMQTTConnect(t, &mqttConnInfo{clientID: "sub", cleanSess: false}, srv2Opts.MQTT.Host, srv2Opts.MQTT.Port)
 	defer mc.Close()
@@ -3763,6 +3810,7 @@ func TestMQTTClusterRetainedMsg(t *testing.T) {
 	testMQTTDisconnect(t, mc, nil)
 	mc.Close()
 
+	testMQTTCheckRetainedIndexed(t, cl, cl.servers[0], "foo.bar")
 	// Now reconnect to the server 1, which is not where the messages were published, and check
 	// that we don't receive the message.
 	mc, rc = testMQTTConnect(t, &mqttConnInfo{clientID: "sub", cleanSess: false}, srv1Opts.MQTT.Host, srv1Opts.MQTT.Port)
@@ -3813,6 +3861,7 @@ func TestMQTTClusterRetainedMsg(t *testing.T) {
 	testMQTTDisconnect(t, mc, nil)
 	mc.Close()
 
+	testMQTTCheckRetainedIndexed(t, cl, cl.servers[0], "bar")
 	mc, rc = testMQTTConnect(t, &mqttConnInfo{clientID: "sub_one", cleanSess: false}, srv1Opts.MQTT.Host, srv1Opts.MQTT.Port)
 	defer mc.Close()
 	testMQTTCheckConnAck(t, rc, mqttConnAckRCConnectionAccepted, true)
@@ -3873,6 +3922,7 @@ func TestMQTTClusterRetainedMsg(t *testing.T) {
 	checkInTime(start)
 	checkBar()
 
+	testMQTTCheckRetainedIndexed(t, cl, s2, "baz")
 	// A SUBSCRIBE, which saves the session.
 	w = newMQTTWriter(0)
 	w.WriteByte(mqttPacketSub | mqttSubscribeFlags)
@@ -3953,6 +4003,44 @@ func TestMQTTClusterRetainedMsg(t *testing.T) {
 	testMQTTReadPIPacket(mqttPacketPubRec, t, rp, 9)
 	checkInTime(start)
 	checkBar()
+}
+
+// testMQTTCheckRetainedIndexed waits until s's index of retained messages matches
+// the stream for subject, whether the last publish stored or removed a message.
+// Each server updates it asynchronously, after the publisher has been acknowledged.
+func testMQTTCheckRetainedIndexed(t *testing.T, cl *cluster, s *Server, subject string) {
+	t.Helper()
+	s.mqtt.sessmgr.mu.RLock()
+	asm := s.mqtt.sessmgr.sessions[globalAccountName]
+	s.mqtt.sessmgr.mu.RUnlock()
+	require_NotNil(t, asm)
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		sl := cl.streamLeader(globalAccountName, mqttRetainedMsgsStreamName)
+		if sl == nil {
+			return errors.New("no retained stream leader")
+		}
+		mset, err := sl.globalAccount().lookupStream(mqttRetainedMsgsStreamName)
+		if err != nil {
+			return err
+		}
+		var smv StoreMsg
+		sm, err := mset.store.LoadLastMsg(mqttRetainedMsgsStreamSubject+subject, &smv)
+		if err != nil && err != ErrStoreMsgNotFound {
+			return err
+		}
+		// An empty message removes the retained one, and is then deleted itself.
+		removed := err != nil || len(sm.msg) == 0
+		asm.mu.RLock()
+		defer asm.mu.RUnlock()
+		rm, ok := asm.retmsgs.Find([]byte(subject))
+		if removed && ok {
+			return fmt.Errorf("removal of retained message %q not processed yet", subject)
+		}
+		if !removed && (!ok || rm.sseq != sm.seq) {
+			return fmt.Errorf("retained message %q not indexed yet", subject)
+		}
+		return nil
+	})
 }
 
 // testMQTTSlowConn wraps rc's connection so that its writes can be slowed down.
@@ -11915,6 +12003,22 @@ func TestMQTTQoS2RetainPubCompPipeline(t *testing.T) {
 	if !mqttIsRetained(pflags) {
 		t.Fatalf("Expected retained flag, got %v", pflags)
 	}
+}
+
+func TestMQTTTraceQuotesClientValues(t *testing.T) {
+	o := testMQTTDefaultOptions()
+	o.MaxTracedMsgLen = 8
+	s, err := NewServer(o)
+	require_NoError(t, err)
+	l := &DummyLogger{}
+	s.SetLogger(l, true, true)
+
+	c := &client{srv: s, kind: CLIENT, mqtt: &mqtt{cid: "cid"}}
+	c.opts.Username = "a\nforged"
+	require_Equal(t, c.mqttConnectTrace(&mqttConnectProto{}), `clientID=cid username="a\nforged"`)
+
+	c.mqttTraceMsg([]byte("a\nforged payload"))
+	l.CheckContent(t, `<<- MSG_PAYLOAD: ["a\nforged..."]`)
 }
 
 func TestMQTTQoS0RetainSynchronous(t *testing.T) {
