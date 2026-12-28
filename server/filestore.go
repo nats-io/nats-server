@@ -7333,6 +7333,9 @@ func (fs *fileStore) selectNextFirst() error {
 func (mb *msgBlock) resetCacheExpireTimer(td time.Duration) {
 	if td == 0 {
 		td = mb.cexp + 100*time.Millisecond
+	} else if td < ats.TickInterval {
+		// The access time only moves once per tick, so a shorter wait can read the same time again.
+		td = ats.TickInterval
 	}
 	if mb.ctmr == nil {
 		mb.ctmr = time.AfterFunc(td, mb.tryExpireCache)

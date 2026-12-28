@@ -41,6 +41,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 	"unsafe"
@@ -18105,6 +18106,25 @@ func TestFileStoreDontExpireCacheWithRecentWrite(t *testing.T) {
 	cacheLoaded = fmb.cacheAlreadyLoaded()
 	fmb.mu.Unlock()
 	require_False(t, cacheLoaded)
+}
+
+func TestFileStoreCacheExpireTimerWithHeldAccessTime(t *testing.T) {
+	// No file store is registered, so the access time stands still while the fake time moves.
+	now := ats.AccessTime()
+	synctest.Test(t, func(t *testing.T) {
+		const cexp, ticks = time.Second, 10
+		mb := &msgBlock{cexp: cexp, cache: &cache{}, llts: now - int64(cexp-5*time.Microsecond)}
+		var runs atomic.Int64
+		mb.ctmr = time.AfterFunc(time.Hour, func() {
+			runs.Add(1)
+			mb.tryExpireCache()
+		})
+		defer mb.ctmr.Stop()
+
+		mb.tryExpireCache()
+		time.Sleep(ticks * ats.TickInterval)
+		require_LessThan(t, runs.Load(), ticks+1)
+	})
 }
 
 func TestFileStoreNoDirectoryNotEmptyError(t *testing.T) {
