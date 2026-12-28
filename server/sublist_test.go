@@ -1642,6 +1642,122 @@ func TestSublistReverseMatchWider(t *testing.T) {
 	verifyMember(r.psubs, sub, t)
 }
 
+func TestSublistReverseMatchWildcardOverlap(t *testing.T) {
+	for _, test := range []struct {
+		stored  []string
+		query   string
+		matches []string
+	}{
+		// Regressions from leafnode allow checks.
+		{[]string{"foo.*"}, "*.*", []string{"foo.*"}},
+		{[]string{"*.foo"}, ">", []string{"*.foo"}},
+		{[]string{"bar", "bar.*.baz"}, "bar.*", nil},
+		{[]string{"bar.*.baz"}, "bar.*", nil},
+		{[]string{"bar"}, "bar.*", nil},
+		{[]string{"*.*.bar"}, ">", []string{"*.*.bar"}},
+		{[]string{"foo.*", "bar"}, "*.*", []string{"foo.*"}},
+
+		// Partial and full wildcards against literals and each other.
+		{[]string{"foo.bar", "foo.bar.baz", "foo.baz"}, "foo.*", []string{"foo.bar", "foo.baz"}},
+		{[]string{"foo.bar", "foo.baz"}, "*.*", []string{"foo.bar", "foo.baz"}},
+		{[]string{"foo", "foo.bar"}, "*", []string{"foo"}},
+		{[]string{"foo", "foo.bar"}, ">", []string{"foo", "foo.bar"}},
+		{[]string{"foo.bar"}, "foo.bar", []string{"foo.bar"}},
+		{[]string{"*"}, "*", []string{"*"}},
+		{[]string{"*"}, "foo", []string{"*"}},
+		{[]string{"*"}, "foo.bar", nil},
+		{[]string{"*", "foo.bar"}, "*", []string{"*"}},
+		{[]string{">", "foo.bar"}, "*", []string{">"}},
+		{[]string{">", "foo.bar"}, "foo.bar", []string{">", "foo.bar"}},
+		{[]string{"foo.*"}, "foo.bar", []string{"foo.*"}},
+		{[]string{"foo.*"}, "foo.*", []string{"foo.*"}},
+		{[]string{"foo.*"}, "foo.>", []string{"foo.*"}},
+		{[]string{"foo.>"}, "foo.*", []string{"foo.>"}},
+		{[]string{"foo.>"}, "foo", nil},
+		{[]string{"foo.>"}, ">", []string{"foo.>"}},
+		{[]string{"*.bar"}, "foo.>", []string{"*.bar"}},
+		{[]string{"foo.>"}, "*.bar", []string{"foo.>"}},
+		{[]string{"bar.>"}, "foo.>", nil},
+		{[]string{"*.*"}, "foo.*", []string{"*.*"}},
+		{[]string{"*.*"}, "foo.bar.baz", nil},
+		{[]string{"*.*.*"}, "foo.*", nil},
+		{[]string{"*.*.*"}, "foo.>", []string{"*.*.*"}},
+		{[]string{"a.*.c"}, "a.b.*", []string{"a.*.c"}},
+		{[]string{"a.*.c"}, "a.b.d", nil},
+		{[]string{"a.b.*"}, "a.*.d", []string{"a.b.*"}},
+		{[]string{"foo.*.bar"}, "foo.>", []string{"foo.*.bar"}},
+		{[]string{"foo.*.bar"}, "foo.bar", nil},
+		{[]string{"foo.*.bar"}, "*.*.bar", []string{"foo.*.bar"}},
+		{[]string{"bar.*"}, "bar.>", []string{"bar.*"}},
+		{[]string{"bar.*.>"}, "bar.*", nil},
+		{[]string{"uplink.*.*.>"}, "uplink.1.*.*.>", []string{"uplink.*.*.>"}},
+		{[]string{"uplink.*.*.>"}, "uplink.1.2.3.>", []string{"uplink.*.*.>"}},
+		{[]string{"foo.*bar"}, "foo.*", []string{"foo.*bar"}},
+		{[]string{"foo.baz"}, "foo.*bar", nil},
+		{[]string{"*", "foo.*", ">", "foo.bar", "*.bar", "foo.>"}, "foo.bar", []string{">", "foo.*", "foo.bar", "*.bar", "foo.>"}},
+	} {
+		t.Run(test.query+" | "+strings.Join(test.stored, ","), func(t *testing.T) {
+			s := NewSublistWithCache()
+			for _, subj := range test.stored {
+				require_NoError(t, s.Insert(newSub(subj)))
+			}
+			r := s.ReverseMatch(test.query)
+			got := make(map[string]struct{}, len(r.psubs))
+			for _, sub := range r.psubs {
+				subj := string(sub.subject)
+				if _, dup := got[subj]; dup {
+					t.Fatalf("duplicate subject %q", subj)
+				}
+				got[subj] = struct{}{}
+			}
+			require_Len(t, len(got), len(test.matches))
+			for _, subj := range test.matches {
+				if _, ok := got[subj]; !ok {
+					t.Fatalf("ReverseMatch(%q) missing %q, got %v", test.query, subj, got)
+				}
+			}
+		})
+	}
+}
+
+func TestSublistReverseMatchCollidesWithStored(t *testing.T) {
+	stored := []string{
+		"foo", "bar", "baz", "foo.bar", "foo.baz", "foo.bar.baz",
+		"*", ">", "foo.*", "foo.>", "*.*", "*.foo", "*.bar", "bar.*",
+		"bar.*.baz", "bar.>", "*.>", "a.b.c", "a.*.c", "*.b.*", "a.>",
+		"*.*.*", "foo.*.baz", "uplink.*.*.>", "foo.*bar",
+	}
+	queries := []string{
+		"foo", "bar", "baz", "qux", "*", ">", "foo.*", "foo.>", "*.*", "*.foo",
+		"*.bar", "bar.*", "bar.*.baz", "foo.bar", "foo.bar.baz", "foo.baz",
+		"a.b", "a.b.c", "a.b.*", "*.b.*", "a.*.c", "a.>", "*.>", "bar.>",
+		"uplink.1.*.*.>", "uplink.1.2.3.>", "uplink.1.2.>", "*.*.*",
+		"foo.*.baz", "foo.bar.*", "*.*.foo", "bar.baz", "a.b.c.d",
+		"foo.*.*", "*.foo.bar", "foo.*bar", "foo.qux",
+	}
+
+	s := NewSublistNoCache()
+	for _, subj := range stored {
+		require_NoError(t, s.Insert(newSub(subj)))
+	}
+	for _, query := range queries {
+		t.Run(query, func(t *testing.T) {
+			r := s.ReverseMatch(query)
+			got := make(map[string]int, len(r.psubs))
+			for _, sub := range r.psubs {
+				got[string(sub.subject)]++
+			}
+			for _, subj := range stored {
+				want := 0
+				if SubjectsCollide(subj, query) {
+					want = 1
+				}
+				require_Equal(t, want, got[subj])
+			}
+		})
+	}
+}
+
 func TestSublistMatchWithEmptyTokens(t *testing.T) {
 	for _, test := range []struct {
 		name  string

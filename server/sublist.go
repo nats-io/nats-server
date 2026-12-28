@@ -1784,12 +1784,10 @@ func (s *Sublist) collectAllSubs(l *level, subs *[]*subscription, filter Sublist
 }
 
 // For a given subject (which may contain wildcards), this call returns all
-// subscriptions that would match that subject. For instance, suppose that
-// the sublist contains: foo.bar, foo.bar.baz and foo.baz, ReverseMatch("foo.*")
-// would return foo.bar and foo.baz.
-// This is used in situations where the sublist is likely to contain only
-// literals and one wants to get all the subjects that would have been a match
-// to a subscription on `subject`.
+// subscriptions that overlap that subject. For instance, suppose that the
+// sublist contains: foo.bar, foo.bar.baz and foo.baz, ReverseMatch("foo.*")
+// would return foo.bar and foo.baz. Wildcard subscriptions already in the
+// sublist are included when they overlap subject, so foo.* overlaps *.*.
 func (s *Sublist) ReverseMatch(subject string) *SublistResult {
 	tsa := [32]string{}
 	tokens := tsa[:0]
@@ -1825,24 +1823,28 @@ func reverseMatchLevel(l *level, toks []string, n *node, results *SublistResult)
 				getAllNodes(l, results)
 				return
 			} else if t[0] == pwc {
+				// '*' consumes one token. A '>' stored here overlaps the rest
+				// of the query, but only that node; siblings are visited below.
+				if l.fwc != nil {
+					addNodeToResults(l.fwc, results)
+				}
 				for _, n := range l.nodes {
 					reverseMatchLevel(n.next, toks[i+1:], n, results)
 				}
 				if l.pwc != nil {
-					reverseMatchLevel(l.pwc.next, toks[i+1:], n, results)
-				}
-				if l.fwc != nil {
-					getAllNodes(l, results)
+					reverseMatchLevel(l.pwc.next, toks[i+1:], l.pwc, results)
 				}
 				return
 			}
 		}
-		// If the sub tree has a fwc at this position, match as well.
+		// A full wildcard stored here overlaps whatever remains of the query.
 		if l.fwc != nil {
-			getAllNodes(l, results)
-			return
-		} else if l.pwc != nil {
-			reverseMatchLevel(l.pwc.next, toks[i+1:], n, results)
+			addNodeToResults(l.fwc, results)
+		}
+		// Pass the partial-wildcard node itself. The caller node is the parent
+		// and does not hold the subscriptions stored on '*'.
+		if l.pwc != nil {
+			reverseMatchLevel(l.pwc.next, toks[i+1:], l.pwc, results)
 		}
 		n = l.nodes[t]
 		if n == nil {
@@ -1861,6 +1863,9 @@ func getAllNodes(l *level, results *SublistResult) {
 	}
 	if l.pwc != nil {
 		addNodeToResults(l.pwc, results)
+		// '>' overlaps subjects stored below a partial wildcard, not only the
+		// '*' node itself.
+		getAllNodes(l.pwc.next, results)
 	}
 	if l.fwc != nil {
 		addNodeToResults(l.fwc, results)
