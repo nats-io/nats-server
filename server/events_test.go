@@ -3045,6 +3045,109 @@ func TestServerEventsPingStatsZDedicatedRecvQ(t *testing.T) {
 	}
 }
 
+func TestServerEventsMonitoringDedicatedRecvQ(t *testing.T) {
+	s, _ := runTrustedServer(t)
+	defer s.Shutdown()
+
+	acc, akp := createAccount(s)
+	s.setSystemAccount(acc)
+	sys := natsConnect(t, s.ClientURL(), createUserCreds(t, s, akp))
+	defer sys.Close()
+
+	_, akp2 := createAccount(s)
+	uc := createUserCreds(t, s, akp2)
+	blocked := natsConnect(t, s.ClientURL(), uc)
+	defer blocked.Close()
+	kicked := natsConnect(t, s.ClientURL(), uc, nats.NoReconnect())
+	defer kicked.Close()
+
+	// CONNZ can't complete until this connection is unlocked.
+	cid, err := blocked.GetClientID()
+	require_NoError(t, err)
+	c := s.getClient(cid)
+	c.mu.Lock()
+	unlock := sync.OnceFunc(c.mu.Unlock)
+	defer unlock()
+	connz := natsSubSync(t, sys, sys.NewRespInbox())
+	natsPubReq(t, sys, fmt.Sprintf(serverDirectReqSubj, s.ID(), "CONNZ"), connz.Subject, nil)
+
+	// Meanwhile everything else must still get processed.
+	for _, name := range []string{"IDZ", "HEALTHZ"} {
+		_, err = sys.Request(fmt.Sprintf(serverDirectReqSubj, s.ID(), name), nil, 5*time.Second)
+		require_NoError(t, err)
+	}
+	cid, err = kicked.GetClientID()
+	require_NoError(t, err)
+	req, err := json.Marshal(KickClientReq{CID: cid})
+	require_NoError(t, err)
+	_, err = sys.Request(fmt.Sprintf(clientKickReqSubj, s.ID()), req, 5*time.Second)
+	require_NoError(t, err)
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		if !kicked.IsClosed() {
+			return errors.New("client not kicked yet")
+		}
+		return nil
+	})
+
+	_, err = connz.NextMsg(50 * time.Millisecond)
+	require_Error(t, err, nats.ErrTimeout)
+	unlock()
+	natsNexMsg(t, connz, 5*time.Second)
+}
+
+type blockingMarshaler struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (m *blockingMarshaler) MarshalJSON() ([]byte, error) {
+	close(m.started)
+	<-m.release
+	return []byte(`"done"`), nil
+}
+
+func TestServerEventsResponseEncodingDoesNotBlockSendLoop(t *testing.T) {
+	conf := createConfFile(t, []byte(`
+		listen: 127.0.0.1:-1
+		server_name: S1
+		server_tags: [a, b]
+		server_metadata: {region: x}
+		cluster { name: C1, listen: 127.0.0.1:-1 }
+		accounts { $SYS { users [{user: sys, password: pwd}] } }
+	`))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+	nc := natsConnect(t, s.ClientURL(), nats.UserInfo("sys", "pwd"))
+	defer nc.Close()
+
+	sub := natsSubSync(t, nc, nc.NewRespInbox())
+	natsFlush(t, nc)
+	m := &blockingMarshaler{make(chan struct{}), make(chan struct{})}
+	release := sync.OnceFunc(func() { close(m.release) })
+	defer release()
+	go s.sendInternalResponse(sub.Subject, &ServerAPIResponse{Server: &ServerInfo{}, Data: m})
+	<-m.started
+
+	// Other messages can still be sent while the response is being encoded.
+	msg, err := nc.Request(fmt.Sprintf(serverDirectReqSubj, s.ID(), "STATSZ"), nil, 5*time.Second)
+	require_NoError(t, err)
+	var statsz ServerStatsMsg
+	require_NoError(t, json.Unmarshal(msg.Data, &statsz))
+
+	release()
+	var resp ServerAPIResponse
+	require_NoError(t, json.Unmarshal(natsNexMsg(t, sub, 5*time.Second).Data, &resp))
+	require_Equal(t, resp.Data.(string), "done")
+
+	// Both must describe the server in the same way.
+	require_Equal(t, resp.Server.Name, "S1")
+	require_Equal(t, resp.Server.Cluster, "C1")
+	require_NotEqual(t, resp.Server.Seq, statsz.Server.Seq)
+	resp.Server.Seq, statsz.Server.Seq = 0, 0
+	resp.Server.Time, statsz.Server.Time = time.Time{}, time.Time{}
+	require_True(t, reflect.DeepEqual(*resp.Server, statsz.Server))
+}
+
 func TestServerEventsPingStatsZFilter(t *testing.T) {
 	sa, _, sb, optsB, akp := runTrustedCluster(t)
 	defer sa.Shutdown()
