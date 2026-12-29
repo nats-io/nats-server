@@ -2058,9 +2058,13 @@ func (s *Server) jsStreamInfoRequest(sub *subscription, c *client, a *Account, s
 		// Check to make sure the stream is assigned.
 		js.mu.RLock()
 		isLeader, sa := cc.isLeader(), js.streamAssignment(acc.Name, streamName)
+		var deleting bool
 		if sa == nil {
 			// Fallback for a stream that's being created.
 			sa = js.streamAssignmentOrInflight(acc.Name, streamName)
+		} else if isLeader && !cc.isStreamLeader(acc.Name, streamName) {
+			// The stream leader could be gone already if we haven't applied the stream's delete yet.
+			deleting = js.streamAssignmentOrInflight(acc.Name, streamName) == nil
 		}
 		var offline bool
 		if sa != nil {
@@ -2098,6 +2102,11 @@ func (s *Server) jsStreamInfoRequest(sub *subscription, c *client, a *Account, s
 			return
 		} else if isLeader && offline {
 			resp.Error = NewJSStreamOfflineError()
+			s.sendDelayedAPIErrResponse(ci, acc, subject, reply, string(msg), s.jsonResponse(&resp), nil, errRespDelay)
+			return
+		} else if deleting {
+			resp.Error = NewJSStreamNotFoundError()
+			// The delete may not be committed, delaying gives the stream leader a chance to respond before us.
 			s.sendDelayedAPIErrResponse(ci, acc, subject, reply, string(msg), s.jsonResponse(&resp), nil, errRespDelay)
 			return
 		}
@@ -5658,6 +5667,15 @@ func (s *Server) jsConsumerInfoRequest(sub *subscription, c *client, _ *Account,
 		}
 		// Capture consumer leader here.
 		isConsumerLeader := cc.isConsumerLeader(acc.Name, streamName, consumerName)
+		// The consumer leader could be gone already if we haven't applied the stream's or consumer's delete yet.
+		var deletingErr *ApiError
+		if isLeader && applied && !isConsumerLeader {
+			if js.streamAssignmentOrInflight(acc.Name, streamName) == nil {
+				deletingErr = NewJSStreamNotFoundError()
+			} else if js.consumerAssignmentOrInflight(acc.Name, streamName, consumerName) == nil {
+				deletingErr = NewJSConsumerNotFoundError()
+			}
+		}
 		// Also capture if we think there is no meta leader.
 		var isLeaderLess bool
 		if !isLeader {
@@ -5692,6 +5710,11 @@ func (s *Server) jsConsumerInfoRequest(sub *subscription, c *client, _ *Account,
 			return
 		} else if isLeader && offline {
 			resp.Error = NewJSConsumerOfflineError()
+			s.sendDelayedAPIErrResponse(ci, acc, subject, reply, string(msg), s.jsonResponse(&resp), nil, errRespDelay)
+			return
+		} else if deletingErr != nil {
+			resp.Error = deletingErr
+			// The delete may not be committed, delaying gives the consumer leader a chance to respond before us.
 			s.sendDelayedAPIErrResponse(ci, acc, subject, reply, string(msg), s.jsonResponse(&resp), nil, errRespDelay)
 			return
 		}
