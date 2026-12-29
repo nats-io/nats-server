@@ -34,6 +34,11 @@ type SnapshotConsumerState struct {
 	*ConsumerState  `json:"state"`
 }
 
+type snapshotStreamState struct {
+	StreamState
+	Sources map[string]StreamSourceState `json:"sources,omitempty"`
+}
+
 // Create a snapshot of this stream and its consumer's state along with messages.
 // sa is passed in when the stream is clustered, so we can find child consumer assignments.
 func (js *jetStream) CreateStreamSnapshotV2(store StreamStore, deadline time.Duration, includeConsumers bool, sa *streamAssignment) (*SnapshotResult, error) {
@@ -44,19 +49,32 @@ func (js *jetStream) CreateStreamSnapshotV2(store StreamStore, deadline time.Dur
 		pw.SetWriteDeadline(time.Now().Add(deadline))
 	}
 
+	// Capture source state before FastState so source sequences are never ahead
+	// of the messages included in the snapshot.
+	var sources map[string]StreamSourceState
+	for name, ss := range store.SourcesState() {
+		if ss.Seq == 0 {
+			continue
+		}
+		if sources == nil {
+			sources = make(map[string]StreamSourceState)
+		}
+		sources[name] = ss
+	}
+
 	// We can add to our stream while snapshotting but not "user" delete anything.
 	var state StreamState
 	store.FastState(&state)
 
 	// Stream in separate Go routine.
 	errCh := make(chan error, 1)
-	go js.streamSnapshotV2(store, &state, pw, includeConsumers, sa, errCh)
+	go js.streamSnapshotV2(store, &state, sources, pw, includeConsumers, sa, errCh)
 
 	return &SnapshotResult{pr, state, errCh}, nil
 }
 
 // Stream our snapshot through S2 compression and the custom archive format.
-func (js *jetStream) streamSnapshotV2(store StreamStore, state *StreamState, w io.WriteCloser, includeConsumers bool, sa *streamAssignment, errCh chan error) {
+func (js *jetStream) streamSnapshotV2(store StreamStore, state *StreamState, sources map[string]StreamSourceState, w io.WriteCloser, includeConsumers bool, sa *streamAssignment, errCh chan error) {
 	defer close(errCh)
 	defer w.Close()
 
@@ -149,7 +167,10 @@ func (js *jetStream) streamSnapshotV2(store StreamStore, state *StreamState, w i
 		streamState.Consumers = len(consumerStores)
 	}
 
-	ssj, err := json.Marshal(streamState)
+	ssj, err := json.Marshal(snapshotStreamState{
+		StreamState: streamState,
+		Sources:     sources,
+	})
 	if err != nil {
 		errCh <- err
 		return
@@ -262,7 +283,7 @@ func (a *Account) RestoreStreamV2(ncfg *StreamConfig, r io.Reader) (retMset *str
 	dec := s2.NewReader(r)
 	tr := archive.NewReader(dec)
 
-	var nstate StreamState
+	var nstate snapshotStreamState
 
 	// Load the stream state.
 	hdr, err := tr.Next()
@@ -589,6 +610,32 @@ func (a *Account) RestoreStreamV2(ncfg *StreamConfig, r io.Reader) (retMset *str
 		gap := nstate.LastSeq - lseq
 		if err := store.SkipMsgs(lseq+1, gap); err != nil {
 			return nil, fmt.Errorf("failed to process trailing gap: %w", err)
+		}
+	}
+
+	// Restore source positions after replaying messages because storeRawMsg
+	// overwrites the tracked source sequence/identity as each message is stored.
+	// Merge with post-replay state so partially drained streams keep the higher
+	// snapshot sequence while concurrently published messages can advance it.
+	if len(nstate.Sources) > 0 {
+		replayed := store.SourcesState()
+		if len(replayed) > 0 {
+			merged := make(map[string]StreamSourceState, len(replayed))
+			for name, cur := range replayed {
+				snapState, ok := nstate.Sources[name]
+				if !ok {
+					if cur.Seq > 0 {
+						merged[name] = cur
+					}
+					continue
+				}
+				if cur.Seq > 0 && ((cur.Ident != _EMPTY_ && snapState.Ident != _EMPTY_ && cur.Ident != snapState.Ident) || cur.Seq > snapState.Seq) {
+					merged[name] = cur
+				} else {
+					merged[name] = snapState
+				}
+			}
+			store.ApplySourcesState(merged)
 		}
 	}
 	return mset, nil
