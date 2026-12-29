@@ -2913,7 +2913,56 @@ func TestJetStreamConsumerMultipleFitersWithStartDate(t *testing.T) {
 			require_Equal(t, test.expectedMessages, info.NumPending)
 		})
 	}
+}
 
+// https://github.com/nats-io/nats-server/issues/9133
+func TestJetStreamConsumerDeliverByStartTimeWithPriorMessagesOnOneFilter(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:     "TEST",
+		Subjects: []string{"t.*"},
+	})
+	require_NoError(t, err)
+
+	// Seq 1 on t.a before startTime.
+	_, err = js.Publish("t.a", []byte("1"))
+	require_NoError(t, err)
+
+	time.Sleep(50 * time.Millisecond)
+	startTime := time.Now()
+	time.Sleep(50 * time.Millisecond)
+
+	// Seq 2..5 after startTime across t.a and t.b.
+	for _, subj := range []string{"t.a", "t.a", "t.b", "t.a"} {
+		_, err = js.Publish(subj, []byte("msg"))
+		require_NoError(t, err)
+	}
+
+	info, err := js.AddConsumer("TEST", &nats.ConsumerConfig{
+		Durable:        "multi",
+		FilterSubjects: []string{"t.a", "t.b"},
+		DeliverPolicy:  nats.DeliverByStartTimePolicy,
+		OptStartTime:   &startTime,
+	})
+	require_NoError(t, err)
+	require_Equal(t, uint64(1), info.Delivered.Stream)
+	require_Equal(t, uint64(4), info.NumPending)
+
+	sub, err := js.PullSubscribe("", "multi", nats.Bind("TEST", "multi"))
+	require_NoError(t, err)
+	msgs, err := sub.Fetch(4, nats.MaxWait(2*time.Second))
+	require_NoError(t, err)
+	require_Equal(t, 4, len(msgs))
+	for i, m := range msgs {
+		meta, err := m.Metadata()
+		require_NoError(t, err)
+		require_Equal(t, uint64(i+2), meta.Sequence.Stream)
+	}
 }
 
 func TestPriorityGroupNameRegex(t *testing.T) {

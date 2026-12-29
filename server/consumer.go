@@ -6647,11 +6647,11 @@ func (o *consumer) selectStartingSeqNo() error {
 				// Here we want to see if we are filtered, and if so possibly close the gap
 				// to the nearest first given our starting sequence from time. This is so we do
 				// not force the system to do a linear walk between o.sseq and the real first.
-				if len(o.subjf) > 0 {
+				if len(o.subjf) > 0 && o.sseq <= state.LastSeq {
+					startSeq := max(o.sseq, state.FirstSeq)
 					nseq := state.LastSeq
 					for _, filter := range o.subjf {
-						// Use first sequence since this is more optimized atm.
-						ss, err := o.mset.store.FilteredState(state.FirstSeq, filter.subject)
+						ss, err := o.mset.store.FilteredState(startSeq, filter.subject)
 						if err != nil {
 							return err
 						}
