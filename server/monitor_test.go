@@ -1167,6 +1167,71 @@ func TestMonitorConnzSortedPaging(t *testing.T) {
 	}
 }
 
+func TestMonitorConnzSortedPagingByCid(t *testing.T) {
+	s := runMonitorServer()
+	defer s.Shutdown()
+
+	const total = 50
+	for range total {
+		nc := createClientConnSubscribeAndPublish(t, s)
+		defer nc.Close()
+	}
+
+	url := fmt.Sprintf("http://127.0.0.1:%d/", s.MonitorAddr().Port)
+	for _, sortOpt := range []SortOpt{_EMPTY_, ByCid, ByStart} {
+		for _, limit := range []int{1, 7, 49, 50, 51} {
+			for mode := range 2 {
+				// Pages must follow on from each other in ascending order.
+				var last uint64
+				var seen int
+				for offset := 0; offset < total; offset += limit {
+					c := pollConnz(t, s, mode, fmt.Sprintf("%sconnz?sort=%s&offset=%d&limit=%d", url, sortOpt, offset, limit),
+						&ConnzOptions{Sort: sortOpt, Offset: offset, Limit: limit})
+					require_Equal(t, c.Total, total)
+					require_Len(t, len(c.Conns), min(limit, total-offset))
+					require_Equal(t, c.NumConns, len(c.Conns))
+					for _, ci := range c.Conns {
+						require_LessThan(t, last, ci.Cid)
+						last = ci.Cid
+						seen++
+					}
+				}
+				require_Equal(t, seen, total)
+			}
+		}
+	}
+}
+
+func TestMonitorConnzOnlyReadsRequestedPage(t *testing.T) {
+	s := runMonitorServer()
+	defer s.Shutdown()
+
+	for range 3 {
+		nc := createClientConnSubscribeAndPublish(t, s)
+		defer nc.Close()
+	}
+	all, err := s.Connz(nil)
+	require_NoError(t, err)
+	require_Len(t, len(all.Conns), 3)
+
+	// Connections outside of the page can't hold up the request.
+	first, last := s.getClient(all.Conns[0].Cid), s.getClient(all.Conns[2].Cid)
+	for _, c := range []*client{first, last} {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+	}
+
+	ch := make(chan *Connz, 1)
+	go func() {
+		c, _ := s.Connz(&ConnzOptions{Offset: 1, Limit: 1})
+		ch <- c
+	}()
+	c := require_ChanRead(t, ch, 5*time.Second)
+	require_Equal(t, c.Total, 3)
+	require_Len(t, len(c.Conns), 1)
+	require_Equal(t, c.Conns[0].Cid, all.Conns[1].Cid)
+}
+
 func TestMonitorConnzDefaultSorted(t *testing.T) {
 	s := runMonitorServer()
 	defer s.Shutdown()
@@ -3009,6 +3074,27 @@ func Benchmark_Connz(b *testing.B) {
 			b.Fatalf("Error on Connz(): %v", err)
 		}
 	}
+}
+
+func Benchmark_ConnzPage(b *testing.B) {
+	s := runMonitorServerNoHTTPPort()
+	defer s.Shutdown()
+
+	const total, limit = 5000, 100
+	for range total {
+		nc, err := nats.Connect(_EMPTY_, nats.InProcessServer(s))
+		require_NoError(b, err)
+		defer nc.Close()
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		c, err := s.Connz(&ConnzOptions{Offset: (i * limit) % total, Limit: limit})
+		require_NoError(b, err)
+		require_Len(b, len(c.Conns), limit)
+	}
+	b.StopTimer()
 }
 
 func Benchmark_Varz(b *testing.B) {
