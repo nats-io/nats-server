@@ -1705,16 +1705,14 @@ func TestSublistReverseMatchWildcardOverlap(t *testing.T) {
 			got := make(map[string]struct{}, len(r.psubs))
 			for _, sub := range r.psubs {
 				subj := string(sub.subject)
-				if _, dup := got[subj]; dup {
-					t.Fatalf("duplicate subject %q", subj)
-				}
+				_, dup := got[subj]
+				require_False(t, dup)
 				got[subj] = struct{}{}
 			}
 			require_Len(t, len(got), len(test.matches))
 			for _, subj := range test.matches {
-				if _, ok := got[subj]; !ok {
-					t.Fatalf("ReverseMatch(%q) missing %q, got %v", test.query, subj, got)
-				}
+				_, ok := got[subj]
+				require_True(t, ok)
 			}
 		})
 	}
