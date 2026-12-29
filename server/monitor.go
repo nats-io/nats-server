@@ -223,14 +223,14 @@ func (s *Server) connzPage(offset, limit int) (map[uint64]*client, int) {
 	moveLowestToFront(ids, offset)
 	ids = ids[offset:]
 
-	page := make(map[uint64]*client, min(limit, len(ids)))
-	for n := limit; len(page) < limit && len(ids) > 0; n *= 2 {
-		n = min(n, len(ids))
-		moveLowestToFront(ids, n)
-		slices.Sort(ids[:n])
+	next := ids[:min(limit, len(ids))]
+	page := make(map[uint64]*client, len(next))
+	for len(page) < limit && len(next) > 0 {
+		moveLowestToFront(ids, len(next))
+		slices.Sort(next)
 		s.mu.RLock()
 		total = len(s.clients) + len(s.leafs)
-		for _, id := range ids[:n] {
+		for _, id := range next {
 			c := s.clients[id]
 			if c == nil {
 				c = s.leafs[id]
@@ -241,7 +241,8 @@ func (s *Server) connzPage(offset, limit int) (map[uint64]*client, int) {
 			}
 		}
 		s.mu.RUnlock()
-		ids = ids[n:]
+		ids = ids[len(next):]
+		next = ids[:min(2*len(next), len(ids))]
 	}
 	return page, total
 }
