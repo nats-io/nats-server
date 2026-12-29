@@ -10983,6 +10983,147 @@ func TestJetStreamClusterConsumerInfoWithInflightConsumerDelete(t *testing.T) {
 	require_Equal(t, ci.Name, "C")
 }
 
+func TestJetStreamClusterInfoWithUncommittedDelete(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	ml, rs := c.leader(), c.randomNonLeader()
+	nc, js := jsClientConnect(t, ml)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Replicas: 3})
+	require_NoError(t, err)
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "C", Replicas: 3, AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+	c.stepDownStreamLeader(nc, globalAccountName, "TEST", rs)
+	c.stepDownConsumerLeader(nc, globalAccountName, "TEST", "C", rs)
+
+	mjs := ml.getJetStream()
+	var sa *streamAssignment
+	var ca *consumerAssignment
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		mjs.mu.RLock()
+		defer mjs.mu.RUnlock()
+		sa = mjs.streamAssignment(globalAccountName, "TEST")
+		ca = mjs.consumerAssignment(globalAccountName, "TEST", "C")
+		if sa == nil || ca == nil {
+			return errors.New("stream or consumer not assigned yet")
+		}
+		return nil
+	})
+
+	// Audit advisories contain all responses, while the client only gets the first.
+	auditSub, err := nc.SubscribeSync(JSAuditAdvisory)
+	require_NoError(t, err)
+	defer auditSub.Drain()
+	require_NoError(t, nc.Flush())
+	requireDelayedError := func(start time.Time, subject string, expected *ApiError) {
+		t.Helper()
+		for {
+			msg, err := auditSub.NextMsg(5 * time.Second)
+			require_NoError(t, err)
+			var audit JSAPIAudit
+			require_NoError(t, json.Unmarshal(msg.Data, &audit))
+			if audit.Server != ml.Name() || audit.Subject != subject {
+				continue
+			}
+			var resp ApiResponse
+			require_NoError(t, json.Unmarshal([]byte(audit.Response), &resp))
+			require_NotNil(t, resp.Error)
+			require_Equal(t, resp.Error.ErrCode, expected.ErrCode)
+			require_True(t, audit.Time.Sub(start) >= errRespDelay)
+			return
+		}
+	}
+
+	// The consumer and stream still exist, so their leader must be able to respond before the meta leader does.
+	mjs.mu.Lock()
+	mjs.cluster.trackInflightConsumerProposal(globalAccountName, "TEST", ca, true)
+	mjs.mu.Unlock()
+	start := time.Now()
+	ci, err := js.ConsumerInfo("TEST", "C")
+	require_NoError(t, err)
+	require_Equal(t, ci.Name, "C")
+	requireDelayedError(start, fmt.Sprintf(JSApiConsumerInfoT, "TEST", "C"), NewJSConsumerNotFoundError())
+
+	mjs.mu.Lock()
+	mjs.cluster.trackInflightStreamProposal(globalAccountName, sa, true)
+	mjs.mu.Unlock()
+	start = time.Now()
+	si, err := js.StreamInfo("TEST")
+	require_NoError(t, err)
+	require_Equal(t, si.Config.Name, "TEST")
+	requireDelayedError(start, fmt.Sprintf(JSApiStreamInfoT, "TEST"), NewJSStreamNotFoundError())
+}
+
+func TestJetStreamClusterInfoWithDeleteNotAppliedByMetaLeader(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	ml, rs := c.leader(), c.randomNonLeader()
+	nc, js := jsClientConnect(t, rs)
+	defer nc.Close()
+
+	for _, stream := range []string{"BLOCKED", "TEST"} {
+		_, err := js.AddStream(&nats.StreamConfig{Name: stream, Subjects: []string{stream}, Replicas: 3})
+		require_NoError(t, err)
+	}
+	c.stepDownStreamLeader(nc, globalAccountName, "TEST", rs)
+	for _, consumer := range []string{"C1", "C2"} {
+		_, err := js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: consumer, Replicas: 3, AckPolicy: nats.AckExplicitPolicy})
+		require_NoError(t, err)
+		c.stepDownConsumerLeader(nc, globalAccountName, "TEST", consumer, rs)
+	}
+
+	// Block the meta leader from applying by having it create a consumer on a locked stream.
+	var mset *stream
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() (err error) {
+		mset, err = ml.globalAccount().lookupStream("BLOCKED")
+		return err
+	})
+	mset.mu.Lock()
+	defer mset.mu.Unlock()
+	req, err := json.Marshal(CreateConsumerRequest{
+		Stream: "BLOCKED",
+		Config: ConsumerConfig{Durable: "C", AckPolicy: AckExplicit},
+	})
+	require_NoError(t, err)
+	require_NoError(t, nc.PublishRequest(fmt.Sprintf(JSApiDurableCreateT, "BLOCKED", "C"), nats.NewInbox(), req))
+	rjs := rs.getJetStream()
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		rjs.mu.RLock()
+		defer rjs.mu.RUnlock()
+		if rjs.consumerAssignment(globalAccountName, "BLOCKED", "C") == nil {
+			return errors.New("consumer not assigned yet")
+		}
+		return nil
+	})
+
+	require_NoError(t, js.DeleteConsumer("TEST", "C1"))
+	_, err = js.ConsumerInfo("TEST", "C1")
+	require_Error(t, err, nats.ErrConsumerNotFound)
+
+	require_NoError(t, js.DeleteStream("TEST"))
+	_, err = js.StreamInfo("TEST")
+	require_Error(t, err, nats.ErrStreamNotFound)
+	_, err = js.ConsumerInfo("TEST", "C2")
+	require_Error(t, err, nats.ErrStreamNotFound)
+
+	// The meta leader must still not have applied the deletes.
+	// We hold a stream lock, so can't wait on the JetStream lock.
+	mjs := ml.getJetStream()
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		if !mjs.mu.TryRLock() {
+			return errors.New("could not acquire lock")
+		}
+		defer mjs.mu.RUnlock()
+		if mjs.consumerAssignment(globalAccountName, "TEST", "C1") == nil {
+			return errors.New("consumer delete was applied")
+		}
+		return nil
+	})
+}
+
 func TestJetStreamClusterRetentionUpdateToInterestWithoutConsumers(t *testing.T) {
 	for _, replicas := range []int{1, 3} {
 		t.Run(fmt.Sprintf("R%d", replicas), func(t *testing.T) {
