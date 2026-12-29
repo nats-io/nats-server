@@ -11844,6 +11844,19 @@ func (s *Server) jsClusteredStreamUpdateRequestLocked(ci *ClientInfo, acc *Accou
 		return
 	}
 
+	if len(newCfg.Subjects) > 0 && !slices.Equal(osa.Config.Subjects, newCfg.Subjects) {
+		for ca := range js.consumerAssignmentsOrInflightSeq(acc.Name, newCfg.Name) {
+			if ca.Config == nil || ca.Config.DeliverSubject == _EMPTY_ {
+				continue
+			}
+			if deliveryFormsCycle(newCfg, ca.Config.DeliverSubject) {
+				resp.Error = NewJSConsumerDeliverCycleError()
+				s.sendAPIErrResponse(ci, acc, subject, reply, string(rmsg), s.jsonResponse(&resp))
+				return
+			}
+		}
+	}
+
 	// In the event that some of the stream-level limits have changed, yell appropriately
 	// if any of the consumers exceed that limit.
 	oldInactiveThreshold, newInactiveThreshold := osa.Config.ConsumerLimits.InactiveThreshold, newCfg.ConsumerLimits.InactiveThreshold
@@ -13034,6 +13047,11 @@ func (s *Server) jsClusteredConsumerRequest(ci *ClientInfo, acc *Account, subjec
 	// The config of an unsupported stream may only be partially decoded.
 	if sa.unsupported != nil {
 		resp.Error = NewJSStreamOfflineReasonError(errors.New(sa.unsupported.reason))
+		s.sendAPIErrResponse(ci, acc, subject, reply, string(msg), s.jsonResponse(&resp))
+		return
+	}
+	if sa.Config != nil && cfg.DeliverSubject != _EMPTY_ && deliveryFormsCycle(sa.Config, cfg.DeliverSubject) {
+		resp.Error = NewJSConsumerDeliverCycleError()
 		s.sendAPIErrResponse(ci, acc, subject, reply, string(msg), s.jsonResponse(&resp))
 		return
 	}
