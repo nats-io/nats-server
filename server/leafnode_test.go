@@ -1531,6 +1531,43 @@ func TestLeafNodePermissionsAllowBroaderSubscription(t *testing.T) {
 	require_True(t, c.canSubscribe("foo.>"))
 }
 
+func TestLeafNodePermissionsWildcardAllowOverlap(t *testing.T) {
+	srv := New(&Options{})
+	for _, test := range []struct {
+		allow []string
+		sub   string
+		ok    bool
+	}{
+		{[]string{"foo.*"}, "*.*", true},
+		{[]string{"*.foo"}, ">", true},
+		{[]string{"bar", "bar.*.baz"}, "bar.*", false},
+		{[]string{"bar.*.baz"}, "bar.*", false},
+		{[]string{"bar"}, "bar.*", false},
+		{[]string{"foo.*"}, "foo.>", true},
+		{[]string{"foo.*"}, "bar.>", false},
+		{[]string{"*.bar"}, "foo.>", true},
+		{[]string{"foo.bar"}, "*", false},
+		{[]string{"foo.*"}, "foo.bar", true},
+		{[]string{"a.*.c"}, "a.b.*", true},
+		{[]string{"foo.*.bar"}, "foo.>", true},
+		{[]string{"*.*.bar"}, ">", true},
+		{[]string{"bar.*.>"}, "bar.*", false},
+	} {
+		t.Run(test.sub+" allow "+strings.Join(test.allow, ","), func(t *testing.T) {
+			c := &client{srv: srv, kind: LEAF}
+			c.setPermissions(&Permissions{Subscribe: &SubjectPermission{Allow: test.allow}})
+			require_Equal(t, test.ok, c.canSubscribe(test.sub))
+		})
+	}
+
+	// A non-leaf client must be covered by an allow subject. Overlap is not enough.
+	c := &client{srv: srv}
+	c.setPermissions(&Permissions{Subscribe: &SubjectPermission{Allow: []string{"foo.*"}}})
+	require_False(t, c.canSubscribe("*.*"))
+	require_False(t, c.canSubscribe(">"))
+	require_True(t, c.canSubscribe("foo.*"))
+}
+
 func TestLeafNodePermissionsInboundMessageUsesLiteralMatch(t *testing.T) {
 	c := &client{kind: LEAF}
 	c.setPermissions(&Permissions{
