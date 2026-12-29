@@ -2581,13 +2581,14 @@ func (s *Server) setSystemAccount(acc *Account) error {
 		sendq:   newIPQueue[*pubMsg](s, "System sendQ"),
 		recvq:   newIPQueue[*inSysMsg](s, "System recvQ"),
 		recvqp:  newIPQueue[*inSysMsg](s, "System recvQ Pings"),
+		recvqm:  newIPQueue[*inSysMsg](s, "System recvQ Monitoring"),
 		resetCh: make(chan struct{}),
 		sq:      s.newSendQ(acc),
 		statsz:  statsHBInterval,
 		orphMax: 5 * eventsHBInterval,
 		chkOrph: 3 * eventsHBInterval,
 	}
-	recvq, recvqp := s.sys.recvq, s.sys.recvqp
+	recvq, recvqp, recvqm := s.sys.recvq, s.sys.recvqp, s.sys.recvqm
 	s.sys.wg.Add(1)
 	s.mu.Unlock()
 
@@ -2607,6 +2608,8 @@ func (s *Server) setSystemAccount(acc *Account) error {
 	go s.internalReceiveLoop(recvq)
 	// Start the internal loop for inbound STATSZ/Ping messages.
 	go s.internalReceiveLoop(recvqp)
+	// Start the internal loop for inbound monitoring requests.
+	go s.internalReceiveLoop(recvqm)
 
 	// Start up our general subscriptions
 	s.initEventTracking()

@@ -134,6 +134,7 @@ type internal struct {
 	sendq          *ipQueue[*pubMsg]
 	recvq          *ipQueue[*inSysMsg]
 	recvqp         *ipQueue[*inSysMsg] // For STATSZ/Pings
+	recvqm         *ipQueue[*inSysMsg] // For monitoring requests
 	resetCh        chan struct{}
 	wg             sync.WaitGroup
 	sq             *sendq
@@ -514,21 +515,9 @@ RESET:
 	sysc := s.sys.client
 	resetCh := s.sys.resetCh
 	sendq := s.sys.sendq
-	id := s.info.ID
-	host := s.info.Host
-	servername := s.info.Name
-	domain := s.info.Domain
+	info := s.systemServerInfo()
 	seqp := &s.sys.seq
-	js := s.info.JetStream
-	cluster := s.info.Cluster
-	if s.gateway.enabled {
-		cluster = s.getGatewayName()
-	}
 	s.mu.RUnlock()
-
-	// Grab tags and metadata.
-	opts := s.getOpts()
-	tags, metadata, featureFlags := opts.Tags, opts.Metadata, opts.getMergedFeatureFlags()
 
 	for s.eventsRunning() {
 		select {
@@ -536,26 +525,8 @@ RESET:
 			msgs := sendq.pop()
 			for _, pm := range msgs {
 				if si := pm.si; si != nil {
-					si.Name = servername
-					si.Domain = domain
-					si.Host = host
-					si.Cluster = cluster
-					si.ID = id
-					si.Seq = atomic.AddUint64(seqp, 1)
-					si.Version = VERSION
-					si.Time = time.Now().UTC()
-					si.Tags = tags
-					si.Metadata = metadata
-					si.FeatureFlags = featureFlags
-					si.Flags = 0
-					if js {
-						// New capability based flags.
-						si.SetJetStreamEnabled()
-						si.SetBinaryStreamSnapshot()
-						if s.accountNRGAllowed.Load() {
-							si.SetAccountNRG()
-						}
-					}
+					*si = info
+					s.stampServerInfo(si, seqp)
 				}
 				var b []byte
 				if pm.msg != nil {
@@ -587,27 +558,7 @@ RESET:
 				trace := c.trace
 
 				// Now check for optional compression.
-				var contentHeader string
-				var bb bytes.Buffer
-
-				if len(b) > 0 {
-					switch pm.oct {
-					case gzipCompression:
-						zw := gzip.NewWriter(&bb)
-						zw.Write(b)
-						zw.Close()
-						b = bb.Bytes()
-						contentHeader = "gzip"
-					case snappyCompression:
-						sw := s2.NewWriter(&bb, s2.WriterSnappyCompat())
-						sw.Write(b)
-						sw.Close()
-						b = bb.Bytes()
-						contentHeader = "snappy"
-					case unsupportedCompression:
-						contentHeader = "identity"
-					}
-				}
+				b, contentHeader := compressInternalMsg(b, pm.oct)
 				// Optional Echo
 				replaceEcho := c.echo != pm.echo
 				if replaceEcho {
@@ -680,6 +631,66 @@ RESET:
 			return
 		}
 	}
+}
+
+// systemServerInfo returns the server info to use for our system messages.
+// It still needs to be stamped for each message.
+// Lock should be held.
+func (s *Server) systemServerInfo() ServerInfo {
+	opts := s.getOpts()
+	si := ServerInfo{
+		Name:         s.info.Name,
+		Host:         s.info.Host,
+		ID:           s.info.ID,
+		Cluster:      s.info.Cluster,
+		Domain:       s.info.Domain,
+		Version:      VERSION,
+		Tags:         opts.Tags,
+		Metadata:     opts.Metadata,
+		FeatureFlags: opts.getMergedFeatureFlags(),
+	}
+	if s.gateway.enabled {
+		si.Cluster = s.getGatewayName()
+	}
+	if s.info.JetStream {
+		// New capability based flags.
+		si.SetJetStreamEnabled()
+		si.SetBinaryStreamSnapshot()
+	}
+	return si
+}
+
+// stampServerInfo sets what is specific to a single message.
+func (s *Server) stampServerInfo(si *ServerInfo, seqp *uint64) {
+	si.Seq = atomic.AddUint64(seqp, 1)
+	si.Time = time.Now().UTC()
+	if si.JetStream && s.accountNRGAllowed.Load() {
+		si.SetAccountNRG()
+	}
+}
+
+// compressInternalMsg returns the message with the requested compression applied
+// and the content encoding to report, if any.
+func compressInternalMsg(b []byte, ct compressionType) ([]byte, string) {
+	if len(b) == 0 {
+		return b, _EMPTY_
+	}
+	var bb bytes.Buffer
+	switch ct {
+	case gzipCompression:
+		zw := gzip.NewWriter(&bb)
+		zw.Write(b)
+		zw.Close()
+		return bb.Bytes(), "gzip"
+	case snappyCompression:
+		sw := s2.NewWriter(&bb, s2.WriterSnappyCompat())
+		sw.Write(b)
+		sw.Close()
+		return bb.Bytes(), "snappy"
+	case unsupportedCompression:
+		return b, "identity"
+	}
+	return b, _EMPTY_
 }
 
 // Will send a shutdown message for lame-duck. Unlike sendShutdownEvent, this will
@@ -798,8 +809,20 @@ func (s *Server) sendInternalResponse(subj string, response *ServerAPIResponse) 
 		s.mu.RUnlock()
 		return
 	}
-	s.sys.sendq.push(newPubMsg(nil, subj, _EMPTY_, response.Server, nil, response, response.compress, false, false))
+	*response.Server = s.systemServerInfo()
+	seqp := &s.sys.seq
 	s.mu.RUnlock()
+
+	// Responses can be many MBs, so encode them here. The send loop is shared with
+	// everything else we send, including the JetStream API responses.
+	s.stampServerInfo(response.Server, seqp)
+	b, _ := json.Marshal(response)
+	b, encoding := compressInternalMsg(b, response.compress)
+	var hdr []byte
+	if encoding != _EMPTY_ {
+		hdr = genHeader(nil, contentEncodingHeader, encoding)
+	}
+	s.sendInternalAccountMsgWithReply(nil, subj, _EMPTY_, hdr, b, false)
 }
 
 // Used to send internal messages from other system clients to avoid no echo issues.
@@ -1394,7 +1417,12 @@ func (s *Server) initEventTracking() {
 		"CONNS": s.connsRequest,
 	}
 	for name, req := range monAccSrvc {
-		if _, err := s.sysSubscribe(fmt.Sprintf(accDirectReqSubj, "*", name), s.noInlineCallback(req)); err != nil {
+		h := s.noInlineCallbackMonitoring(req)
+		if name == "CONNS" {
+			// Servers use this to track the connections of an account.
+			h = s.noInlineCallback(req)
+		}
+		if _, err := s.sysSubscribe(fmt.Sprintf(accDirectReqSubj, "*", name), h); err != nil {
 			s.Errorf("Error setting up internal tracking: %v", err)
 			return
 		}
@@ -1409,7 +1437,7 @@ func (s *Server) initEventTracking() {
 
 	// For now only the STATZ subject has an account specific ping equivalent.
 	if _, err := s.sysSubscribe(fmt.Sprintf(accPingReqSubj, "STATZ"),
-		s.noInlineCallback(func(sub *subscription, c *client, _ *Account, subject, reply string, hdr, msg []byte) {
+		s.noInlineCallbackMonitoring(func(sub *subscription, c *client, _ *Account, subject, reply string, hdr, msg []byte) {
 			optz := &AccountStatzEventOptions{}
 			s.zReq(c, reply, hdr, msg, &optz.EventFilterOptions, optz, func() (any, error) {
 				if stz, err := s.AccountStatz(&optz.AccountStatzOptions); err != nil {
@@ -1535,8 +1563,11 @@ func (s *Server) subscribeServerDirectHandlers(serverID string, includePing bool
 			h = profilez
 		case "STATSZ":
 			h = s.noInlineCallbackStatsz(req)
-		default:
+		case "IDZ", "HEALTHZ":
+			// Used to find and check on the server, so don't wait for other monitoring requests.
 			h = s.noInlineCallback(req)
+		default:
+			h = s.noInlineCallbackMonitoring(req)
 		}
 		subject := fmt.Sprintf(serverDirectReqSubj, serverID, name)
 		if err := subscribe(subject, h); err != nil {
@@ -2921,8 +2952,9 @@ func (s *Server) sendAccountAuthErrorEvent(c *client, acc *Account, reason strin
 type msgHandler func(sub *subscription, client *client, acc *Account, subject, reply string, rmsg []byte)
 
 const (
-	recvQMuxed  = 1
-	recvQStatsz = 2
+	recvQMuxed      = 1
+	recvQStatsz     = 2
+	recvQMonitoring = 3
 )
 
 // Create a wrapped callback handler for the subscription that will move it to an
@@ -2938,6 +2970,13 @@ func (s *Server) noInlineCallbackStatsz(cb sysMsgHandler) msgHandler {
 }
 
 // Create a wrapped callback handler for the subscription that will move it to an
+// internal recvQ for monitoring requests. These can take seconds with many connections
+// or JetStream assets, and must not delay account updates, client kicks, etc.
+func (s *Server) noInlineCallbackMonitoring(cb sysMsgHandler) msgHandler {
+	return s.noInlineCallbackRecvQSelect(cb, recvQMonitoring)
+}
+
+// Create a wrapped callback handler for the subscription that will move it to an
 // internal IPQueue for processing not inline with routes etc.
 func (s *Server) noInlineCallbackRecvQSelect(cb sysMsgHandler, recvQSelect int) msgHandler {
 	s.mu.RLock()
@@ -2950,6 +2989,8 @@ func (s *Server) noInlineCallbackRecvQSelect(cb sysMsgHandler, recvQSelect int) 
 	switch recvQSelect {
 	case recvQStatsz:
 		recvq = s.sys.recvqp
+	case recvQMonitoring:
+		recvq = s.sys.recvqm
 	default:
 		recvq = s.sys.recvq
 	}
