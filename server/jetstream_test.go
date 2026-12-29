@@ -4073,7 +4073,7 @@ func TestJetStreamSnapshotV2ClampsConsumerStateToStream(t *testing.T) {
 	pr, pw := net.Pipe()
 	defer pr.Close()
 	errCh := make(chan error, 1)
-	go mset.js.streamSnapshotV2(mset.store, &streamState, pw, true, nil, errCh)
+	go mset.js.streamSnapshotV2(mset.store, &streamState, nil, pw, true, nil, errCh)
 
 	dec := s2.NewReader(pr)
 	r := archive.NewReader(dec)
@@ -4529,6 +4529,142 @@ func TestJetStreamRestoreV2StagesConsumerActivation(t *testing.T) {
 	}
 	if _, err := sub.NextMsg(time.Second); err != nil {
 		t.Fatalf("pending message was not redelivered after restore completed: %v", err)
+	}
+}
+
+func TestJetStreamRestoreV2PreservesSourcesState(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		storage      StorageType
+		nstore       nats.StorageType
+		partialDrain bool
+	}{
+		{name: "file", storage: FileStorage, nstore: nats.FileStorage},
+		{name: "memory", storage: MemoryStorage, nstore: nats.MemoryStorage},
+		{name: "file-partial-drain", storage: FileStorage, nstore: nats.FileStorage, partialDrain: true},
+		{name: "memory-partial-drain", storage: MemoryStorage, nstore: nats.MemoryStorage, partialDrain: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+
+			nc, js := jsClientConnect(t, s)
+			defer nc.Close()
+
+			_, err := js.AddStream(&nats.StreamConfig{
+				Name:     "ORDERS",
+				Subjects: []string{"orders.>"},
+				Storage:  tc.nstore,
+			})
+			require_NoError(t, err)
+
+			workCfg := StreamConfig{
+				Name:      "WORK",
+				Retention: WorkQueuePolicy,
+				Storage:   tc.storage,
+				Sources:   []*StreamSource{{Name: "ORDERS"}},
+			}
+			mset, err := s.GlobalAccount().addStream(&workCfg)
+			require_NoError(t, err)
+
+			sub, err := js.PullSubscribe(_EMPTY_, "w", nats.BindStream("WORK"))
+			require_NoError(t, err)
+
+			for i := 1; i <= 3; i++ {
+				_, err = js.Publish("orders.new", []byte(fmt.Sprintf("job %d", i)))
+				require_NoError(t, err)
+			}
+
+			checkFor(t, 2*time.Second, 15*time.Millisecond, func() error {
+				if st := mset.store.State(); st.Msgs != 3 {
+					return fmt.Errorf("expected 3 messages in WORK, got %d", st.Msgs)
+				}
+				return nil
+			})
+
+			msgs, err := sub.Fetch(3, nats.MaxWait(2*time.Second))
+			require_NoError(t, err)
+			require_Equal(t, len(msgs), 3)
+			if tc.partialDrain {
+				// Leave job 1 unacked so restore replays an earlier source seq (1)
+				// while jobs 2 and 3 have already been acked and deleted.
+				require_NoError(t, msgs[1].AckSync())
+				require_NoError(t, msgs[2].AckSync())
+			} else {
+				for _, m := range msgs {
+					require_NoError(t, m.AckSync())
+				}
+			}
+
+			expectMsgs := uint64(0)
+			expectFirst := uint64(4)
+			if tc.partialDrain {
+				expectMsgs = 1
+				expectFirst = 1
+			}
+
+			st := mset.store.State()
+			require_Equal(t, st.Msgs, expectMsgs)
+			require_Equal(t, st.FirstSeq, expectFirst)
+			require_Equal(t, st.LastSeq, uint64(3))
+
+			sr, err := mset.snapshot(0, false, true)
+			require_NoError(t, err)
+			var snapBuf bytes.Buffer
+			_, err = io.Copy(&snapBuf, sr.Reader)
+			require_NoError(t, err)
+			sr.Reader.Close()
+			require_NoError(t, <-sr.errCh)
+
+			iname := (&StreamSource{Name: "ORDERS"}).composeIName()
+			origSourceState := mset.store.SourcesState()[iname]
+			require_Equal(t, origSourceState.Seq, uint64(3))
+
+			require_NoError(t, mset.delete())
+
+			restored, err := s.GlobalAccount().RestoreStreamV2(&workCfg, bytes.NewReader(snapBuf.Bytes()))
+			require_NoError(t, err)
+
+			// Give the source consumer time to start and poll ORDERS.
+			time.Sleep(250 * time.Millisecond)
+
+			restoredSourceState := restored.store.SourcesState()[iname]
+			require_Equal(t, restoredSourceState.Seq, uint64(3))
+			require_Equal(t, restoredSourceState.Ident, origSourceState.Ident)
+			rst := restored.store.State()
+			require_Equal(t, rst.Msgs, expectMsgs)
+			require_Equal(t, rst.FirstSeq, expectFirst)
+			require_Equal(t, rst.LastSeq, uint64(3))
+
+			_, err = js.Publish("orders.new", []byte("job 4"))
+			require_NoError(t, err)
+
+			checkFor(t, 2*time.Second, 15*time.Millisecond, func() error {
+				if st := restored.store.State(); st.Msgs != expectMsgs+1 {
+					return fmt.Errorf("expected %d message(s) in WORK after job 4, got %d (first=%d last=%d)", expectMsgs+1, st.Msgs, st.FirstSeq, st.LastSeq)
+				}
+				return nil
+			})
+
+			rsub, err := js.PullSubscribe(_EMPTY_, "w", nats.BindStream("WORK"))
+			require_NoError(t, err)
+			// In partialDrain mode job 1 is still pending (already delivered before
+			// the snapshot), so Fetch(1) receives only the newly sourced job 4.
+			msgs, err = rsub.Fetch(1, nats.MaxWait(2*time.Second))
+			require_NoError(t, err)
+			require_Equal(t, len(msgs), 1)
+			require_Equal(t, string(msgs[0].Data), "job 4")
+			require_NoError(t, msgs[0].AckSync())
+			if tc.partialDrain {
+				var sm StoreMsg
+				msg, err := restored.store.LoadMsg(1, &sm)
+				require_NoError(t, err)
+				require_Equal(t, string(msg.msg), "job 1")
+				require_Equal(t, restored.store.State().Msgs, uint64(1))
+			} else {
+				require_Equal(t, restored.store.State().Msgs, uint64(0))
+			}
+		})
 	}
 }
 

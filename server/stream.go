@@ -703,11 +703,11 @@ type msgCounterRunningTotal struct {
 // persisted by the store so it survives a restart or a leader change.
 type StreamSourceState struct {
 	// Seq is the last stream message sequence number seen from the source.
-	Seq uint64
+	Seq uint64 `json:"seq,omitempty"`
 	// Ident is the identity of the source stream, used to detect that it was
 	// recreated. Empty if the source did not report one, i.e. it is an older
 	// server or a pre-2.10 message header.
-	Ident string
+	Ident string `json:"ident,omitempty"`
 }
 
 type sourceInfo struct {
