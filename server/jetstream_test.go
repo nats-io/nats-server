@@ -17770,6 +17770,177 @@ func TestJetStreamStreamUpdateSubjectsOverlapOthers(t *testing.T) {
 	require_Contains(t, err.Error(), "overlap")
 }
 
+func TestJetStreamStreamUpdateConsumerDeliverCycle(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	sd := s.JetStreamConfig().StoreDir
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	cfg := &StreamConfig{
+		Name:     "ORDERS",
+		Subjects: []string{"orders.new"},
+		Storage:  FileStorage,
+	}
+	_, err := jsStreamCreate(t, nc, cfg)
+	require_NoError(t, err)
+
+	_, err = js.AddConsumer("ORDERS", &nats.ConsumerConfig{
+		Durable:        "audit",
+		DeliverSubject: "orders.audit",
+		AckPolicy:      nats.AckExplicitPolicy,
+	})
+	require_NoError(t, err)
+
+	_, err = js.AddConsumer("ORDERS", &nats.ConsumerConfig{
+		Durable:   "worker",
+		AckPolicy: nats.AckExplicitPolicy,
+	})
+	require_NoError(t, err)
+
+	badWildcard := *cfg
+	badWildcard.Subjects = []string{"orders.*"}
+	_, err = jsStreamUpdate(t, nc, &badWildcard)
+	require_Error(t, err, NewJSConsumerDeliverCycleError())
+
+	badLiteral := *cfg
+	badLiteral.Subjects = []string{"orders.new", "orders.audit"}
+	_, err = jsStreamUpdate(t, nc, &badLiteral)
+	require_Error(t, err, NewJSConsumerDeliverCycleError())
+
+	goodCfg := *cfg
+	goodCfg.Subjects = []string{"orders.new", "orders.other"}
+	_, err = jsStreamUpdate(t, nc, &goodCfg)
+	require_NoError(t, err)
+
+	// Push consumer DeliverSubject update: non-cyclic allowed, cyclic rejected.
+	_, err = js.UpdateConsumer("ORDERS", &nats.ConsumerConfig{
+		Durable:        "audit",
+		DeliverSubject: "orders.audit2",
+		AckPolicy:      nats.AckExplicitPolicy,
+	})
+	require_NoError(t, err)
+	_, err = js.UpdateConsumer("ORDERS", &nats.ConsumerConfig{
+		Durable:        "audit",
+		DeliverSubject: "orders.new",
+		AckPolicy:      nats.AckExplicitPolicy,
+	})
+	require_Error(t, err, NewJSConsumerDeliverCycleError())
+	_, err = js.UpdateConsumer("ORDERS", &nats.ConsumerConfig{
+		Durable:        "audit",
+		DeliverSubject: "orders.audit",
+		AckPolicy:      nats.AckExplicitPolicy,
+	})
+	require_NoError(t, err)
+
+	// Unchanged subjects (non-subject edits) remain permitted.
+	descCfg := goodCfg
+	descCfg.Description = "updated"
+	_, err = jsStreamUpdate(t, nc, &descCfg)
+	require_NoError(t, err)
+
+	// Removing Sources with nil Subjects falls back to stream name as subject.
+	_, err = jsStreamCreate(t, nc, &StreamConfig{
+		Name:    "AUDIT",
+		Sources: []*StreamSource{{Name: "ORDERS"}},
+		Storage: FileStorage,
+	})
+	require_NoError(t, err)
+	_, err = js.AddConsumer("AUDIT", &nats.ConsumerConfig{
+		Durable:        "self",
+		DeliverSubject: "AUDIT",
+		AckPolicy:      nats.AckExplicitPolicy,
+	})
+	require_NoError(t, err)
+	_, err = jsStreamUpdate(t, nc, &StreamConfig{
+		Name:    "AUDIT",
+		Storage: FileStorage,
+	})
+	require_Error(t, err, NewJSConsumerDeliverCycleError())
+	require_NoError(t, js.DeleteStream("AUDIT"))
+
+	sub, err := nc.SubscribeSync("orders.ephem")
+	require_NoError(t, err)
+	defer sub.Unsubscribe()
+	require_NoError(t, nc.Flush())
+
+	ephem, err := js.AddConsumer("ORDERS", &nats.ConsumerConfig{
+		DeliverSubject: "orders.ephem",
+		AckPolicy:      nats.AckExplicitPolicy,
+	})
+	require_NoError(t, err)
+
+	badEphem := goodCfg
+	badEphem.Subjects = []string{"orders.new", "orders.ephem"}
+	_, err = jsStreamUpdate(t, nc, &badEphem)
+	require_Error(t, err, NewJSConsumerDeliverCycleError())
+
+	require_NoError(t, js.DeleteConsumer("ORDERS", ephem.Name))
+
+	nc.Close()
+	s.Shutdown()
+
+	s = RunJetStreamServerOnPort(-1, sd)
+	defer s.Shutdown()
+
+	nc, js = jsClientConnect(t, s)
+	defer nc.Close()
+
+	si, err := js.StreamInfo("ORDERS")
+	require_NoError(t, err)
+	require_Equal(t, len(si.Config.Subjects), 2)
+
+	ci, err := js.ConsumerInfo("ORDERS", "audit")
+	require_NoError(t, err)
+	require_Equal(t, ci.Config.DeliverSubject, "orders.audit")
+
+	require_NoError(t, js.DeleteConsumer("ORDERS", "audit"))
+
+	// With only the pull consumer remaining, widening subjects must succeed.
+	_, err = jsStreamUpdate(t, nc, &badWildcard)
+	require_NoError(t, err)
+
+	// Concurrent stream update and consumer create/update must never leave a cycle.
+	mset, err := s.GlobalAccount().lookupStream("ORDERS")
+	require_NoError(t, err)
+	for i := 0; i < 20; i++ {
+		require_NoError(t, mset.update(&StreamConfig{
+			Name:     "ORDERS",
+			Subjects: []string{"orders.new"},
+			Storage:  FileStorage,
+		}))
+		cname := fmt.Sprintf("race_%d", i)
+		deliver := fmt.Sprintf("orders.race_%d", i)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = mset.update(&StreamConfig{
+				Name:     "ORDERS",
+				Subjects: []string{"orders.*"},
+				Storage:  FileStorage,
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			_, _ = mset.addConsumer(&ConsumerConfig{
+				Durable:        cname,
+				DeliverSubject: deliver,
+				AckPolicy:      AckExplicit,
+			})
+		}()
+		wg.Wait()
+
+		scfg := mset.config()
+		if o := mset.lookupConsumer(cname); o != nil {
+			ocfg := o.config()
+			require_False(t, deliveryFormsCycle(&scfg, ocfg.DeliverSubject))
+			require_NoError(t, o.delete())
+		}
+	}
+}
+
 func TestJetStreamMetaDataFailOnKernelFault(t *testing.T) {
 	s := RunBasicJetStreamServer(t)
 	defer s.Shutdown()

@@ -2796,6 +2796,33 @@ func (mset *stream) updateWithAdvisory(config *StreamConfig, sendAdvisory bool, 
 
 	mset.mu.Lock()
 
+	var conflictingDirect []*consumer
+	if len(cfg.Subjects) > 0 && !slices.Equal(mset.cfg.Subjects, cfg.Subjects) {
+		if !mset.js.isClustered() {
+			for _, c := range mset.consumers {
+				c.mu.RLock()
+				closed, deliver := c.closed, c.cfg.DeliverSubject
+				c.mu.RUnlock()
+				if !closed && deliver != _EMPTY_ && deliveryFormsCycle(cfg, deliver) {
+					mset.mu.Unlock()
+					return NewJSConsumerDeliverCycleError()
+				}
+			}
+		} else {
+			for _, c := range mset.consumers {
+				if !c.direct {
+					continue
+				}
+				c.mu.RLock()
+				closed, deliver := c.closed, c.cfg.DeliverSubject
+				c.mu.RUnlock()
+				if !closed && deliver != _EMPTY_ && deliveryFormsCycle(cfg, deliver) {
+					conflictingDirect = append(conflictingDirect, c)
+				}
+			}
+		}
+	}
+
 	var needsStartingSeqNum map[string]struct{}
 	if mset.active {
 		// Check for mirror promotion.
@@ -3064,6 +3091,10 @@ func (mset *stream) updateWithAdvisory(config *StreamConfig, sendAdvisory bool, 
 	}
 	active := mset.active
 	mset.mu.Unlock()
+
+	for _, c := range conflictingDirect {
+		_ = c.delete()
+	}
 
 	if js != nil {
 		maxBytesDiff := max(cfg.MaxBytes, 0) - max(ocfg.MaxBytes, 0)

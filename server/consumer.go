@@ -1134,6 +1134,10 @@ func (mset *stream) addConsumerWithAssignmentAndMode(config *ConsumerConfig, ona
 		mset.mu.Unlock()
 		return nil, NewJSStreamInvalidError()
 	}
+	if config.DeliverSubject != _EMPTY_ && deliveryFormsCycle(&mset.cfg, config.DeliverSubject) {
+		mset.mu.Unlock()
+		return nil, NewJSConsumerDeliverCycleError()
+	}
 
 	// If this one is durable and already exists, we let that be ok as long as only updating what should be allowed.
 	var cName string
@@ -1320,24 +1324,30 @@ func (mset *stream) addConsumerWithAssignmentAndMode(config *ConsumerConfig, ona
 
 	// Check if we already have this one registered.
 	if eo, ok := mset.consumers[o.name]; ok {
-		mset.mu.Unlock()
 		if !o.isDurable() || !o.isPushMode() {
+			mset.mu.Unlock()
 			_ = o.stop()
 			return nil, NewJSConsumerNameExistError()
 		}
 		// If we are here we have already registered this durable. If it is still active that is an error.
 		if eo.isActive() {
+			mset.mu.Unlock()
 			_ = o.stop()
 			return nil, NewJSConsumerExistingActiveError()
 		}
 		// Since we are here this means we have a potentially new durable so we should update here.
 		// Check that configs are the same.
-		if !configsEqualSansDelivery(o.cfg, eo.cfg) {
+		eo.mu.RLock()
+		equal := configsEqualSansDelivery(o.cfg, eo.cfg)
+		eo.mu.RUnlock()
+		if !equal {
+			mset.mu.Unlock()
 			_ = o.stop()
 			return nil, NewJSConsumerReplacementWithDifferentNameError()
 		}
 		// Once we are here we have a replacement push-based durable.
 		eo.updateDeliverSubject(o.cfg.DeliverSubject)
+		mset.mu.Unlock()
 		// Release the temporary consumer we built; it was never registered.
 		_ = o.stop()
 		return eo, nil
@@ -2663,20 +2673,35 @@ func (acc *Account) checkNewConsumerConfig(cfg, ncfg *ConsumerConfig) error {
 
 // Update the config based on the new config, or error if update not allowed.
 func (o *consumer) updateConfig(cfg *ConsumerConfig) error {
+	o.mu.RLock()
+	mset := o.mset
+	o.mu.RUnlock()
+	if mset == nil {
+		return NewJSConsumerDoesNotExistError()
+	}
+
+	mset.mu.RLock()
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
 	if o.closed || o.mset == nil {
+		mset.mu.RUnlock()
 		return NewJSConsumerDoesNotExistError()
 	}
 
 	if err := o.acc.checkNewConsumerConfig(&o.cfg, cfg); err != nil {
+		mset.mu.RUnlock()
 		return err
+	}
+	if cfg.DeliverSubject != o.cfg.DeliverSubject && cfg.DeliverSubject != _EMPTY_ && deliveryFormsCycle(&mset.cfg, cfg.DeliverSubject) {
+		mset.mu.RUnlock()
+		return NewJSConsumerDeliverCycleError()
 	}
 
 	if o.store != nil {
 		// Update local state always.
 		if err := o.store.UpdateConfig(cfg); err != nil {
+			mset.mu.RUnlock()
 			return err
 		}
 	}
@@ -2685,6 +2710,7 @@ func (o *consumer) updateConfig(cfg *ConsumerConfig) error {
 	if cfg.DeliverSubject != o.cfg.DeliverSubject {
 		o.updateDeliverSubjectLocked(cfg.DeliverSubject)
 	}
+	mset.mu.RUnlock()
 
 	// MaxAckPending
 	if cfg.MaxAckPending != o.cfg.MaxAckPending {

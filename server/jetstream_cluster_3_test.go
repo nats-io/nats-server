@@ -6257,6 +6257,238 @@ func TestJetStreamClusterConsumerLimitsUpdateGatedAtMetaLeader(t *testing.T) {
 	require_NoError(t, err)
 }
 
+func TestJetStreamClusterStreamUpdateConsumerDeliverCycle(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	cfg := &StreamConfig{
+		Name:     "ORDERS",
+		Subjects: []string{"orders.new"},
+		Storage:  FileStorage,
+		Replicas: 3,
+	}
+	_, err := jsStreamCreate(t, nc, cfg)
+	require_NoError(t, err)
+
+	_, err = js.AddConsumer("ORDERS", &nats.ConsumerConfig{
+		Durable:        "audit",
+		DeliverSubject: "orders.audit",
+		AckPolicy:      nats.AckExplicitPolicy,
+	})
+	require_NoError(t, err)
+
+	_, err = js.AddConsumer("ORDERS", &nats.ConsumerConfig{
+		Durable:   "worker",
+		AckPolicy: nats.AckExplicitPolicy,
+	})
+	require_NoError(t, err)
+
+	metaLeaderSubjects := func() []string {
+		t.Helper()
+		var subjects []string
+		checkFor(t, 2*time.Second, 100*time.Millisecond, func() error {
+			ml := c.leader()
+			if ml == nil {
+				return errors.New("no meta leader")
+			}
+			sjs := ml.getJetStream()
+			sjs.mu.RLock()
+			sa := sjs.streamAssignmentOrInflight(globalAccountName, "ORDERS")
+			if sa == nil || sa.Config == nil {
+				sjs.mu.RUnlock()
+				return errors.New("no stream assignment")
+			}
+			subjects = copyStrings(sa.Config.Subjects)
+			sjs.mu.RUnlock()
+			return nil
+		})
+		return subjects
+	}
+
+	require_Equal(t, len(metaLeaderSubjects()), 1)
+
+	badCfg := *cfg
+	badCfg.Subjects = []string{"orders.*"}
+	_, err = jsStreamUpdate(t, nc, &badCfg)
+	require_Error(t, err, NewJSConsumerDeliverCycleError())
+
+	// Rejected update must not be committed to meta leader state.
+	subjects := metaLeaderSubjects()
+	require_Equal(t, len(subjects), 1)
+	require_Equal(t, subjects[0], "orders.new")
+
+	goodCfg := *cfg
+	goodCfg.Subjects = []string{"orders.new", "orders.other"}
+	_, err = jsStreamUpdate(t, nc, &goodCfg)
+	require_NoError(t, err)
+
+	// Unchanged subjects (e.g. description update) remain permitted.
+	descCfg := goodCfg
+	descCfg.Description = "cluster updated"
+	_, err = jsStreamUpdate(t, nc, &descCfg)
+	require_NoError(t, err)
+
+	// Verify consumer survives a server restart.
+	sRestart := c.streamLeader(globalAccountName, "ORDERS")
+	require_NotNil(t, sRestart)
+	sRestart.Shutdown()
+	c.restartServer(sRestart)
+	c.waitOnClusterReady()
+	c.waitOnStreamLeader(globalAccountName, "ORDERS")
+	c.waitOnConsumerLeader(globalAccountName, "ORDERS", "audit")
+
+	ci, err := js.ConsumerInfo("ORDERS", "audit")
+	require_NoError(t, err)
+	require_Equal(t, ci.Config.DeliverSubject, "orders.audit")
+
+	require_NoError(t, js.DeleteConsumer("ORDERS", "audit"))
+
+	// Clustered Direct push consumer on stream leader must be removed when
+	// widened stream subjects would form a cycle with its DeliverSubject.
+	directSub, err := nc.SubscribeSync("orders.direct")
+	require_NoError(t, err)
+	defer directSub.Unsubscribe()
+	require_NoError(t, nc.Flush())
+
+	creq := &CreateConsumerRequest{
+		Stream: "ORDERS",
+		Config: ConsumerConfig{
+			DeliverSubject: "orders.direct",
+			AckPolicy:      AckNone,
+			Direct:         true,
+		},
+	}
+	reqBytes, err := json.Marshal(creq)
+	require_NoError(t, err)
+	m, err := nc.Request(fmt.Sprintf(JSApiConsumerCreateT, "ORDERS"), reqBytes, 2*time.Second)
+	require_NoError(t, err)
+	var cresp JSApiConsumerCreateResponse
+	require_NoError(t, json.Unmarshal(m.Data, &cresp))
+	require_True(t, cresp.Error == nil && cresp.ConsumerInfo != nil)
+	directName := cresp.ConsumerInfo.Name
+
+	sl := c.streamLeader(globalAccountName, "ORDERS")
+	require_NotNil(t, sl)
+	mset, err := sl.GlobalAccount().lookupStream("ORDERS")
+	require_NoError(t, err)
+	require_NotNil(t, mset.lookupConsumer(directName))
+
+	_, err = jsStreamUpdate(t, nc, &badCfg)
+	require_NoError(t, err)
+	subjects = metaLeaderSubjects()
+	require_Equal(t, len(subjects), 1)
+	require_Equal(t, subjects[0], "orders.*")
+	checkFor(t, 2*time.Second, 25*time.Millisecond, func() error {
+		if mset.lookupConsumer(directName) != nil {
+			return errors.New("conflicting direct consumer still present")
+		}
+		return nil
+	})
+
+	// R1 stream hosted on a non-meta-leader peer must still be gated at the meta leader.
+	r1Cfg := &StreamConfig{
+		Name:     "R1ORDERS",
+		Subjects: []string{"r1.new"},
+		Storage:  MemoryStorage,
+		Replicas: 1,
+	}
+	_, err = jsStreamCreate(t, nc, r1Cfg)
+	require_NoError(t, err)
+	c.waitOnStreamLeader(globalAccountName, "R1ORDERS")
+	r1Leader := c.streamLeader(globalAccountName, "R1ORDERS")
+	require_NotNil(t, r1Leader)
+	if r1Leader == c.leader() {
+		checkFor(t, 5*time.Second, 100*time.Millisecond, func() error {
+			ml := c.leader()
+			if ml == nil {
+				return errors.New("no meta leader")
+			}
+			if ml != r1Leader {
+				return nil
+			}
+			_ = ml.getJetStream().getMetaGroup().StepDown()
+			return errors.New("meta leader still hosts R1 stream")
+		})
+	}
+	require_True(t, c.leader() != r1Leader)
+
+	_, err = js.AddConsumer("R1ORDERS", &nats.ConsumerConfig{
+		Durable:        "r1audit",
+		DeliverSubject: "r1.audit",
+		AckPolicy:      nats.AckExplicitPolicy,
+	})
+	require_NoError(t, err)
+
+	r1Bad := *r1Cfg
+	r1Bad.Subjects = []string{"r1.*"}
+	_, err = jsStreamUpdate(t, nc, &r1Bad)
+	require_Error(t, err, NewJSConsumerDeliverCycleError())
+
+	// Inflight stream update widening subjects must block concurrent consumer creation.
+	ml := c.leader()
+	sjs := ml.getJetStream()
+	sjs.mu.Lock()
+	osa := sjs.streamAssignment(globalAccountName, "R1ORDERS")
+	require_NotNil(t, osa)
+	inflightCfg := osa.Config.clone()
+	inflightCfg.Subjects = []string{"r1.new", "r1.inflight"}
+	inflightSA := &streamAssignment{
+		Client:  osa.Client,
+		Created: osa.Created,
+		Sync:    osa.Sync,
+		Group:   osa.Group,
+		Config:  inflightCfg,
+	}
+	sjs.cluster.trackInflightStreamProposal(globalAccountName, inflightSA, false)
+	sjs.mu.Unlock()
+
+	_, err = js.AddConsumer("R1ORDERS", &nats.ConsumerConfig{
+		Durable:        "r1inflight",
+		DeliverSubject: "r1.inflight",
+		AckPolicy:      nats.AckExplicitPolicy,
+	})
+	require_Error(t, err, NewJSConsumerDeliverCycleError())
+
+	// Clear the synthetic inflight proposal and verify concurrent cluster update
+	// vs consumer create never leaves a cycle.
+	sjs.mu.Lock()
+	delete(sjs.cluster.inflightStreams[globalAccountName], "R1ORDERS")
+	sjs.mu.Unlock()
+	require_NoError(t, js.DeleteConsumer("R1ORDERS", "r1audit"))
+
+	for i := 0; i < 5; i++ {
+		_, err = jsStreamUpdate(t, nc, r1Cfg)
+		require_NoError(t, err)
+		cname := fmt.Sprintf("crace_%d", i)
+		deliver := fmt.Sprintf("r1.race_%d", i)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, _ = jsStreamUpdate(t, nc, &r1Bad)
+		}()
+		go func() {
+			defer wg.Done()
+			_, _ = js.AddConsumer("R1ORDERS", &nats.ConsumerConfig{
+				Durable:        cname,
+				DeliverSubject: deliver,
+				AckPolicy:      nats.AckExplicitPolicy,
+			})
+		}()
+		wg.Wait()
+
+		si, err := js.StreamInfo("R1ORDERS")
+		require_NoError(t, err)
+		if ci, err := js.ConsumerInfo("R1ORDERS", cname); err == nil {
+			require_False(t, deliveryFormsCycle(&StreamConfig{Subjects: si.Config.Subjects}, ci.Config.DeliverSubject))
+			require_NoError(t, js.DeleteConsumer("R1ORDERS", cname))
+		}
+	}
+}
+
 // Discovered that we are not properly setting certain default filestore blkSizes.
 func TestJetStreamClusterCheckFileStoreBlkSizes(t *testing.T) {
 	c := createJetStreamClusterExplicit(t, "R3S", 3)
