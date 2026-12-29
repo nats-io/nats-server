@@ -203,6 +203,77 @@ func redactBearerJWT(userJWT string) string {
 	return userJWT
 }
 
+// connzPage returns the clients at this offset when ordered by connection ID, without
+// going through all of them, and the total number of connections.
+func (s *Server) connzPage(offset, limit int) (map[uint64]*client, int) {
+	// Only copy the IDs under the lock. Every pointer we'd copy costs extra while the
+	// garbage collector runs, which adds up to long stalls with many connections.
+	s.mu.RLock()
+	ids := make([]uint64, 0, len(s.clients)+len(s.leafs))
+	for id := range s.clients {
+		ids = append(ids, id)
+	}
+	for id := range s.leafs {
+		ids = append(ids, id)
+	}
+	s.mu.RUnlock()
+
+	total := len(ids)
+	offset = min(offset, total)
+	moveLowestToFront(ids, offset)
+	ids = ids[offset:]
+
+	next := ids[:min(limit, len(ids))]
+	page := make(map[uint64]*client, len(next))
+	for len(page) < limit && len(next) > 0 {
+		moveLowestToFront(ids, len(next))
+		slices.Sort(next)
+		s.mu.RLock()
+		total = len(s.clients) + len(s.leafs)
+		for _, id := range next {
+			c := s.clients[id]
+			if c == nil {
+				c = s.leafs[id]
+			}
+			// If closed since, the next one takes its place.
+			if c != nil && len(page) < limit {
+				page[id] = c
+			}
+		}
+		s.mu.RUnlock()
+		ids = ids[len(next):]
+		next = ids[:min(2*len(next), len(ids))]
+	}
+	return page, total
+}
+
+// moveLowestToFront reorders the IDs such that the n lowest come first, in any order.
+// This is a quickselect, since sorting all IDs for every page is a lot slower.
+func moveLowestToFront(ids []uint64, n int) {
+	for lo, hi := 0, len(ids)-1; lo < hi; {
+		pivot, i, j := ids[lo+(hi-lo)/2], lo, hi
+		for i <= j {
+			for ids[i] < pivot {
+				i++
+			}
+			for ids[j] > pivot {
+				j--
+			}
+			if i <= j {
+				ids[i], ids[j] = ids[j], ids[i]
+				i, j = i+1, j-1
+			}
+		}
+		if n <= j {
+			hi = j
+		} else if n >= i {
+			lo = i
+		} else {
+			return
+		}
+	}
+}
+
 // Connz returns a Connz struct containing information about connections.
 func (s *Server) Connz(opts *ConnzOptions) (*Connz, error) {
 	var (
@@ -300,6 +371,15 @@ func (s *Server) Connz(opts *ConnzOptions) (*Connz, error) {
 			}
 		}
 		a.mu.RUnlock()
+	}
+
+	// Without filters the order by connection ID is all that's needed to know which
+	// connections are on the requested page, so don't generate entries for any others.
+	onlyPage := state == ConnOpen && (sortOpt == ByCid || sortOpt == ByStart) &&
+		cid == 0 && acc == _EMPTY_ && user == _EMPTY_ && mqttCID == _EMPTY_
+	var pageTotal int
+	if onlyPage {
+		clist, pageTotal = s.connzPage(c.Offset, c.Limit)
 	}
 
 	// Snapshot server connection state.
@@ -448,7 +528,7 @@ func (s *Server) Connz(opts *ConnzOptions) (*Connz, error) {
 
 	// Just return with empty array if nothing here.
 	if len(openClients) == 0 && len(closedClients) == 0 {
-		c.Total = 0
+		c.Total = pageTotal
 		c.Conns = ConnInfos{}
 		return c, nil
 	}
@@ -578,6 +658,9 @@ func (s *Server) Connz(opts *ConnzOptions) (*Connz, error) {
 	maxIndex := totalClients
 	minoff := min(max(c.Offset, 0), maxIndex)
 	maxoff := minoff + min(c.Limit, maxIndex-minoff)
+	if onlyPage {
+		c.Total, minoff, maxoff = pageTotal, 0, maxIndex
+	}
 
 	// Now pare down to the requested size.
 	// TODO(dlc) - for very large number of connections we
