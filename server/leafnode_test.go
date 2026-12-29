@@ -13061,6 +13061,167 @@ func TestLeafNodeIsolatedLeafSubjectPropagationHubSubscription(t *testing.T) {
 	require_Error(t, err, nats.ErrTimeout)
 }
 
+func TestLeafNodeIsolatedRingOfClusters(t *testing.T) {
+	// Three clusters of three servers, linked by leafnodes into a closed ring (C2 -> C1, C3 -> C2, C1 -> C3)
+	// with isolate_leafnode_interest. Checks that core NATS messages do not loop round the ring,
+	// and that request/reply works between neighbouring clusters.
+	tmpl := `
+		port: -1
+		server_name: "%s"
+		accounts {
+			A { users: [{user: A, password: pwd}] }
+		}
+		cluster {
+			name: %s
+			listen: 127.0.0.1:%d
+			routes = [%s]
+		}
+		leafnodes {
+			port: %d
+			isolate_leafnode_interest: true
+			remotes: [{ url: "nats://A:pwd@127.0.0.1:%d", local: "A" }]
+		}
+	`
+
+	// The ring is closed with C1 dialing C3, so ports must be known before any server starts.
+	// Listeners are kept open until all ports are known, so that no port is returned twice.
+	getEphemeralPorts := func(n int) []int {
+		t.Helper()
+		ports := make([]int, 0, n)
+		for range n {
+			l, err := net.Listen("tcp", "127.0.0.1:0")
+			require_NoError(t, err)
+			defer l.Close()
+			ports = append(ports, l.Addr().(*net.TCPAddr).Port)
+		}
+		return ports
+	}
+	// One block for the 3*3 route ports and one for the 3*3 leafnode ports, server i of cluster c at 3*c+i.
+	ports := getEphemeralPorts(2 * 3 * 3)
+	routePorts, leafnodePorts := ports[:3*3], ports[3*3:]
+	var routes [3]string
+	for c := range 3 {
+		var urls []string
+		for i := range 3 {
+			urls = append(urls, fmt.Sprintf("nats://127.0.0.1:%d", routePorts[3*c+i]))
+		}
+		routes[c] = strings.Join(urls, ", ")
+	}
+
+	// Three clusters in a ring: C2 dials C1, C3 dials C2 and C1 dials C3.
+	// Each server dials the server with the same index in the other cluster.
+	var servers [3][3]*Server
+	for c := range 3 {
+		for i := range 3 {
+			name, cluster := fmt.Sprintf("C%d-S%d", c+1, i+1), fmt.Sprintf("C%d", c+1)
+			conf := createConfFile(t, []byte(fmt.Sprintf(tmpl, name, cluster, routePorts[3*c+i], routes[c], leafnodePorts[3*c+i], leafnodePorts[3*((c+2)%3)+i])))
+			servers[c][i], _ = RunServerWithConfig(conf)
+			defer servers[c][i].Shutdown()
+		}
+		checkClusterFormed(t, servers[c][:]...)
+	}
+	for c := range 3 {
+		for i := range 3 {
+			checkLeafNodeConnectedCount(t, servers[c][i], 2)
+		}
+	}
+
+	// A request reaches every responder once, and each of them replies once.
+	checkRequestReply := func(t *testing.T, requester *Server, responders ...*Server) {
+		t.Helper()
+		const subj = "ring.svc"
+		var requests []*atomic.Int32
+		for _, s := range responders {
+			nc := natsConnect(t, s.ClientURL(), nats.UserInfo("A", "pwd"))
+			defer nc.Close()
+			received := &atomic.Int32{}
+			requests = append(requests, received)
+			name := []byte(s.Name())
+			_, err := nc.Subscribe(subj, func(m *nats.Msg) {
+				if string(m.Data) == "request" {
+					received.Add(1)
+				}
+				m.Respond(name)
+			})
+			require_NoError(t, err)
+			require_NoError(t, nc.Flush())
+		}
+		nc := natsConnect(t, requester.ClientURL(), nats.UserInfo("A", "pwd"))
+		defer nc.Close()
+		ready, err := nc.SubscribeSync("ring.ready")
+		require_NoError(t, err)
+		replies, err := nc.SubscribeSync("ring.reply")
+		require_NoError(t, err)
+
+		// A probe answered by every responder proves that all subscriptions are ready.
+		answered := make(map[string]struct{})
+		checkFor(t, 5*time.Second, 100*time.Millisecond, func() error {
+			require_NoError(t, nc.PublishRequest(subj, "ring.ready", []byte("probe")))
+			for deadline := time.Now().Add(50 * time.Millisecond); ; {
+				msg, err := ready.NextMsg(time.Until(deadline))
+				if err != nil {
+					break
+				}
+				answered[string(msg.Data)] = struct{}{}
+			}
+			if len(answered) != len(responders) {
+				return fmt.Errorf("expected %d responders, got %d", len(responders), len(answered))
+			}
+			return nil
+		})
+
+		require_NoError(t, nc.PublishRequest(subj, "ring.reply", []byte("request")))
+		require_NoError(t, nc.Flush())
+		got := make(map[string]struct{})
+		for range responders {
+			msg := natsNexMsg(t, replies, time.Second)
+			got[string(msg.Data)] = struct{}{}
+		}
+		_, err = replies.NextMsg(250 * time.Millisecond)
+		require_Error(t, err, nats.ErrTimeout)
+		require_Len(t, len(got), len(responders))
+		for i := range responders {
+			require_Equal(t, requests[i].Load(), 1)
+		}
+	}
+
+	// The requester is in C2, which is the spoke of C1 and the hub of C3, with a responder in every cluster,
+	// so a request that loops round the ring would reach a responder more than once. The responders are
+	// first on the other ends of the requester's leafnode connections, then on other servers, across a route.
+	t.Run("direct", func(t *testing.T) {
+		checkRequestReply(t, servers[1][0], servers[0][0], servers[1][0], servers[2][0])
+	})
+	t.Run("across-route", func(t *testing.T) {
+		checkRequestReply(t, servers[1][0], servers[0][1], servers[1][1], servers[2][1])
+	})
+	// Checks that there are no loops with a responder on every server of every cluster.
+	t.Run("every-server", func(t *testing.T) {
+		var responders []*Server
+		for c := range 3 {
+			responders = append(responders, servers[c][:]...)
+		}
+		checkRequestReply(t, servers[1][0], responders...)
+	})
+
+	// Checks that a $SYS.REQ request does not loop round the ring. Every server answers
+	// $SYS.REQ.USER.INFO in every account, so without a loop each of the 3*3 servers replies
+	// at most once. With a loop, the servers keep replying.
+	t.Run("sys-request", func(t *testing.T) {
+		nc := natsConnect(t, servers[0][0].ClientURL(), nats.UserInfo("A", "pwd"))
+		defer nc.Close()
+		replies, err := nc.SubscribeSync("ring.sys.reply")
+		require_NoError(t, err)
+		require_NoError(t, nc.PublishRequest("$SYS.REQ.USER.INFO", "ring.sys.reply", nil))
+		require_NoError(t, nc.Flush())
+
+		time.Sleep(500 * time.Millisecond)
+		n, _, err := replies.Pending()
+		require_NoError(t, err)
+		// No lower bound, in case the endpoint changes in the future and no server replies.
+		require_True(t, n <= 3*3)
+	})
+}
+
 func TestLeafNodeDaisyChainWithAccountImportExport(t *testing.T) {
 	hubConf := createConfFile(t, []byte(`
 		server_name: hub
