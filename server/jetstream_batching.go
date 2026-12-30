@@ -579,6 +579,45 @@ func (batch *batchApply) rejectBatchState(mset *stream) {
 	batch.clearBatchState()
 }
 
+// subjectCollidesWithInflight reports whether seqSubj matches any concrete
+// inflight subject in m. Because inflight map keys are always concrete publish
+// subjects, a literal seqSubj only needs a direct map lookup.
+func subjectCollidesWithInflight(seqSubj string, isLiteral bool, m map[string]*inflightSubjectRunningTotal) bool {
+	if len(m) == 0 {
+		return false
+	}
+	if _, ok := m[seqSubj]; ok {
+		return true
+	}
+	if isLiteral {
+		return false
+	}
+	for inflightSubj := range m {
+		if SubjectsCollide(seqSubj, inflightSubj) {
+			return true
+		}
+	}
+	return false
+}
+
+// subjectCollidesWithSet reports whether seqSubj matches or overlaps any
+// subject pattern in m. Keys in m may contain wildcards, so even a literal
+// seqSubj must check against wildcard entries in m.
+func subjectCollidesWithSet(seqSubj string, isLiteral bool, m map[string]struct{}) bool {
+	if len(m) == 0 {
+		return false
+	}
+	if _, ok := m[seqSubj]; ok {
+		return true
+	}
+	for existing := range m {
+		if (!isLiteral || !subjectIsLiteral(existing)) && SubjectsCollide(seqSubj, existing) {
+			return true
+		}
+	}
+	return false
+}
+
 // checkMsgHeadersPreClusteredProposal checks the message for expected/consistency headers.
 // mset.mu lock must NOT be held or used.
 // mset.clMu lock must be held.
@@ -810,24 +849,25 @@ func checkMsgHeadersPreClusteredProposal(
 			if optSubj := getExpectedLastSeqPerSubjectForSubject(hdr); optSubj != _EMPTY_ {
 				seqSubj = copyString(optSubj)
 			}
+			isLiteral := subjectIsLiteral(seqSubj)
 
 			// The subject is already written to in this batch, we can't allow
 			// expected checks since they would be incorrect.
-			if _, ok := diff.inflight[seqSubj]; ok {
+			if subjectCollidesWithInflight(seqSubj, isLiteral, diff.inflight) {
 				err := errors.New("last sequence by subject mismatch")
 				return hdr, msg, 0, NewJSStreamWrongLastSequenceConstantError(), err
 			}
 
 			// If the subject is already in process, block as otherwise we could have
 			// multiple messages inflight with the same subject.
-			if _, found := mset.expectedPerSubjectInProcess[seqSubj]; found {
+			if subjectCollidesWithSet(seqSubj, isLiteral, mset.expectedPerSubjectInProcess) {
 				err := errors.New("last sequence by subject mismatch")
 				return hdr, msg, 0, NewJSStreamWrongLastSequenceConstantError(), err
 			}
 
 			// If the subject is already in process but without expected headers, block as we would have
 			// multiple messages inflight with the same subject.
-			if _, ok := mset.inflight[seqSubj]; ok {
+			if subjectCollidesWithInflight(seqSubj, isLiteral, mset.inflight) {
 				err := errors.New("last sequence by subject mismatch")
 				return hdr, msg, 0, NewJSStreamWrongLastSequenceConstantError(), err
 			}

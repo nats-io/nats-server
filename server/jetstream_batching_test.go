@@ -6366,3 +6366,327 @@ func TestJetStreamAtomicBatchPublishTraceOnly(t *testing.T) {
 		})
 	}
 }
+
+func TestJetStreamBatchCheckMsgHeadersPreClusteredProposalWildcardExpectedPerSubject(t *testing.T) {
+	type batchItem struct {
+		subject string
+		header  nats.Header
+		err     error
+	}
+
+	tests := []struct {
+		title string
+		init  func(mset *stream)
+		batch []batchItem
+	}{
+		{
+			title: "diff-inflight-matches-pwc",
+			batch: []batchItem{
+				{subject: "events.order1.created"},
+				{
+					subject: "events.order1.paid",
+					header: nats.Header{
+						JSExpectedLastSubjSeqSubj: {"events.order1.*"},
+						JSExpectedLastSubjSeq:     {"0"},
+					},
+					err: errors.New("last sequence by subject mismatch"),
+				},
+			},
+		},
+		{
+			title: "diff-inflight-matches-fwc",
+			batch: []batchItem{
+				{subject: "events.order1.created"},
+				{
+					subject: "events.order2.paid",
+					header: nats.Header{
+						JSExpectedLastSubjSeqSubj: {"events.>"},
+						JSExpectedLastSubjSeq:     {"0"},
+					},
+					err: errors.New("last sequence by subject mismatch"),
+				},
+			},
+		},
+		{
+			title: "diff-inflight-non-overlapping-wildcard-allowed",
+			batch: []batchItem{
+				{subject: "events.order2.created"},
+				{
+					subject: "events.order1.paid",
+					header: nats.Header{
+						JSExpectedLastSubjSeqSubj: {"events.order1.*"},
+						JSExpectedLastSubjSeq:     {"0"},
+					},
+				},
+			},
+		},
+		{
+			title: "mset-inflight-matches-wildcard",
+			init: func(mset *stream) {
+				mset.inflight = map[string]*inflightSubjectRunningTotal{
+					"events.order1.created": {bytes: 33, ops: 1},
+				}
+			},
+			batch: []batchItem{
+				{
+					subject: "events.order1.paid",
+					header: nats.Header{
+						JSExpectedLastSubjSeqSubj: {"events.order1.*"},
+						JSExpectedLastSubjSeq:     {"0"},
+					},
+					err: errors.New("last sequence by subject mismatch"),
+				},
+				{
+					subject: "events.order2.paid",
+					header: nats.Header{
+						JSExpectedLastSubjSeqSubj: {"events.>"},
+						JSExpectedLastSubjSeq:     {"0"},
+					},
+					err: errors.New("last sequence by subject mismatch"),
+				},
+				{
+					subject: "events.order2.created",
+					header: nats.Header{
+						JSExpectedLastSubjSeqSubj: {"events.order2.*"},
+						JSExpectedLastSubjSeq:     {"0"},
+					},
+				},
+			},
+		},
+		{
+			title: "in-process-wildcard-blocks-literal-and-overlapping-wildcard",
+			init: func(mset *stream) {
+				mset.expectedPerSubjectInProcess = map[string]struct{}{
+					"events.order1.*": {},
+				}
+			},
+			batch: []batchItem{
+				{
+					subject: "events.order1.paid",
+					header: nats.Header{
+						JSExpectedLastSubjSeq: {"0"},
+					},
+					err: errors.New("last sequence by subject mismatch"),
+				},
+				{
+					subject: "events.order2.paid",
+					header: nats.Header{
+						JSExpectedLastSubjSeqSubj: {"events.>"},
+						JSExpectedLastSubjSeq:     {"0"},
+					},
+					err: errors.New("last sequence by subject mismatch"),
+				},
+				{
+					subject: "events.order2.paid",
+					header: nats.Header{
+						JSExpectedLastSubjSeqSubj: {"events.*.created"},
+						JSExpectedLastSubjSeq:     {"0"},
+					},
+					err: errors.New("last sequence by subject mismatch"),
+				},
+				{
+					subject: "events.order2.paid",
+					header: nats.Header{
+						JSExpectedLastSubjSeqSubj: {"events.order2.*"},
+						JSExpectedLastSubjSeq:     {"0"},
+					},
+				},
+			},
+		},
+		{
+			title: "in-process-literal-blocks-matching-wildcard",
+			init: func(mset *stream) {
+				mset.expectedPerSubjectInProcess = map[string]struct{}{
+					"events.order1.created": {},
+				}
+			},
+			batch: []batchItem{
+				{
+					subject: "events.order1.paid",
+					header: nats.Header{
+						JSExpectedLastSubjSeqSubj: {"events.order1.*"},
+						JSExpectedLastSubjSeq:     {"0"},
+					},
+					err: errors.New("last sequence by subject mismatch"),
+				},
+				{
+					subject: "events.order2.paid",
+					header: nats.Header{
+						JSExpectedLastSubjSeqSubj: {"events.>"},
+						JSExpectedLastSubjSeq:     {"0"},
+					},
+					err: errors.New("last sequence by subject mismatch"),
+				},
+				{
+					subject: "events.order2.paid",
+					header: nats.Header{
+						JSExpectedLastSubjSeqSubj: {"events.order2.*"},
+						JSExpectedLastSubjSeq:     {"0"},
+					},
+				},
+			},
+		},
+		{
+			title: "duplicate-unwritten-wildcard-check-in-batch",
+			batch: []batchItem{
+				{
+					subject: "audit.1",
+					header: nats.Header{
+						JSExpectedLastSubjSeqSubj: {"events.order1.*"},
+						JSExpectedLastSubjSeq:     {"0"},
+					},
+				},
+				{
+					subject: "audit.2",
+					header: nats.Header{
+						JSExpectedLastSubjSeqSubj: {"events.order1.*"},
+						JSExpectedLastSubjSeq:     {"0"},
+					},
+				},
+				{
+					subject: "audit.3",
+					header: nats.Header{
+						JSExpectedLastSubjSeqSubj: {"events.order1.*"},
+						JSExpectedLastSubjSeq:     {"1"},
+					},
+					err: errors.New("last sequence by subject mismatch: 1 vs 0"),
+				},
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.title, func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+
+			nc := clientConnectToServer(t, s)
+			defer nc.Close()
+
+			_, err := jsStreamCreate(t, nc, &StreamConfig{
+				Name:               "DCB",
+				Storage:            MemoryStorage,
+				AllowAtomicPublish: true,
+				Subjects:           []string{"events.>", "audit.>"},
+			})
+			require_NoError(t, err)
+
+			mset, err := s.globalAccount().lookupStream("DCB")
+			require_NoError(t, err)
+
+			if test.init != nil {
+				test.init(mset)
+			}
+
+			diff := &batchStagedDiff{}
+			mset.clMu.Lock()
+			defer mset.clMu.Unlock()
+			for _, m := range test.batch {
+				var hdr []byte
+				for key, values := range m.header {
+					for _, value := range values {
+						hdr = genHeader(hdr, key, value)
+					}
+				}
+				_, _, _, _, err = checkMsgHeadersPreClusteredProposal(
+					diff, mset, m.subject, m.subject, hdr, nil, false, "DCB", nil, _EMPTY_, 1,
+					false, false, false, false, false, DiscardOld, false, -1, -1, -1, -1,
+				)
+				if m.err != nil {
+					require_Error(t, err, m.err)
+				} else {
+					require_NoError(t, err)
+				}
+				mset.clseq++
+			}
+		})
+	}
+}
+
+func TestJetStreamAtomicBatchWildcardExpectedLastSubjSeq(t *testing.T) {
+	test := func(t *testing.T, replicas int) {
+		c := createJetStreamClusterExplicit(t, "R3S", 3)
+		defer c.shutdown()
+
+		nc := clientConnectToServer(t, c.randomServer())
+		defer nc.Close()
+
+		_, err := jsStreamCreate(t, nc, &StreamConfig{
+			Name:               "DCB",
+			Subjects:           []string{"events.>"},
+			Storage:            FileStorage,
+			Replicas:           replicas,
+			AllowAtomicPublish: true,
+		})
+		require_NoError(t, err)
+
+		sendBatch := func(batchId, subj1, subj2, expSubj string, expSeq uint64) JSPubAckResponse {
+			t.Helper()
+			m1 := nats.NewMsg(subj1)
+			m1.Data = []byte("msg1")
+			m1.Header.Set(JSBatchId, batchId)
+			m1.Header.Set(JSBatchSeq, "1")
+			require_NoError(t, nc.PublishMsg(m1))
+
+			m2 := nats.NewMsg(subj2)
+			m2.Data = []byte("msg2")
+			m2.Header.Set(JSBatchId, batchId)
+			m2.Header.Set(JSBatchSeq, "2")
+			m2.Header.Set(JSBatchCommit, "1")
+			m2.Header.Set(JSExpectedLastSubjSeqSubj, expSubj)
+			m2.Header.Set(JSExpectedLastSubjSeq, strconv.FormatUint(expSeq, 10))
+
+			rmsg, err := nc.RequestMsg(m2, 2*time.Second)
+			require_NoError(t, err)
+			var pubAck JSPubAckResponse
+			require_NoError(t, json.Unmarshal(rmsg.Data, &pubAck))
+			return pubAck
+		}
+
+		// 1. Exact-subject control: rejected with 10164.
+		ack := sendBatch("ctrl-1", "events.ctrl.a", "events.ctrl.a", "events.ctrl.a", 0)
+		require_NotNil(t, ack.Error)
+		require_Error(t, ack.Error, NewJSStreamWrongLastSequenceConstantError())
+
+		// 2. Partial wildcard matching message 1: must be rejected with 10164.
+		ack = sendBatch("occ-pwc", "events.order1.created", "events.order1.paid", "events.order1.*", 0)
+		require_NotNil(t, ack.Error)
+		require_Error(t, ack.Error, NewJSStreamWrongLastSequenceConstantError())
+
+		// 3. Full wildcard matching message 1: must be rejected with 10164.
+		ack = sendBatch("occ-fwc", "events.order1.created", "events.order2.paid", "events.>", 0)
+		require_NotNil(t, ack.Error)
+		require_Error(t, ack.Error, NewJSStreamWrongLastSequenceConstantError())
+
+		// Confirm zero messages were committed by the rejected batches.
+		sl := c.streamLeader(globalAccountName, "DCB")
+		require_NotNil(t, sl)
+		mset, err := sl.globalAccount().lookupStream("DCB")
+		require_NoError(t, err)
+		require_Equal(t, mset.state().Msgs, 0)
+
+		// 4. Non-overlapping wildcard check in batch: must commit both messages.
+		ack = sendBatch("occ-ok", "events.order2.created", "events.order1.paid", "events.order1.*", 0)
+		require_True(t, ack.Error == nil)
+		require_Equal(t, ack.BatchSize, 2)
+		require_Equal(t, ack.Sequence, 2)
+
+		// 5. Post-commit sequential wildcard check: rejected with 10071 (last seq 2).
+		m3 := nats.NewMsg("events.order1.refunded")
+		m3.Data = []byte("msg3")
+		m3.Header.Set(JSExpectedLastSubjSeqSubj, "events.order1.*")
+		m3.Header.Set(JSExpectedLastSubjSeq, "0")
+		rmsg, err := nc.RequestMsg(m3, 2*time.Second)
+		require_NoError(t, err)
+		var pubAck JSPubAckResponse
+		require_NoError(t, json.Unmarshal(rmsg.Data, &pubAck))
+		require_NotNil(t, pubAck.Error)
+		require_Error(t, pubAck.Error, NewJSStreamWrongLastSequenceError(2))
+	}
+
+	for _, replicas := range []int{1, 3} {
+		t.Run(fmt.Sprintf("R%d", replicas), func(t *testing.T) {
+			test(t, replicas)
+		})
+	}
+}
