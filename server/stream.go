@@ -6560,14 +6560,14 @@ func (mset *stream) getDirectRequest(req *JSApiMsgGetRequest, reply string) {
 			return
 		}
 
-		ts := time.Unix(0, sm.ts).UTC()
+		if isBatchRequest && np > 0 {
+			// Decrement num pending. This is an optimization, and we do not continue to look it up for these operations.
+			np--
+		}
 		var hdr []byte
 		if !req.NoHeaders {
+			ts := time.Unix(0, sm.ts).UTC()
 			if isBatchRequest {
-				// Decrement num pending. This is an optimization, and we do not continue to look it up for these operations.
-				if np > 0 {
-					np--
-				}
 				hdr = genDirectGetHeader(sm.hdr, dgb, name, sm.subj, sm.seq, ts.Format(time.RFC3339Nano), np, lseq)
 			} else {
 				hdr = genDirectGetHeader(sm.hdr, dg, name, sm.subj, sm.seq, ts.Format(time.RFC3339Nano))

@@ -24156,6 +24156,65 @@ func TestJetStreamGetNoHeaders(t *testing.T) {
 		require_Equal(t, headers.Get("Nats-Sequence"), _EMPTY_)
 		require_Equal(t, headers.Get("Nats-Time-Stamp"), _EMPTY_)
 	})
+
+	t.Run("DirectGetBatch", func(t *testing.T) {
+		_, err := js.AddStream(&nats.StreamConfig{
+			Name:        "TEST_BATCH",
+			Subjects:    []string{"bar"},
+			Storage:     nats.FileStorage,
+			AllowDirect: true,
+		})
+		require_NoError(t, err)
+
+		batchMsg := &nats.Msg{
+			Subject: "bar",
+			Header: nats.Header{
+				"test": []string{"something"},
+			},
+			Data: msg.Data,
+		}
+		for i := 0; i < 3; i++ {
+			_, err = js.PublishMsg(batchMsg)
+			require_NoError(t, err)
+		}
+
+		checkBatch := func(req string, expectedMsgs int, expectedPending, expectedLastSeq string) {
+			t.Helper()
+			inbox := nats.NewInbox()
+			sub, err := nc.SubscribeSync(inbox)
+			require_NoError(t, err)
+			defer sub.Unsubscribe()
+
+			require_NoError(t, nc.PublishRequest(fmt.Sprintf(JSDirectMsgGetT, "TEST_BATCH"), inbox, []byte(req)))
+
+			for i := 0; i < expectedMsgs; i++ {
+				m, err := sub.NextMsg(time.Second)
+				require_NoError(t, err)
+				require_True(t, bytes.Equal(m.Data, batchMsg.Data))
+				require_Equal(t, m.Header.Get("test"), _EMPTY_)
+				require_Equal(t, m.Header.Get(JSStream), _EMPTY_)
+				require_Equal(t, m.Header.Get(JSSequence), _EMPTY_)
+				require_Equal(t, m.Header.Get(JSTimeStamp), _EMPTY_)
+				require_Equal(t, m.Header.Get(JSNumPending), _EMPTY_)
+				require_Equal(t, m.Header.Get(JSLastSequence), _EMPTY_)
+			}
+
+			eob, err := sub.NextMsg(time.Second)
+			require_NoError(t, err)
+			require_Equal(t, len(eob.Data), 0)
+			require_Equal(t, eob.Header.Get("Status"), "204")
+			require_Equal(t, eob.Header.Get("Description"), "EOB")
+			require_Equal(t, eob.Header.Get(JSNumPending), expectedPending)
+			require_Equal(t, eob.Header.Get(JSLastSequence), expectedLastSeq)
+		}
+
+		// Full batch of 3 messages leaves 0 pending.
+		checkBatch(`{"seq":1,"batch":3,"no_hdr":true}`, 3, "0", "3")
+		// Partial batch by count leaves 1 pending.
+		checkBatch(`{"seq":1,"batch":2,"no_hdr":true}`, 2, "1", "2")
+		// Partial batch by max_bytes leaves 2 pending.
+		checkBatch(`{"seq":1,"batch":3,"max_bytes":1,"no_hdr":true}`, 1, "2", "1")
+	})
 }
 
 func TestJetStreamKVNoSubjectDeleteMarkerOnPurgeMarker(t *testing.T) {
