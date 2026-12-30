@@ -10735,6 +10735,55 @@ func TestJetStreamConsumerPullMaxBytes(t *testing.T) {
 	checkSubsPending(t, sub, 0)
 }
 
+// https://github.com/nats-io/nats-server/issues/9137
+func TestJetStreamConsumerPullLastPerSubjectMaxBytes(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnectNewAPI(t, s)
+	defer nc.Close()
+
+	ctx := context.Background()
+	_, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
+		Name:     "TEST",
+		Subjects: []string{"s.*"},
+	})
+	require_NoError(t, err)
+
+	for i := 0; i < 20; i++ {
+		_, err = js.Publish(ctx, fmt.Sprintf("s.%02d", i), bytes.Repeat([]byte("x"), 100))
+		require_NoError(t, err)
+	}
+
+	consumer, err := js.CreateOrUpdateConsumer(ctx, "TEST", jetstream.ConsumerConfig{
+		Name:          "w",
+		AckPolicy:     jetstream.AckExplicitPolicy,
+		DeliverPolicy: jetstream.DeliverLastPerSubjectPolicy,
+		FilterSubject: "s.*",
+	})
+	require_NoError(t, err)
+
+	seen := make(map[string]bool)
+	for round := 0; round < 10; round++ {
+		batch, err := consumer.FetchBytes(1000, jetstream.FetchMaxWait(time.Second))
+		require_NoError(t, err)
+		n := 0
+		for msg := range batch.Messages() {
+			seen[msg.Subject()] = true
+			require_NoError(t, msg.Ack())
+			n++
+		}
+		require_NoError(t, batch.Error())
+		if n == 0 {
+			break
+		}
+	}
+
+	for i := 0; i < 20; i++ {
+		require_True(t, seen[fmt.Sprintf("s.%02d", i)])
+	}
+}
+
 // https://github.com/nats-io/nats-server/issues/6824
 func TestJetStreamConsumerDeliverAllOverlappingFilterSubjects(t *testing.T) {
 	s := RunBasicJetStreamServer(t)

@@ -5594,13 +5594,14 @@ func (o *consumer) loopAndGatherMsgs(qch chan struct{}) {
 	// Deliver all the msgs we have now, once done or on a condition, we wait for new ones.
 	for {
 		var (
-			pmsg     *jsPubMsg
-			dc       uint64
-			dsubj    string
-			ackReply string
-			delay    time.Duration
-			sz       int
-			wrn, wrb int
+			pmsg         *jsPubMsg
+			dc           uint64
+			dsubj        string
+			ackReply     string
+			delay        time.Duration
+			sz           int
+			wrn, wrb     int
+			fromSkipList bool
 		)
 
 		o.mu.Lock()
@@ -5631,6 +5632,10 @@ func (o *consumer) loopAndGatherMsgs(qch chan struct{}) {
 			goto waitForMsgs
 		}
 
+		// Remember whether the next message comes from the deliver-last-per-subject
+		// skip list. If a pull request cannot accept it because of MaxBytes, the
+		// sequence must be restored so a later request can try it again.
+		fromSkipList = o.hasSkipListPending()
 		// Grab our next msg.
 		pmsg, dc, err = o.getNextMsg()
 
@@ -5697,8 +5702,15 @@ func (o *consumer) loopAndGatherMsgs(qch chan struct{}) {
 			// we fail to deliver we can end up here from rdq but we do not
 			// want to decrement o.sseq if that is the case.
 			if dc == 1 && pmsg.seq == o.sseq-1 {
+				resume := o.sseq
 				o.sseq--
 				o.npc++
+				if fromSkipList {
+					if o.lss == nil {
+						o.lss = &lastSeqSkipList{resume: resume}
+					}
+					o.lss.seqs = append([]uint64{pmsg.seq}, o.lss.seqs...)
+				}
 			} else if !o.onRedeliverQueue(pmsg.seq) {
 				// We are not on the rdq so decrement the delivery count
 				// and add it back.
