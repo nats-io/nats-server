@@ -15958,3 +15958,46 @@ func TestLeafNodeReceiveAllowedDoesNotAliasReadBuffer(t *testing.T) {
 		checkCacheHealthy(t, "deny", deny)
 	})
 }
+
+func TestLeafNodeCreateTraceLabelAccountClaimsRace(t *testing.T) {
+	s := RunServer(DefaultOptions())
+	defer s.Shutdown()
+
+	acc, err := s.RegisterAccount("A")
+	require_NoError(t, err)
+
+	remote := &leafNodeCfg{RemoteLeafOpts: &RemoteLeafOpts{LocalAccount: acc.Name}}
+	rURL := &url.URL{Scheme: "nats-leaf", Host: "127.0.0.1:7422"}
+
+	const iterations = 100
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < iterations; i++ {
+			c1, c2 := net.Pipe()
+			_ = c2.Close()
+			if c := s.createLeafNode(c1, rURL, remote, nil); c != nil {
+				c.closeConnection(ClientClosed)
+			} else {
+				_ = c1.Close()
+			}
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < iterations; i++ {
+			claims := jwt.NewAccountClaims(acc.Name)
+			claims.Name = fmt.Sprintf("tag-%d", i)
+			s.UpdateAccountClaims(acc, claims)
+		}
+	}()
+
+	close(start)
+	wg.Wait()
+}
