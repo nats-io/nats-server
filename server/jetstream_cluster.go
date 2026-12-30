@@ -6355,6 +6355,7 @@ func (js *jetStream) applyStreamMsgOp(mset *stream, op entryOp, mbuf []byte, isR
 		if subj, found := mset.expectedPerSubjectSequence[lseq]; found {
 			delete(mset.expectedPerSubjectSequence, lseq)
 			delete(mset.expectedPerSubjectInProcess, subj)
+			delete(mset.expectedPerSubjectWildcards, subj)
 		}
 		mset.clMu.Unlock()
 	}
@@ -6438,6 +6439,7 @@ func (js *jetStream) processStreamLeaderChange(mset *stream, isLeader bool, term
 	// Clear expected per subject state.
 	mset.expectedPerSubjectSequence = nil
 	mset.expectedPerSubjectInProcess = nil
+	mset.expectedPerSubjectWildcards = nil
 
 	// Clear clseq on every leader transition. recalculateClusteredSeq
 	// repopulates it on the next proposal.

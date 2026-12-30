@@ -545,6 +545,12 @@ func (diff *batchStagedDiff) commit(mset *stream) {
 		for subj, e := range diff.expectedPerSubject {
 			mset.expectedPerSubjectSequence[e.clseq] = subj
 			mset.expectedPerSubjectInProcess[subj] = struct{}{}
+			if !subjectIsLiteral(subj) {
+				if mset.expectedPerSubjectWildcards == nil {
+					mset.expectedPerSubjectWildcards = make(map[string]struct{}, 1)
+				}
+				mset.expectedPerSubjectWildcards[subj] = struct{}{}
+			}
 		}
 	}
 }
@@ -600,18 +606,27 @@ func subjectCollidesWithInflight(seqSubj string, isLiteral bool, m map[string]*i
 	return false
 }
 
-// subjectCollidesWithSet reports whether seqSubj matches or overlaps any
-// subject pattern in m. Keys in m may contain wildcards, so even a literal
-// seqSubj must check against wildcard entries in m.
-func subjectCollidesWithSet(seqSubj string, isLiteral bool, m map[string]struct{}) bool {
-	if len(m) == 0 {
+// subjectCollidesWithExpectedInProcess reports whether seqSubj matches or
+// overlaps any subject pattern in inProcess. When seqSubj is literal, only the
+// wildcard subset (wildcards) is scanned after a direct lookup miss, keeping
+// literal CAS publishing O(1) whenever no wildcard expectations are inflight.
+func subjectCollidesWithExpectedInProcess(seqSubj string, isLiteral bool, inProcess, wildcards map[string]struct{}) bool {
+	if len(inProcess) == 0 {
 		return false
 	}
-	if _, ok := m[seqSubj]; ok {
+	if _, ok := inProcess[seqSubj]; ok {
 		return true
 	}
-	for existing := range m {
-		if (!isLiteral || !subjectIsLiteral(existing)) && SubjectsCollide(seqSubj, existing) {
+	if isLiteral {
+		for wc := range wildcards {
+			if SubjectsCollide(seqSubj, wc) {
+				return true
+			}
+		}
+		return false
+	}
+	for existing := range inProcess {
+		if SubjectsCollide(seqSubj, existing) {
 			return true
 		}
 	}
@@ -860,7 +875,7 @@ func checkMsgHeadersPreClusteredProposal(
 
 			// If the subject is already in process, block as otherwise we could have
 			// multiple messages inflight with the same subject.
-			if subjectCollidesWithSet(seqSubj, isLiteral, mset.expectedPerSubjectInProcess) {
+			if subjectCollidesWithExpectedInProcess(seqSubj, isLiteral, mset.expectedPerSubjectInProcess, mset.expectedPerSubjectWildcards) {
 				err := errors.New("last sequence by subject mismatch")
 				return hdr, msg, 0, NewJSStreamWrongLastSequenceConstantError(), err
 			}

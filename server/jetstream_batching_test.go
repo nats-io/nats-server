@@ -6456,9 +6456,12 @@ func TestJetStreamBatchCheckMsgHeadersPreClusteredProposalWildcardExpectedPerSub
 		{
 			title: "in-process-wildcard-blocks-literal-and-overlapping-wildcard",
 			init: func(mset *stream) {
-				mset.expectedPerSubjectInProcess = map[string]struct{}{
-					"events.order1.*": {},
+				staged := &batchStagedDiff{
+					expectedPerSubject: map[string]*batchExpectedPerSubject{
+						"events.order1.*": {sseq: 0, clseq: 1},
+					},
 				}
+				staged.commit(mset)
 			},
 			batch: []batchItem{
 				{
@@ -6688,5 +6691,22 @@ func TestJetStreamAtomicBatchWildcardExpectedLastSubjSeq(t *testing.T) {
 		t.Run(fmt.Sprintf("R%d", replicas), func(t *testing.T) {
 			test(t, replicas)
 		})
+	}
+}
+
+func BenchmarkSubjectCollidesExpectedPerSubjectLiteralNoWildcards(b *testing.B) {
+	inProcess := make(map[string]struct{}, 1000)
+	for i := 0; i < 1000; i++ {
+		inProcess[fmt.Sprintf("events.order%d.created", i)] = struct{}{}
+	}
+	var wildcards map[string]struct{}
+	seqSubj := "events.order9999.paid"
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if subjectCollidesWithExpectedInProcess(seqSubj, subjectIsLiteral(seqSubj), inProcess, wildcards) {
+			b.Fatal("unexpected collision")
+		}
 	}
 }
