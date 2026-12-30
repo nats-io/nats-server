@@ -4180,24 +4180,11 @@ func (mset *stream) setupMirrorConsumer() error {
 			state = StreamState{}
 			mset.store.FastState(&state)
 			if state.LastSeq < ccr.ConsumerInfo.Delivered.Stream {
-				// Local helper: abort consumer setup, leaving the mirror in its
-				// pre-setup state so the retry path can re-create it cleanly.
-				failSetup := func(setupErr error) {
+				if err := mset.skipMsgs(state.LastSeq+1, ccr.ConsumerInfo.Delivered.Stream); err != nil {
 					mset.cancelSourceInfo(mirror)
-					mirror.err = NewJSMirrorConsumerSetupFailedError(setupErr, Unless(setupErr))
+					mirror.err = NewJSMirrorConsumerSetupFailedError(err, Unless(err))
 					retry = true
 					mset.mu.Unlock()
-				}
-				// Check to see if delivered is past our last and we have no msgs. This will help the
-				// case when mirroring a stream that has a very high starting sequence number.
-				if state.Msgs == 0 && ccr.ConsumerInfo.Delivered.Stream > state.LastSeq {
-					if _, err := mset.store.PurgeEx(_EMPTY_, ccr.ConsumerInfo.Delivered.Stream+1, 0); err != nil {
-						failSetup(err)
-						return
-					}
-					mset.lseq = ccr.ConsumerInfo.Delivered.Stream
-				} else if err := mset.skipMsgs(state.LastSeq+1, ccr.ConsumerInfo.Delivered.Stream); err != nil {
-					failSetup(err)
 					return
 				}
 			}
