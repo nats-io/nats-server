@@ -11482,6 +11482,213 @@ func TestJetStreamClusterMirrorSkipMsgsPropagatesProposeFailure(t *testing.T) {
 	require_Error(t, err, errNotLeader)
 }
 
+func TestJetStreamClusterFilteredMirrorOptStartSeq(t *testing.T) {
+	owt := srcConsumerWaitTime
+	srcConsumerWaitTime = 2 * time.Second
+	defer func() { srcConsumerWaitTime = owt }()
+
+	for _, tc := range []struct {
+		name    string
+		storage nats.StorageType
+	}{
+		{name: "file", storage: nats.FileStorage},
+		{name: "memory", storage: nats.MemoryStorage},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := createJetStreamClusterExplicit(t, "R3S", 3)
+			defer c.shutdown()
+
+			nc, js := jsClientConnect(t, c.randomServer())
+			defer nc.Close()
+
+			_, err := js.AddStream(&nats.StreamConfig{
+				Name:     "ORIG",
+				Subjects: []string{"orig.>"},
+				Storage:  tc.storage,
+				Replicas: 3,
+			})
+			require_NoError(t, err)
+
+			for range 4 {
+				_, err = js.Publish("orig.a", []byte("skip"))
+				require_NoError(t, err)
+			}
+			_, err = js.Publish("orig.b", []byte("m5"))
+			require_NoError(t, err)
+
+			_, err = js.AddStream(&nats.StreamConfig{
+				Name:     "M",
+				Storage:  tc.storage,
+				Replicas: 3,
+				Mirror: &nats.StreamSource{
+					Name:          "ORIG",
+					OptStartSeq:   3,
+					FilterSubject: "orig.b",
+				},
+			})
+			require_NoError(t, err)
+
+			checkMirrorHealthy := func(wantMsgs, wantFirst, wantLast uint64) {
+				t.Helper()
+				checkFor(t, 20*time.Second, 100*time.Millisecond, func() error {
+					si, err := js.StreamInfo("M")
+					if err != nil {
+						return err
+					}
+					if si.State.Msgs != wantMsgs || si.State.FirstSeq != wantFirst || si.State.LastSeq != wantLast {
+						return fmt.Errorf("unexpected stream state: %+v", si.State)
+					}
+					if si.Cluster == nil || len(si.Cluster.Replicas) != 2 {
+						return fmt.Errorf("expected 2 replicas, got %+v", si.Cluster)
+					}
+					for _, r := range si.Cluster.Replicas {
+						if !r.Current || r.Offline {
+							return fmt.Errorf("replica %s not healthy: current=%v offline=%v", r.Name, r.Current, r.Offline)
+						}
+					}
+					for _, s := range c.servers {
+						mset, err := s.globalAccount().lookupStream("M")
+						if err != nil {
+							return fmt.Errorf("server %s lookupStream: %w", s.Name(), err)
+						}
+						if werr := mset.getWriteErr(); werr != nil {
+							return fmt.Errorf("server %s write error: %w", s.Name(), werr)
+						}
+						if rn := mset.raftNode(); rn == nil || rn.IsObserver() {
+							return fmt.Errorf("server %s raft node nil or observer", s.Name())
+						}
+						st := mset.state()
+						if st.Msgs != wantMsgs || st.FirstSeq != wantFirst || st.LastSeq != wantLast {
+							return fmt.Errorf("server %s state mismatch: %+v", s.Name(), st)
+						}
+					}
+					return nil
+				})
+			}
+
+			checkMirrorHealthy(1, 5, 5)
+
+			_, err = js.Publish("orig.b", []byte("m6"))
+			require_NoError(t, err)
+			_, err = js.Publish("orig.b", []byte("m7"))
+			require_NoError(t, err)
+
+			checkMirrorHealthy(3, 5, 7)
+
+			if tc.storage == nats.FileStorage {
+				nc.Close()
+				c.stopAll()
+				c.restartAll()
+				c.waitOnLeader()
+				c.waitOnStreamLeader(globalAccountName, "ORIG")
+				c.waitOnStreamLeader(globalAccountName, "M")
+
+				nc, js = jsClientConnect(t, c.randomServer())
+				defer nc.Close()
+
+				_, err = js.Publish("orig.b", []byte("m8"))
+				require_NoError(t, err)
+
+				checkMirrorHealthy(4, 5, 8)
+			}
+		})
+	}
+}
+
+func TestJetStreamClusterFilteredMirrorOriginFirstSeqGtOne(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		storage nats.StorageType
+	}{
+		{name: "file", storage: nats.FileStorage},
+		{name: "memory", storage: nats.MemoryStorage},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := createJetStreamClusterExplicit(t, "R3S", 3)
+			defer c.shutdown()
+
+			nc, js := jsClientConnect(t, c.randomServer())
+			defer nc.Close()
+
+			_, err := js.AddStream(&nats.StreamConfig{
+				Name:     "ORIG",
+				Subjects: []string{"orig.>"},
+				Storage:  tc.storage,
+				Replicas: 3,
+			})
+			require_NoError(t, err)
+
+			for range 2 {
+				_, err = js.Publish("orig.a", []byte("purged"))
+				require_NoError(t, err)
+			}
+			require_NoError(t, js.PurgeStream("ORIG"))
+
+			for range 2 {
+				_, err = js.Publish("orig.a", []byte("skip"))
+				require_NoError(t, err)
+			}
+			_, err = js.Publish("orig.b", []byte("m5"))
+			require_NoError(t, err)
+
+			si, err := js.StreamInfo("ORIG")
+			require_NoError(t, err)
+			require_Equal(t, si.State.FirstSeq, 3)
+
+			_, err = js.AddStream(&nats.StreamConfig{
+				Name:     "M",
+				Storage:  tc.storage,
+				Replicas: 3,
+				Mirror: &nats.StreamSource{
+					Name:          "ORIG",
+					FilterSubject: "orig.b",
+				},
+			})
+			require_NoError(t, err)
+
+			_, err = js.Publish("orig.b", []byte("m6"))
+			require_NoError(t, err)
+			_, err = js.Publish("orig.b", []byte("m7"))
+			require_NoError(t, err)
+
+			checkFor(t, 10*time.Second, 100*time.Millisecond, func() error {
+				si, err := js.StreamInfo("M")
+				if err != nil {
+					return err
+				}
+				if si.State.Msgs != 3 || si.State.FirstSeq != 5 || si.State.LastSeq != 7 {
+					return fmt.Errorf("unexpected stream state: %+v", si.State)
+				}
+				if si.Cluster == nil || len(si.Cluster.Replicas) != 2 {
+					return fmt.Errorf("expected 2 replicas, got %+v", si.Cluster)
+				}
+				for _, r := range si.Cluster.Replicas {
+					if !r.Current || r.Offline {
+						return fmt.Errorf("replica %s not healthy: current=%v offline=%v", r.Name, r.Current, r.Offline)
+					}
+				}
+				for _, s := range c.servers {
+					mset, err := s.globalAccount().lookupStream("M")
+					if err != nil {
+						return fmt.Errorf("server %s lookupStream: %w", s.Name(), err)
+					}
+					if werr := mset.getWriteErr(); werr != nil {
+						return fmt.Errorf("server %s write error: %w", s.Name(), werr)
+					}
+					if rn := mset.raftNode(); rn == nil || rn.IsObserver() {
+						return fmt.Errorf("server %s raft node nil or observer", s.Name())
+					}
+					st := mset.state()
+					if st.Msgs != 3 || st.FirstSeq != 5 || st.LastSeq != 7 {
+						return fmt.Errorf("server %s state mismatch: %+v", s.Name(), st)
+					}
+				}
+				return nil
+			})
+		})
+	}
+}
+
 func TestJetStreamClusterStreamScaleDownOfflinePeersHonorsReplicaCount(t *testing.T) {
 	c := createJetStreamClusterExplicit(t, "R7S", 7)
 	defer c.shutdown()

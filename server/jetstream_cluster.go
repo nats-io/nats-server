@@ -5983,6 +5983,9 @@ func (js *jetStream) applyStreamEntries(mset *stream, n RaftNode, ce *CommittedE
 					mset.isolateMu.Unlock()
 					js.srv.RateLimitWarnf("JetStream cluster failed to apply delete range [%d..%d] for '%s > %s': %v",
 						first, lseq, mset.account().Name, mset.cfg.Name, err)
+					if err == ErrSequenceMismatch {
+						return 0, errLastSeqMismatch
+					}
 					return 0, err
 				}
 				mset.clearAllPreAcksInRange(first, lseq)
