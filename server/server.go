@@ -4416,6 +4416,7 @@ func (s *Server) createClientEx(conn net.Conn, inProcess bool) *client {
 // /connz can inspect. Useful for debugging, etc.
 func (s *Server) saveClosedClient(c *client, nc net.Conn, subs map[string]*subscription, reason ClosedState) {
 	now := time.Now()
+	utcNow := now.UTC()
 
 	s.accountDisconnectEvent(c, now, reason.String())
 
@@ -4426,7 +4427,7 @@ func (s *Server) saveClosedClient(c *client, nc net.Conn, subs map[string]*subsc
 	// Note that cc.fill is using len(c.subs), which may have been set to nil by now,
 	// so replace cc.NumSubs with len(subs).
 	cc.NumSubs = uint32(len(subs))
-	cc.Stop = &now
+	cc.Stop = &utcNow
 	cc.Reason = reason.String()
 
 	// Do subs, do not place by default in main ConnInfo
