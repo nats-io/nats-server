@@ -362,6 +362,27 @@ func TestSample4(t *testing.T) {
 	test(t, sample4, ex)
 }
 
+func TestSingleLineIntegerArrays(t *testing.T) {
+	// A bare integer must end at "," or "]", matching bare words and floats.
+	// Without that, "[1]" and "[1,2]" swallow the terminator and fail to parse.
+	cases := []struct {
+		src string
+		ex  map[string]any
+	}{
+		{"foo: [1]\n", map[string]any{"foo": []any{int64(1)}}},
+		{"foo = [1]\n", map[string]any{"foo": []any{int64(1)}}},
+		{"foo: [1, 2]\n", map[string]any{"foo": []any{int64(1), int64(2)}}},
+		{"foo: [1,2]\n", map[string]any{"foo": []any{int64(1), int64(2)}}},
+		{"foo: [[1]]\n", map[string]any{"foo": []any{[]any{int64(1)}}}},
+		{"foo: [1, a]\n", map[string]any{"foo": []any{int64(1), "a"}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.src, func(t *testing.T) {
+			test(t, tc.src, tc.ex)
+		})
+	}
+}
+
 var sample5 = `
   now = 2016-05-04T18:53:41Z
   gmt = false
