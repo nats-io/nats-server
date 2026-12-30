@@ -545,6 +545,12 @@ func (diff *batchStagedDiff) commit(mset *stream) {
 		for subj, e := range diff.expectedPerSubject {
 			mset.expectedPerSubjectSequence[e.clseq] = subj
 			mset.expectedPerSubjectInProcess[subj] = struct{}{}
+			if !subjectIsLiteral(subj) {
+				if mset.expectedPerSubjectWildcards == nil {
+					mset.expectedPerSubjectWildcards = make(map[string]struct{}, 1)
+				}
+				mset.expectedPerSubjectWildcards[subj] = struct{}{}
+			}
 		}
 	}
 }
@@ -577,6 +583,54 @@ func (batch *batchApply) rejectBatchState(mset *stream) {
 		bce.ReturnToPool()
 	}
 	batch.clearBatchState()
+}
+
+// subjectCollidesWithInflight reports whether seqSubj matches any concrete
+// inflight subject in m. Because inflight map keys are always concrete publish
+// subjects, a literal seqSubj only needs a direct map lookup.
+func subjectCollidesWithInflight(seqSubj string, isLiteral bool, m map[string]*inflightSubjectRunningTotal) bool {
+	if len(m) == 0 {
+		return false
+	}
+	if _, ok := m[seqSubj]; ok {
+		return true
+	}
+	if isLiteral {
+		return false
+	}
+	for inflightSubj := range m {
+		if SubjectsCollide(seqSubj, inflightSubj) {
+			return true
+		}
+	}
+	return false
+}
+
+// subjectCollidesWithExpectedInProcess reports whether seqSubj matches or
+// overlaps any subject pattern in inProcess. When seqSubj is literal, only the
+// wildcard subset (wildcards) is scanned after a direct lookup miss, keeping
+// literal CAS publishing O(1) whenever no wildcard expectations are inflight.
+func subjectCollidesWithExpectedInProcess(seqSubj string, isLiteral bool, inProcess, wildcards map[string]struct{}) bool {
+	if len(inProcess) == 0 {
+		return false
+	}
+	if _, ok := inProcess[seqSubj]; ok {
+		return true
+	}
+	if isLiteral {
+		for wc := range wildcards {
+			if SubjectsCollide(seqSubj, wc) {
+				return true
+			}
+		}
+		return false
+	}
+	for existing := range inProcess {
+		if SubjectsCollide(seqSubj, existing) {
+			return true
+		}
+	}
+	return false
 }
 
 // checkMsgHeadersPreClusteredProposal checks the message for expected/consistency headers.
@@ -810,24 +864,25 @@ func checkMsgHeadersPreClusteredProposal(
 			if optSubj := getExpectedLastSeqPerSubjectForSubject(hdr); optSubj != _EMPTY_ {
 				seqSubj = copyString(optSubj)
 			}
+			isLiteral := subjectIsLiteral(seqSubj)
 
 			// The subject is already written to in this batch, we can't allow
 			// expected checks since they would be incorrect.
-			if _, ok := diff.inflight[seqSubj]; ok {
+			if subjectCollidesWithInflight(seqSubj, isLiteral, diff.inflight) {
 				err := errors.New("last sequence by subject mismatch")
 				return hdr, msg, 0, NewJSStreamWrongLastSequenceConstantError(), err
 			}
 
 			// If the subject is already in process, block as otherwise we could have
 			// multiple messages inflight with the same subject.
-			if _, found := mset.expectedPerSubjectInProcess[seqSubj]; found {
+			if subjectCollidesWithExpectedInProcess(seqSubj, isLiteral, mset.expectedPerSubjectInProcess, mset.expectedPerSubjectWildcards) {
 				err := errors.New("last sequence by subject mismatch")
 				return hdr, msg, 0, NewJSStreamWrongLastSequenceConstantError(), err
 			}
 
 			// If the subject is already in process but without expected headers, block as we would have
 			// multiple messages inflight with the same subject.
-			if _, ok := mset.inflight[seqSubj]; ok {
+			if subjectCollidesWithInflight(seqSubj, isLiteral, mset.inflight) {
 				err := errors.New("last sequence by subject mismatch")
 				return hdr, msg, 0, NewJSStreamWrongLastSequenceConstantError(), err
 			}

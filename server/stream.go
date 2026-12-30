@@ -666,6 +666,7 @@ type stream struct {
 	clusteredCounterTotal       map[string]*msgCounterRunningTotal      // Inflight counter totals.
 	expectedPerSubjectSequence  map[uint64]string                       // Inflight 'expected per subject' subjects per clseq.
 	expectedPerSubjectInProcess map[string]struct{}                     // Current 'expected per subject' subjects in process.
+	expectedPerSubjectWildcards map[string]struct{}                     // Wildcard subset of expectedPerSubjectInProcess for O(1) literal checks.
 
 	// Direct get subscription.
 	directLeaderSub *subscription
