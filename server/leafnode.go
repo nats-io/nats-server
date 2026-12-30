@@ -1418,7 +1418,13 @@ func (s *Server) createLeafNode(conn net.Conn, rURL *url.URL, remote *leafNodeCf
 			s.Errorf("Unable to lookup account %s for solicited leafnode connection: %v", lacc, err)
 			return nil
 		}
-		remoteSuffix = fmt.Sprintf(" for account: %s (%s)", acc.traceLabel(), rURL.Host)
+		var label string
+		if acc != nil {
+			acc.mu.RLock()
+			label = acc.traceLabel()
+			acc.mu.RUnlock()
+		}
+		remoteSuffix = fmt.Sprintf(" for account: %s (%s)", label, rURL.Host)
 	}
 
 	c.mu.Lock()
