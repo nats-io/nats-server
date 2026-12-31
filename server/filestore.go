@@ -5259,6 +5259,15 @@ func (fs *fileStore) ApplySourcesState(sources map[string]StreamSourceState) {
 	fs.dirty++
 }
 
+// TrackSource updates the tracked sourcing state for a message that was already stored.
+func (fs *fileStore) TrackSource(hdr []byte) {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if trackSource(fs.sources, hdr) {
+		fs.dirty++
+	}
+}
+
 // SourcesState return sources keys and their last known state.
 func (fs *fileStore) SourcesState() map[string]StreamSourceState {
 	fs.mu.RLock()
@@ -5722,14 +5731,7 @@ func (fs *fileStore) storeRawMsg(subj string, hdr, msg []byte, seq uint64, ts, t
 	}
 
 	// Track sources.
-	if len(fs.cfg.Sources) > 0 {
-		if ss := sliceHeader(JSStreamSource, hdr); len(ss) > 0 {
-			_, indexName, sseq, ident := streamAndSeq(bytesToString(ss))
-			if sss, ok := fs.sources[indexName]; ok {
-				sss.Seq, sss.Ident = sseq, ident
-			}
-		}
-	}
+	trackSource(fs.sources, hdr)
 
 	return nil
 }

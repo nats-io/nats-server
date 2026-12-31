@@ -129,6 +129,7 @@ type StreamStore interface {
 	FastState(*StreamState)
 	EncodedStreamState(failed uint64, withSources bool) (enc []byte, err error)
 	ApplySourcesState(sources map[string]StreamSourceState)
+	TrackSource(hdr []byte)
 	SyncDeleted(dbs DeleteBlocks) error
 	Type() StorageType
 	RegisterStorageUpdates(StorageUpdateHandler)
@@ -252,6 +253,23 @@ type StreamReplicatedState struct {
 	// streamStateVersionSources and above. It can't be derived from the messages
 	// alone, since it outlives the messages it was collected from.
 	Sources map[string]StreamSourceState
+}
+
+// trackSource updates the sourcing state if the message came from one of the tracked sources.
+func trackSource(sources map[string]*StreamSourceState, hdr []byte) bool {
+	if len(sources) == 0 {
+		return false
+	}
+	ss := sliceHeader(JSStreamSource, hdr)
+	if len(ss) == 0 {
+		return false
+	}
+	_, indexName, sseq, ident := streamAndSeq(bytesToString(ss))
+	sss, ok := sources[indexName]
+	if ok {
+		sss.Seq, sss.Ident = sseq, ident
+	}
+	return ok
 }
 
 // Determine if this is an encoded stream state.

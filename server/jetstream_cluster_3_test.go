@@ -15629,6 +15629,83 @@ func TestJetStreamClusterSourcesStateSnapshot(t *testing.T) {
 	}
 }
 
+func TestJetStreamClusterSourcesStateSurvivesHardKill(t *testing.T) {
+	for _, purge := range []bool{false, true} {
+		t.Run(fmt.Sprintf("Purge=%v", purge), func(t *testing.T) {
+			c := createJetStreamClusterExplicit(t, "R3S", 3)
+			defer c.shutdown()
+
+			nc, js := jsClientConnect(t, c.randomServer())
+			defer nc.Close()
+
+			_, err := js.AddStream(&nats.StreamConfig{Name: "ORIGIN", Subjects: []string{"foo"}, Replicas: 3, FirstSeq: 101})
+			require_NoError(t, err)
+			_, err = js.AddStream(&nats.StreamConfig{Name: "SOURCE", Sources: []*nats.StreamSource{{Name: "ORIGIN"}}, Replicas: 3})
+			require_NoError(t, err)
+			c.waitOnStreamLeader(globalAccountName, "ORIGIN")
+			c.waitOnStreamLeader(globalAccountName, "SOURCE")
+
+			// Restart a server that leads neither stream, so sourcing isn't interrupted.
+			sl := c.streamLeader(globalAccountName, "SOURCE")
+			var rs *Server
+			for _, s := range c.servers {
+				if s != sl && s != c.streamLeader(globalAccountName, "ORIGIN") {
+					rs = s
+				}
+			}
+			nc.Close()
+			nc, js = jsClientConnect(t, sl)
+			defer nc.Close()
+
+			publishAndWait := func(total uint64) {
+				t.Helper()
+				for range 5 {
+					_, err := js.Publish("foo", nil)
+					require_NoError(t, err)
+				}
+				checkFor(t, 5*time.Second, 100*time.Millisecond, func() error {
+					state, err := checkStateAndErr(t, c, globalAccountName, "SOURCE")
+					if err == nil && state.LastSeq != total {
+						return fmt.Errorf("expected last sequence %d, got %d", total, state.LastSeq)
+					}
+					return err
+				})
+			}
+			publishAndWait(5)
+
+			// A clean restart leaves behind a snapshot with the current sourcing state.
+			rs.Shutdown()
+			rs.WaitForShutdown()
+			rs = c.restartServer(rs)
+			c.waitOnStreamCurrent(rs, globalAccountName, "SOURCE")
+
+			publishAndWait(10)
+			if purge {
+				// The sourcing state can't be recovered from the messages anymore.
+				require_NoError(t, js.PurgeStream("SOURCE"))
+				checkFor(t, 5*time.Second, 100*time.Millisecond, func() error {
+					return checkState(t, c, globalAccountName, "SOURCE")
+				})
+			}
+
+			// Simulate a hard kill, the store is now ahead of that snapshot.
+			sd, copySd := rs.StoreDir(), filepath.Join(t.TempDir(), JetStreamStoreDir)
+			require_NoError(t, copyDir(t, copySd, sd))
+			rs.Shutdown()
+			rs.WaitForShutdown()
+			require_NoError(t, os.RemoveAll(sd))
+			require_NoError(t, copyDir(t, sd, copySd))
+			rs = c.restartServer(rs)
+			c.waitOnStreamCurrent(rs, globalAccountName, "SOURCE")
+
+			mset, err := rs.globalAccount().lookupStream("SOURCE")
+			require_NoError(t, err)
+			require_Equal(t, mset.state().LastSeq, 10)
+			require_Equal(t, mset.store.SourcesState()["ORIGIN > >"].Seq, 110)
+		})
+	}
+}
+
 // A stream that gets remapped into a new Raft group has its old node removed out from
 // underneath the running monitor. A monitor parked in catchup only surfaces the resulting
 // error afterwards, and must not reset the stream: the meta layer has already moved us to

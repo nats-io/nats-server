@@ -2052,6 +2052,15 @@ func TestStoreSourcesOnlyTracksConfiguredSources(t *testing.T) {
 			require_Len(t, len(state), 1)
 			require_Equal(t, state["ORIGIN1 > >"].Seq, 2)
 			require_Equal(t, state["ORIGIN1 > >"].Ident, "IDENT3")
+
+			// Tracking a message that's already stored follows the same rules.
+			fs.TrackSource(genHeader(nil, JSStreamSource, "ORIGIN1 3 > > foo.a IDENT4"))
+			fs.TrackSource(h2)
+			fs.TrackSource(nil)
+			state = fs.SourcesState()
+			require_Len(t, len(state), 1)
+			require_Equal(t, state["ORIGIN1 > >"].Seq, 3)
+			require_Equal(t, state["ORIGIN1 > >"].Ident, "IDENT4")
 		},
 	)
 }

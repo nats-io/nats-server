@@ -371,14 +371,7 @@ func (ms *memStore) storeRawMsg(subj string, hdr, msg []byte, seq uint64, ts, tt
 	}
 
 	// Track sources.
-	if len(ms.cfg.Sources) > 0 {
-		if ss := sliceHeader(JSStreamSource, hdr); len(ss) > 0 {
-			_, indexName, sseq, ident := streamAndSeq(bytesToString(ss))
-			if sss, ok := ms.sources[indexName]; ok {
-				sss.Seq, sss.Ident = sseq, ident
-			}
-		}
-	}
+	trackSource(ms.sources, hdr)
 
 	return nil
 }
@@ -1051,6 +1044,13 @@ func (ms *memStore) ApplySourcesState(sources map[string]StreamSourceState) {
 			ms.sources[iname] = &StreamSourceState{}
 		}
 	}
+}
+
+// TrackSource updates the tracked sourcing state for a message that was already stored.
+func (ms *memStore) TrackSource(hdr []byte) {
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	trackSource(ms.sources, hdr)
 }
 
 // SourcesState return sources keys and their last known state.

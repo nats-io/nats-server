@@ -6260,6 +6260,8 @@ func (js *jetStream) applyStreamMsgOp(mset *stream, op entryOp, mbuf []byte, isR
 		// Check for any preAcks in case we are interest based.
 		mset.clearAllPreAcks(lseq + 1 - clfs)
 		mset.mu.Unlock()
+		// The snapshot we started from can have an older sourcing state, so still advance it.
+		mset.store.TrackSource(hdr)
 		return nil
 	}
 
