@@ -239,6 +239,7 @@ type Server struct {
 	routeResolver       netResolver
 	routeDialer         netDialer
 	routesToSelf        map[string]struct{}
+	routeEpochs         map[string]uint64 // Bumped when a reload adds or removes an explicit route URL
 	routeTLSName        string
 	leafNodeListener    net.Listener
 	leafNodeListenerErr error
