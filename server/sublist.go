@@ -1365,6 +1365,11 @@ func isValidLiteralSubject(tokens iter.Seq[string]) bool {
 		if len(t) == 0 {
 			return false
 		}
+		// A token cannot contain whitespace: the protocol uses it as a
+		// separator, so a subject like "foo bar" is not a single subject.
+		if strings.ContainsAny(t, " \t\n\r\f") {
+			return false
+		}
 		if len(t) > 1 {
 			continue
 		}
