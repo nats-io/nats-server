@@ -2916,6 +2916,12 @@ func (fs *fileStore) expireMsgsOnRecover() error {
 		return nil
 	}
 
+	// If per-message TTL is enabled, defer expiration to expireMsgs so
+	// messages with Nats-TTL: never are preserved across restarts.
+	if fs.cfg.AllowMsgTTL {
+		return nil
+	}
+
 	var minAge = time.Now().UnixNano() - int64(fs.cfg.MaxAge)
 	var purged, bytes uint64
 	var deleted int

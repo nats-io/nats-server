@@ -20300,3 +20300,43 @@ func TestFileStoreLoadLastSeqKVCreateRejectsUnreadableBlock(t *testing.T) {
 	require_True(t, err != nil)
 	require_True(t, s.JetStreamEnabled())
 }
+
+func TestFileStoreMessageTTLNeverSurvivesRestart(t *testing.T) {
+	dir := t.TempDir()
+	cfg := StreamConfig{
+		Name:        "ttl-never",
+		Subjects:    []string{"s.>"},
+		Storage:     FileStorage,
+		MaxAge:      time.Second,
+		AllowMsgTTL: true,
+	}
+
+	hdr := []byte("NATS/1.0\r\nNats-TTL: never\r\n\r\n")
+
+	t.Run("BeforeRestart", func(t *testing.T) {
+		fs, err := newFileStore(FileStoreConfig{StoreDir: dir}, cfg)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		_, _, err = fs.StoreMsg("s.schema", hdr, []byte("keep"), 0)
+		require_NoError(t, err)
+
+		var ss StreamState
+		fs.FastState(&ss)
+		require_Equal(t, ss.Msgs, 1)
+	})
+
+	time.Sleep(1200 * time.Millisecond)
+
+	t.Run("AfterRestart", func(t *testing.T) {
+		fs, err := newFileStore(FileStoreConfig{StoreDir: dir}, cfg)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		var ss StreamState
+		fs.FastState(&ss)
+		require_Equal(t, ss.Msgs, 1)
+		require_Equal(t, ss.FirstSeq, 1)
+		require_Equal(t, ss.LastSeq, 1)
+	})
+}
