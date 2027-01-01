@@ -6563,3 +6563,58 @@ func TestRouteNoDuplicateSolicitorAfterRemoveAndReAdd(t *testing.T) {
 	time.Sleep(3 * routeConnectDelay)
 	require_Equal(t, countSolicitors(), baseline)
 }
+
+func TestRouteNoDuplicateSolicitorAfterReconnectRemoveAndReAdd(t *testing.T) {
+	oRouteConnectDelay := routeConnectDelay
+	routeConnectDelay = 250 * time.Millisecond
+	defer func() { routeConnectDelay = oRouteConnectDelay }()
+
+	countReconnects := func() int {
+		buf := make([]byte, 1<<22)
+		buf = buf[:runtime.Stack(buf, true)]
+		n := 0
+		for _, g := range strings.Split(string(buf), "\n\n") {
+			if strings.Contains(g, "server.(*Server).reConnectToRoute(") {
+				n++
+			}
+		}
+		return n
+	}
+
+	ob := DefaultOptions()
+	ob.Cluster.Name = "abc"
+	ob.Cluster.Host = "127.0.0.1"
+	ob.Cluster.Port = -1
+	sb := RunServer(ob)
+	defer sb.Shutdown()
+
+	oa := DefaultOptions()
+	oa.Cluster.Name = "abc"
+	oa.Cluster.Host = "127.0.0.1"
+	oa.Cluster.Port = -1
+	oa.Routes = RoutesFromStr(fmt.Sprintf("nats://127.0.0.1:%d", sb.ClusterAddr().Port))
+	sa := RunServer(oa)
+	defer sa.Shutdown()
+	checkClusterFormed(t, sa, sb)
+
+	sb.Shutdown()
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		if sa.NumRoutes() != 0 {
+			return fmt.Errorf("route still registered")
+		}
+		if countReconnects() == 0 {
+			return fmt.Errorf("no reconnect yet")
+		}
+		return nil
+	})
+
+	without := oa.Clone()
+	without.Routes = nil
+	require_NoError(t, sa.ReloadOptions(without))
+	require_NoError(t, sa.ReloadOptions(oa.Clone()))
+
+	// The reconnects started before the reloads must give up, leaving only
+	// the solicitors started by the reload that added the route back.
+	time.Sleep(3 * routeConnectDelay)
+	require_Equal(t, countReconnects(), 0)
+}
