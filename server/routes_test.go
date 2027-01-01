@@ -5917,7 +5917,7 @@ func TestRouteReconnectAfterSolicitedUpgradeAdoptsConfiguredURL(t *testing.T) {
 	route.mu.Unlock()
 
 	configured := oa.Routes[0]
-	upgradeRouteToSolicited(route, configured, Explicit)
+	upgradeRouteToSolicited(route, configured, Explicit, routeEpoch{})
 
 	route.mu.Lock()
 	upURL := route.route.url
@@ -6515,4 +6515,106 @@ func TestRouteAddressListTLSName(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRouteNoDuplicateSolicitorAfterRemoveAndReAdd(t *testing.T) {
+	oRouteConnectDelay := routeConnectDelay
+	routeConnectDelay = 250 * time.Millisecond
+	defer func() { routeConnectDelay = oRouteConnectDelay }()
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require_NoError(t, err)
+	dead := l.Addr().String()
+	l.Close()
+
+	countSolicitors := func() int {
+		buf := make([]byte, 1<<22)
+		buf = buf[:runtime.Stack(buf, true)]
+		n := 0
+		for _, g := range strings.Split(string(buf), "\n\n") {
+			if strings.Contains(g, "server.(*Server).connectToRoute(") {
+				n++
+			}
+		}
+		return n
+	}
+
+	o := DefaultOptions()
+	o.Cluster.Name = "abc"
+	o.Cluster.Host = "127.0.0.1"
+	o.Cluster.Port = -1
+	o.Routes = []*url.URL{{Scheme: "nats", Host: dead}}
+	s := RunServer(o)
+	defer s.Shutdown()
+
+	var baseline int
+	checkFor(t, time.Second, 10*time.Millisecond, func() error {
+		if baseline = countSolicitors(); baseline == 0 {
+			return fmt.Errorf("no solicitor yet")
+		}
+		return nil
+	})
+
+	without := o.Clone()
+	without.Routes = nil
+	require_NoError(t, s.ReloadOptions(without))
+	require_NoError(t, s.ReloadOptions(o.Clone()))
+
+	time.Sleep(3 * routeConnectDelay)
+	require_Equal(t, countSolicitors(), baseline)
+}
+
+func TestRouteNoDuplicateSolicitorAfterReconnectRemoveAndReAdd(t *testing.T) {
+	oRouteConnectDelay := routeConnectDelay
+	routeConnectDelay = 250 * time.Millisecond
+	defer func() { routeConnectDelay = oRouteConnectDelay }()
+
+	countReconnects := func() int {
+		buf := make([]byte, 1<<22)
+		buf = buf[:runtime.Stack(buf, true)]
+		n := 0
+		for _, g := range strings.Split(string(buf), "\n\n") {
+			if strings.Contains(g, "server.(*Server).reConnectToRoute(") {
+				n++
+			}
+		}
+		return n
+	}
+
+	ob := DefaultOptions()
+	ob.Cluster.Name = "abc"
+	ob.Cluster.Host = "127.0.0.1"
+	ob.Cluster.Port = -1
+	sb := RunServer(ob)
+	defer sb.Shutdown()
+
+	oa := DefaultOptions()
+	oa.Cluster.Name = "abc"
+	oa.Cluster.Host = "127.0.0.1"
+	oa.Cluster.Port = -1
+	oa.Routes = RoutesFromStr(fmt.Sprintf("nats://127.0.0.1:%d", sb.ClusterAddr().Port))
+	sa := RunServer(oa)
+	defer sa.Shutdown()
+	checkClusterFormed(t, sa, sb)
+
+	sb.Shutdown()
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		if sa.NumRoutes() != 0 {
+			return fmt.Errorf("route still registered")
+		}
+		if countReconnects() == 0 {
+			return fmt.Errorf("no reconnect yet")
+		}
+		return nil
+	})
+
+	without := oa.Clone()
+	without.Routes = nil
+	require_NoError(t, sa.ReloadOptions(without))
+	require_NoError(t, sa.ReloadOptions(oa.Clone()))
+
+	// The reconnects started before the reloads must give up, leaving only
+	// the solicitors started by the reload that added the route back.
+	time.Sleep(3 * routeConnectDelay)
+	require_Equal(t, countReconnects(), 0)
 }

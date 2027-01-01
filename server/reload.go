@@ -623,6 +623,18 @@ func (r *routesOption) Apply(server *Server) {
 
 	// Add routes.
 	server.mu.Lock()
+	// Stop any attempt to connect through a removed route, in case the
+	// address is configured again before that attempt notices.
+	for _, u := range r.old.Routes {
+		if routeAddrs(opts, u) == nil {
+			server.bumpRouteEpochLocked(u)
+		}
+	}
+	for _, u := range add {
+		if routeAddrs(r.old, u) == nil {
+			server.bumpRouteEpochLocked(u)
+		}
+	}
 	server.solicitRoutes(add, opts.Cluster.PinnedAccounts)
 	server.mu.Unlock()
 

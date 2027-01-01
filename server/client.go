@@ -2963,7 +2963,7 @@ func (c *client) processPong() {
 	}
 	if ri != nil {
 		srv.startGoRoutine(func() {
-			srv.connectToRoute(ri.url, ri.rtype, true, ri.gossipMode, _EMPTY_)
+			srv.connectToRoute(ri.url, ri.rtype, true, ri.gossipMode, _EMPTY_, ri.epoch)
 		})
 	}
 }
@@ -6849,6 +6849,7 @@ func (c *client) reconnect() {
 		rid := c.route.remoteID
 		rtype := c.route.routeType
 		rurl := c.route.url
+		epoch := c.route.epoch
 		accName := string(c.route.accName)
 		checkRID := accName == _EMPTY_ && srv.getOpts().Cluster.PoolSize < 1 && rid != _EMPTY_
 		accepted := c.route.accepted
@@ -6874,7 +6875,7 @@ func (c *client) reconnect() {
 			// was a solicited one.
 			if didSolicit {
 				if remote := srv.routes[rid][0]; remote != nil {
-					upgradeRouteToSolicited(remote, rurl, rtype)
+					upgradeRouteToSolicited(remote, rurl, rtype, epoch)
 				}
 			}
 			srv.Debugf("Not attempting reconnect for solicited route, already connected to %q", rid)
@@ -6886,7 +6887,7 @@ func (c *client) reconnect() {
 			srv.Debugf("Attempting reconnect for solicited route %q", rurl.Redacted())
 			// Keep track of this go-routine so we can wait for it on
 			// server shutdown.
-			srv.startGoRoutine(func() { srv.reConnectToRoute(rurl, rtype, accName) })
+			srv.startGoRoutine(func() { srv.reConnectToRoute(rurl, rtype, accName, epoch) })
 		}
 	} else if srv != nil && kind == GATEWAY && gwIsOutbound {
 		if gwCfg != nil {

@@ -66,6 +66,7 @@ type route struct {
 	ln           bool
 	routeType    RouteType
 	url          *url.URL
+	epoch        routeEpoch
 	authRequired bool
 	tlsRequired  bool
 	jetstream    bool
@@ -104,6 +105,7 @@ type routeInfo struct {
 	url        *url.URL
 	rtype      RouteType
 	gossipMode byte
+	epoch      routeEpoch
 }
 
 // Do not change the values/order since they are exchanged between servers.
@@ -1117,7 +1119,7 @@ func (s *Server) processImplicitRoute(info *Info, routeNoPool bool) {
 	if info.AuthRequired {
 		r.User = url.UserPassword(opts.Cluster.Username, opts.Cluster.Password)
 	}
-	s.startGoRoutine(func() { s.connectToRoute(r, Implicit, true, info.GossipMode, info.RouteAccount) })
+	s.startGoRoutine(func() { s.connectToRoute(r, Implicit, true, info.GossipMode, info.RouteAccount, routeEpoch{}) })
 	// If we are processing an implicit route from a route that does not
 	// support pooling/pinned-accounts, we won't receive an INFO for each of
 	// the pinned-accounts that we would normally receive. In that case, just
@@ -1127,7 +1129,7 @@ func (s *Server) processImplicitRoute(info *Info, routeNoPool bool) {
 		rURL := r
 		for _, an := range opts.Cluster.PinnedAccounts {
 			accName := an
-			s.startGoRoutine(func() { s.connectToRoute(rURL, Implicit, true, info.GossipMode, accName) })
+			s.startGoRoutine(func() { s.connectToRoute(rURL, Implicit, true, info.GossipMode, accName, routeEpoch{}) })
 		}
 	}
 }
@@ -1985,12 +1987,12 @@ func (c *client) sendRouteSubOrUnSubProtos(subs []*subscription, isSubProto, tra
 	c.enqueueProto(buf)
 }
 
-func (s *Server) createRoute(conn net.Conn, rURL *url.URL, rtype RouteType, gossipMode byte, accName string) *client {
+func (s *Server) createRoute(conn net.Conn, rURL *url.URL, rtype RouteType, gossipMode byte, accName string, epoch routeEpoch) *client {
 	// Snapshot server options.
 	opts := s.getOpts()
 
 	didSolicit := rURL != nil
-	r := &route{routeType: rtype, didSolicit: didSolicit, poolIdx: -1, gossipMode: gossipMode}
+	r := &route{routeType: rtype, didSolicit: didSolicit, poolIdx: -1, gossipMode: gossipMode, epoch: epoch}
 
 	c := &client{srv: s, nc: conn, opts: ClientOpts{}, kind: ROUTER, msubs: -1, mpay: -1, route: r, start: time.Now()}
 
@@ -2206,9 +2208,9 @@ func (s *Server) addRoute(c *client, didSolicit, sendDelayedInfo bool, gossipMod
 	// so an explicit route it removed while that route was connecting is caught here.
 	if didSolicit {
 		c.mu.Lock()
-		rtype, rURL := c.route.routeType, c.route.url
+		rtype, rURL, epoch := c.route.routeType, c.route.url, c.route.epoch
 		c.mu.Unlock()
-		if rtype == Explicit && rURL != nil && !s.routeStillValid(rURL) {
+		if rtype == Explicit && rURL != nil && (!s.routeStillValid(rURL) || !s.routeEpochValidLocked(epoch)) {
 			s.mu.Unlock()
 			return false
 		}
@@ -2362,8 +2364,8 @@ func (s *Server) addRoute(c *client, didSolicit, sendDelayedInfo bool, gossipMod
 			}
 			// Look if there is a solicited route in the pool. If there is one,
 			// they should all be, so stop at the first.
-			if url, rtype, hasSolicited := hasSolicitedRoute(conns); hasSolicited {
-				upgradeRouteToSolicited(c, url, rtype)
+			if url, rtype, epoch, hasSolicited := hasSolicitedRoute(conns); hasSolicited {
+				upgradeRouteToSolicited(c, url, rtype, epoch)
 			}
 		} else {
 			// If we solicit, upgrade to solicited all non-solicited routes that
@@ -2371,9 +2373,10 @@ func (s *Server) addRoute(c *client, didSolicit, sendDelayedInfo bool, gossipMod
 			c.mu.Lock()
 			url := c.route.url
 			rtype := c.route.routeType
+			epoch := c.route.epoch
 			c.mu.Unlock()
 			for _, r := range conns {
-				upgradeRouteToSolicited(r, url, rtype)
+				upgradeRouteToSolicited(r, url, rtype, epoch)
 			}
 		}
 		// For all cases (solicited and not) we need to count how many connections
@@ -2499,6 +2502,7 @@ func (s *Server) addRoute(c *client, didSolicit, sendDelayedInfo bool, gossipMod
 				url:        url,
 				rtype:      rtype,
 				gossipMode: gossipMode,
+				epoch:      c.route.epoch,
 			}
 			c.sendPing()
 			c.mu.Unlock()
@@ -2522,9 +2526,10 @@ func (s *Server) addRoute(c *client, didSolicit, sendDelayedInfo bool, gossipMod
 	return !exists
 }
 
-func hasSolicitedRoute(conns []*client) (*url.URL, RouteType, bool) {
+func hasSolicitedRoute(conns []*client) (*url.URL, RouteType, routeEpoch, bool) {
 	var url *url.URL
 	var rtype RouteType
+	var epoch routeEpoch
 	for _, r := range conns {
 		if r == nil {
 			continue
@@ -2533,16 +2538,17 @@ func hasSolicitedRoute(conns []*client) (*url.URL, RouteType, bool) {
 		if r.route.didSolicit {
 			url = r.route.url
 			rtype = r.route.routeType
+			epoch = r.route.epoch
 		}
 		r.mu.Unlock()
 		if url != nil {
-			return url, rtype, true
+			return url, rtype, epoch, true
 		}
 	}
-	return nil, 0, false
+	return nil, 0, routeEpoch{}, false
 }
 
-func upgradeRouteToSolicited(r *client, url *url.URL, rtype RouteType) {
+func upgradeRouteToSolicited(r *client, url *url.URL, rtype RouteType, epoch routeEpoch) {
 	if r == nil {
 		return
 	}
@@ -2552,6 +2558,7 @@ func upgradeRouteToSolicited(r *client, url *url.URL, rtype RouteType) {
 	// keeping a gossiped one, which may not match any configured route.
 	if !r.route.didSolicit || (rtype == Explicit && r.route.routeType != Explicit) {
 		r.route.url = url
+		r.route.epoch = epoch
 	}
 	r.route.didSolicit = true
 	if rtype == Explicit {
@@ -2912,7 +2919,7 @@ func (s *Server) startRouteAcceptLoop() {
 	}
 
 	// Start the accept loop in a different go routine.
-	go s.acceptConnections(l, "Route", func(conn net.Conn) { s.createRoute(conn, nil, Implicit, gossipDefault, _EMPTY_) }, nil)
+	go s.acceptConnections(l, "Route", func(conn net.Conn) { s.createRoute(conn, nil, Implicit, gossipDefault, _EMPTY_, routeEpoch{}) }, nil)
 
 	// Solicit Routes if applicable. This will not block.
 	s.solicitRoutes(opts.Routes, opts.Cluster.PinnedAccounts)
@@ -2953,7 +2960,7 @@ func (s *Server) StartRouting(clientListenReady chan struct{}) {
 
 }
 
-func (s *Server) reConnectToRoute(rURL *url.URL, rtype RouteType, accName string) {
+func (s *Server) reConnectToRoute(rURL *url.URL, rtype RouteType, accName string, epoch routeEpoch) {
 	// If A connects to B, and B to A (regardless if explicit or
 	// implicit - due to auto-discovery), and if each server first
 	// registers the route on the opposite TCP connection, the
@@ -2969,12 +2976,47 @@ func (s *Server) reConnectToRoute(rURL *url.URL, rtype RouteType, accName string
 		s.grWG.Done()
 		return
 	}
-	s.connectToRoute(rURL, rtype, false, gossipDefault, accName)
+	s.connectToRoute(rURL, rtype, false, gossipDefault, accName, epoch)
 }
 
 // Checks to make sure the route is still valid.
 func (s *Server) routeStillValid(rURL *url.URL) bool {
 	return routeAddrs(s.getOpts(), rURL) != nil
+}
+
+// routeEpoch identifies the configuration of an explicit route URL that a
+// route connection, or an attempt to connect, was started for. A reload that
+// removes or adds the URL makes earlier epochs stale, so that a connection
+// started for a removed URL does not carry on once the URL is added again.
+// The zero value is never stale.
+type routeEpoch struct {
+	key string
+	n   uint64
+}
+
+// Lock held on entry.
+func (s *Server) routeEpochLocked(rURL *url.URL) routeEpoch {
+	key := rURL.String()
+	return routeEpoch{key: key, n: s.routeEpochs[key]}
+}
+
+// Lock held on entry.
+func (s *Server) bumpRouteEpochLocked(rURL *url.URL) {
+	if s.routeEpochs == nil {
+		s.routeEpochs = make(map[string]uint64)
+	}
+	s.routeEpochs[rURL.String()]++
+}
+
+// Lock held on entry.
+func (s *Server) routeEpochValidLocked(epoch routeEpoch) bool {
+	return epoch.key == _EMPTY_ || s.routeEpochs[epoch.key] == epoch.n
+}
+
+func (s *Server) routeEpochValid(epoch routeEpoch) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.routeEpochValidLocked(epoch)
 }
 
 // routeAddrs returns the configured addresses of the route that rURL is one of, starting with rURL,
@@ -3003,7 +3045,7 @@ func allRouteURLs(opts *Options) []*url.URL {
 	return urls
 }
 
-func (s *Server) connectToRoute(rURL *url.URL, rtype RouteType, firstConnect bool, gossipMode byte, accName string) {
+func (s *Server) connectToRoute(rURL *url.URL, rtype RouteType, firstConnect bool, gossipMode byte, accName string, epoch routeEpoch) {
 	defer s.grWG.Done()
 	if rURL == nil {
 		return
@@ -3037,7 +3079,7 @@ func (s *Server) connectToRoute(rURL *url.URL, rtype RouteType, firstConnect boo
 			}
 		}
 		if tryForEver {
-			if !s.routeStillValid(rURL) {
+			if !s.routeStillValid(rURL) || !s.routeEpochValid(epoch) {
 				s.Debugf("Not attempting to connect to explicit route %q, no longer part of configured routes", rURL.Redacted())
 				return
 			}
@@ -3092,14 +3134,14 @@ func (s *Server) connectToRoute(rURL *url.URL, rtype RouteType, firstConnect boo
 			}
 		}
 
-		if tryForEver && !s.routeStillValid(curURL) {
+		if tryForEver && (!s.routeStillValid(curURL) || !s.routeEpochValid(epoch)) {
 			conn.Close()
 			return
 		}
 
 		// We have a route connection here.
 		// Go ahead and create it and exit this func.
-		s.createRoute(conn, curURL, rtype, gossipMode, accName)
+		s.createRoute(conn, curURL, rtype, gossipMode, accName, epoch)
 		return
 	}
 }
@@ -3130,14 +3172,14 @@ func (s *Server) solicitRoutes(routes []*url.URL, accounts []string) {
 		s.saveRouteTLSName(s.getOpts().RouteAlternates[r.String()])
 	}
 	for _, r := range routes {
-		route := r
-		s.startGoRoutine(func() { s.connectToRoute(route, Explicit, true, gossipDefault, _EMPTY_) })
+		route, epoch := r, s.routeEpochLocked(r)
+		s.startGoRoutine(func() { s.connectToRoute(route, Explicit, true, gossipDefault, _EMPTY_, epoch) })
 	}
 	// Now go over possible per-account routes and create them.
 	for _, an := range accounts {
 		for _, r := range routes {
-			route, accName := r, an
-			s.startGoRoutine(func() { s.connectToRoute(route, Explicit, true, gossipDefault, accName) })
+			route, accName, epoch := r, an, s.routeEpochLocked(r)
+			s.startGoRoutine(func() { s.connectToRoute(route, Explicit, true, gossipDefault, accName, epoch) })
 		}
 	}
 }
@@ -3269,6 +3311,7 @@ func (s *Server) removeRoute(c *client) {
 		rURL          *url.URL
 		noPool        bool
 		rtype         RouteType
+		rEpoch        routeEpoch
 	)
 	c.mu.Lock()
 	cid := c.cid
@@ -3288,6 +3331,7 @@ func (s *Server) removeRoute(c *client) {
 		wsConnectURLs = r.wsConnURLs
 		rURL = r.url
 		rtype = r.routeType
+		rEpoch = r.epoch
 	}
 	c.mu.Unlock()
 	if accName != _EMPTY_ {
@@ -3352,12 +3396,12 @@ func (s *Server) removeRoute(c *client) {
 			// this remote was a "no pool" route, attempt to reconnect.
 			if noPool {
 				if s.routesPoolSize > 1 {
-					s.startGoRoutine(func() { s.connectToRoute(rURL, rtype, true, gossipDefault, _EMPTY_) })
+					s.startGoRoutine(func() { s.connectToRoute(rURL, rtype, true, gossipDefault, _EMPTY_, rEpoch) })
 				}
 				if len(opts.Cluster.PinnedAccounts) > 0 {
 					for _, an := range opts.Cluster.PinnedAccounts {
 						accName := an
-						s.startGoRoutine(func() { s.connectToRoute(rURL, rtype, true, gossipDefault, accName) })
+						s.startGoRoutine(func() { s.connectToRoute(rURL, rtype, true, gossipDefault, accName, rEpoch) })
 					}
 				}
 			}
