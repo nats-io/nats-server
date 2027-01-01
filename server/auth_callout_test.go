@@ -1483,12 +1483,20 @@ func TestAuthCalloutOperatorModeBasics(t *testing.T) {
 	const badScopedToken = "--BADScoped--"
 	const defaultToken = "--Default--"
 	const nonceChallengeToken = "--NonceChallenge--"
+	const expiring = "--Expiring--"
+	calloutExpires := time.Now().Add(time.Hour).Truncate(time.Second)
 
 	dkp, notAllowAccountPub := createKey(t)
 	handler := func(m *nats.Msg) {
 		user, si, client, opts, _ := decodeAuthRequest(t, m.Data)
 		if opts.Token == secretToken {
 			ujwt := createAuthUser(t, user, "dlc", tpub, "", tkp, 0, nil)
+			m.Respond(serviceResponse(t, user, si.ID, ujwt, "", 0))
+		} else if opts.Token == expiring {
+			uc := jwt.NewUserClaims(user)
+			uc.Expires = calloutExpires.Unix()
+			ujwt, err := uc.Encode(tkp)
+			require_NoError(t, err)
 			m.Respond(serviceResponse(t, user, si.ID, ujwt, "", 0))
 		} else if opts.Token == dummyToken {
 			ujwt := createAuthUser(t, user, "dummy", notAllowAccountPub, "", dkp, 0, nil)
@@ -1572,6 +1580,27 @@ func TestAuthCalloutOperatorModeBasics(t *testing.T) {
 	// Make sure we switch accounts.
 	if userInfo.Account != tpub {
 		t.Fatalf("Expected to be switched to %q, but got %q", tpub, userInfo.Account)
+	}
+
+	for _, test := range []struct {
+		description string
+		sentinel    time.Time
+		expected    time.Time
+	}{
+		{"sentinel expires first", calloutExpires.Add(-time.Minute), calloutExpires.Add(-time.Minute)},
+		{"callout expires first", calloutExpires.Add(time.Minute), calloutExpires},
+		{"same expiration", calloutExpires, calloutExpires},
+		{"only callout expires", time.Time{}, calloutExpires},
+	} {
+		t.Run(test.description, func(t *testing.T) {
+			creds := createUserWithLimit(t, akp, test.sentinel, nil)
+			defer removeFile(t, creds)
+			nc := ac.Connect(nats.UserCredentials(creds), nats.Token(expiring))
+			defer nc.Close()
+			cid, err := nc.GetClientID()
+			require_NoError(t, err)
+			checkClientExpiration(t, ac.srv.getClient(cid), test.expected)
+		})
 	}
 
 	// Now make sure that if the authorization service switches to an account that is not allowed, we reject.
