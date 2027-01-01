@@ -11225,12 +11225,11 @@ func (fs *fileStore) purgeLocked(fseq uint64) (purged, bytes uint64, err error) 
 		fs.dios.release()
 		return purged, bytes, err
 	}
+	fs.dios.release()
 	// Rename the directory back to be left only with the tombstone.
-	if err := os.Rename(ndir, mdir); err != nil {
-		fs.dios.release()
+	if err := renameWithOptionalSync(fs.dios, ndir, mdir, fs.syncAlways.Load() || fs.syncOnFlush.Load()); err != nil {
 		return purged, bytes, err
 	}
-	fs.dios.release()
 
 	// Remove the purged messages directory asynchronously.
 	go func() {
