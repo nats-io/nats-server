@@ -1478,6 +1478,10 @@ func (s *Server) createWSClient(conn net.Conn, ws *websocket) *client {
 			timeout = opts.Websocket.AuthTimeout
 		}
 		c.setAuthTimer(secondsToDuration(timeout))
+	} else {
+		// Without authentication a CONNECT is not required, so arm the
+		// certificate expiration now.
+		c.setCertExpirationTimerLocked()
 	}
 
 	c.setPingTimer()

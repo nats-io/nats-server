@@ -1239,6 +1239,87 @@ func TestMQTTTLSVerifyAndMap(t *testing.T) {
 	}
 }
 
+func TestMQTTTLSCertExpirationTimer(t *testing.T) {
+	hour := time.Now().Add(time.Hour).Truncate(time.Second)
+	sooner, later := hour.Add(-30*time.Minute), hour.Add(time.Hour)
+	for _, test := range []struct {
+		description string
+		noCert      bool
+		deadlines   []time.Time
+		jwt         bool
+		jwtExpires  time.Time
+		expected    time.Time
+	}{
+		{description: "certificate only", expected: hour},
+		{description: "deadline sooner than certificate", deadlines: []time.Time{sooner}, expected: sooner},
+		{description: "deadline same as certificate", deadlines: []time.Time{hour}, expected: hour},
+		{description: "deadline later than certificate", deadlines: []time.Time{later}, expected: hour},
+		{description: "optional certificate not provided", noCert: true},
+		{description: "optional certificate not provided with deadline", noCert: true, deadlines: []time.Time{sooner}, expected: sooner},
+		{description: "jwt expires sooner than certificate", jwt: true, jwtExpires: sooner, expected: sooner},
+		{description: "jwt expires same as certificate", jwt: true, jwtExpires: hour, expected: hour},
+		{description: "jwt expires later than certificate", jwt: true, jwtExpires: later, expected: hour},
+		{description: "jwt without expiration", jwt: true, expected: hour},
+		{description: "jwt without certificate", noCert: true, jwt: true, jwtExpires: sooner, expected: sooner},
+	} {
+		t.Run(test.description, func(t *testing.T) {
+			srvTLS, cliTLS := testCertExpirationTLSConfigs(t, tls.VerifyClientCertIfGiven, hour)
+			if test.noCert {
+				cliTLS.Certificates = nil
+			}
+			o := testMQTTDefaultOptions()
+			o.MQTT.TLSConfig = srvTLS
+			ci := &mqttConnInfo{clientID: "cert", cleanSess: true, tls: true, tlsc: cliTLS}
+			if test.jwt {
+				mr := &MemAccResolver{}
+				newAccount := func(jetStream bool) (nkeys.KeyPair, string) {
+					kp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
+					require_NoError(t, err)
+					pub, err := kp.PublicKey()
+					require_NoError(t, err)
+					nac := jwt.NewAccountClaims(pub)
+					if jetStream {
+						nac.Limits.JetStreamLimits.Consumer = -1
+						nac.Limits.JetStreamLimits.Streams = -1
+						nac.Limits.JetStreamLimits.MemoryStorage = 1024 * 1024
+						nac.Limits.JetStreamLimits.DiskStorage = 1024 * 1024
+					}
+					ajwt, err := nac.Encode(oKp)
+					require_NoError(t, err)
+					require_NoError(t, mr.Store(pub, ajwt))
+					return kp, pub
+				}
+				_, sysPub := newAccount(false)
+				akp, _ := newAccount(true)
+				o.SystemAccount, o.AccountResolver = sysPub, mr
+				setupAddTrusted(o)
+
+				ukp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
+				require_NoError(t, err)
+				nuc := newJWTTestUserClaims()
+				nuc.Subject, err = ukp.PublicKey()
+				require_NoError(t, err)
+				nuc.BearerToken = true
+				if !test.jwtExpires.IsZero() {
+					nuc.Expires = test.jwtExpires.Unix()
+				}
+				ci.user = "ignore_use_token"
+				ci.pass, err = nuc.Encode(akp)
+				require_NoError(t, err)
+			} else {
+				o.CustomClientAuthentication = &deadlinesAuth{deadlines: test.deadlines}
+			}
+			s := testMQTTRunServer(t, o)
+			defer testMQTTShutdownServer(s)
+
+			mc, r := testMQTTConnect(t, ci, o.MQTT.Host, o.MQTT.Port)
+			defer mc.Close()
+			testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
+			checkClientExpiration(t, testMQTTGetClient(t, s, "cert"), test.expected)
+		})
+	}
+}
+
 func TestMQTTBasicAuth(t *testing.T) {
 	for _, test := range []struct {
 		name string

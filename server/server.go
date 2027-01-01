@@ -4388,6 +4388,10 @@ func (s *Server) createClientEx(conn net.Conn, inProcess bool) *client {
 	// server to write bad data to the socket. See issue #432.
 	if authRequired {
 		c.setAuthTimer(secondsToDuration(opts.AuthTimeout))
+	} else {
+		// Without authentication a CONNECT is not required, so arm the
+		// certificate expiration now.
+		c.setCertExpirationTimerLocked()
 	}
 
 	// Do final client initialization

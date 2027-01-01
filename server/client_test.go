@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"math/big"
 	"net"
@@ -3144,6 +3145,405 @@ func TestClientTLSHandshakeErrorQuotesCertSubject(t *testing.T) {
 	require_Error(t, err)
 	line := require_ChanRead(t, l.errCh, 2*time.Second)
 	require_Contains(t, line, "TLS handshake error", `("CN=a\nforged" SHA-256: `)
+}
+
+// Returns server and client TLS configurations sharing a certificate that
+// expires at notAfter. It is self-signed, unless issuer expirations are given:
+// it is then signed by an issuer that has a trusted certificate for each.
+func testCertExpirationTLSConfigs(t testing.TB, auth tls.ClientAuthType, notAfter time.Time, issuers ...time.Time) (*tls.Config, *tls.Config) {
+	t.Helper()
+	create := func(tmpl, parent *x509.Certificate, pub ed25519.PublicKey, signer ed25519.PrivateKey) *x509.Certificate {
+		t.Helper()
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, parent, pub, signer)
+		require_NoError(t, err)
+		cert, err := x509.ParseCertificate(der)
+		require_NoError(t, err)
+		return cert
+	}
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	require_NoError(t, err)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "client"},
+		DNSNames:     []string{"client"},
+		NotBefore:    time.Now().Add(-2 * time.Hour),
+		NotAfter:     notAfter,
+	}
+	pool := x509.NewCertPool()
+	parent, signer := tmpl, key
+	if len(issuers) > 0 {
+		var issuerPub ed25519.PublicKey
+		issuerPub, signer, err = ed25519.GenerateKey(rand.Reader)
+		require_NoError(t, err)
+		for i, issuerNotAfter := range issuers {
+			issuer := &x509.Certificate{
+				SerialNumber:          big.NewInt(int64(i + 2)),
+				Subject:               pkix.Name{CommonName: "issuer"},
+				NotBefore:             tmpl.NotBefore,
+				NotAfter:              issuerNotAfter,
+				IsCA:                  true,
+				BasicConstraintsValid: true,
+				KeyUsage:              x509.KeyUsageCertSign,
+			}
+			parent = create(issuer, issuer, issuerPub, signer)
+			pool.AddCert(parent)
+		}
+	}
+	cert := create(tmpl, parent, pub, signer)
+	if len(issuers) == 0 {
+		pool.AddCert(cert)
+	}
+	certs := []tls.Certificate{{Certificate: [][]byte{cert.Raw}, PrivateKey: key}}
+	srv := &tls.Config{Certificates: certs, ClientAuth: auth, ClientCAs: pool, MinVersion: tls.VersionTLS12}
+	cli := &tls.Config{
+		Certificates: certs,
+		RootCAs:      pool,
+		ServerName:   "client",
+		MinVersion:   tls.VersionTLS12,
+		// The server uses the same certificate, accept it even if expired.
+		Time: func() time.Time { return cert.NotBefore },
+	}
+	return srv, cli
+}
+
+// Registers users with the given connection deadlines, one per
+// authentication, then without any.
+type deadlinesAuth struct {
+	deadlines []time.Time
+	calls     atomic.Int32
+}
+
+func (a *deadlinesAuth) Check(c ClientAuthentication) bool {
+	user := &User{}
+	if n := int(a.calls.Add(1)); n <= len(a.deadlines) {
+		user.ConnectionDeadline = a.deadlines[n-1]
+	}
+	c.RegisterUser(user)
+	return true
+}
+
+// Check the exact deadline, or that the timer is disarmed if expected is zero.
+func checkClientExpiration(t testing.TB, c *client, expected time.Time) {
+	t.Helper()
+	require_NotNil(t, c)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	require_False(t, c.isClosed())
+	require_Equal(t, c.atmr != nil, !expected.IsZero())
+	if !c.expires.Equal(expected) {
+		t.Fatalf("Expected expiration %v, got %v", expected, c.expires)
+	}
+}
+
+func TestTLSClientCertExpirationTimer(t *testing.T) {
+	const connect = "CONNECT {\"verbose\":false}\r\nPING\r\n"
+	now := time.Now().Truncate(time.Second)
+	never := time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)
+	hour := now.Add(time.Hour)
+	soonest, sooner, later, expired := now.Add(15*time.Minute), now.Add(30*time.Minute), now.Add(2*time.Hour), now.Add(-time.Hour)
+
+	for _, test := range []struct {
+		description string
+		clientAuth  tls.ClientAuthType
+		notAfter    time.Time
+		issuers     []time.Time
+		noCert      bool
+		noTLS       bool
+		websocket   bool
+		noAuthUser  bool
+		noAuth      bool
+		deadlines   []time.Time
+		jwt         bool
+		jwtExpires  time.Time
+		protos      []string
+		reauth      bool
+		expected    time.Time
+	}{
+		{description: "connect", notAfter: hour, protos: []string{connect}, expected: hour},
+		{description: "websocket", notAfter: hour, websocket: true, expected: hour},
+		{description: "no auth user without connect", notAfter: hour, noAuthUser: true, protos: []string{"PING\r\n"}, expected: hour},
+		{description: "no auth", notAfter: hour, noAuth: true, protos: []string{connect}, expected: hour},
+		{description: "no auth without connect", notAfter: hour, noAuth: true, protos: []string{"PING\r\n"}, expected: hour},
+		{description: "no auth websocket", notAfter: hour, noAuth: true, websocket: true, expected: hour},
+		{description: "no auth issuer expires sooner without connect", notAfter: hour, noAuth: true, issuers: []time.Time{sooner}, protos: []string{"PING\r\n"}, expected: sooner},
+		{description: "second connect", notAfter: hour, protos: []string{connect, connect}, expected: hour},
+		{description: "reauthenticated on reload", notAfter: hour, protos: []string{connect}, reauth: true, expected: hour},
+		{description: "deadline sooner than certificate", notAfter: hour, deadlines: []time.Time{sooner}, protos: []string{connect}, expected: sooner},
+		{description: "deadline same as certificate", notAfter: hour, deadlines: []time.Time{hour}, protos: []string{connect}, expected: hour},
+		{description: "deadline just before certificate", notAfter: hour, deadlines: []time.Time{hour.Add(-time.Millisecond)}, protos: []string{connect}, expected: hour.Add(-time.Millisecond)},
+		{description: "deadline just after certificate", notAfter: hour, deadlines: []time.Time{hour.Add(time.Millisecond)}, protos: []string{connect}, expected: hour},
+		{description: "deadline later than certificate", notAfter: hour, deadlines: []time.Time{later}, protos: []string{connect}, expected: hour},
+		{description: "second connect drops sooner deadline", notAfter: hour, deadlines: []time.Time{sooner}, protos: []string{connect, connect}, expected: hour},
+		{description: "second connect adds sooner deadline", notAfter: hour, deadlines: []time.Time{later, sooner}, protos: []string{connect, connect}, expected: sooner},
+		{description: "issuer expires sooner than certificate", notAfter: hour, issuers: []time.Time{sooner}, protos: []string{connect}, expected: sooner},
+		{description: "issuer expires later than certificate", notAfter: hour, issuers: []time.Time{later}, protos: []string{connect}, expected: hour},
+		{description: "second issuer certificate expires later", notAfter: hour, issuers: []time.Time{soonest, sooner}, protos: []string{connect}, expected: sooner},
+		{description: "second issuer certificate expires sooner", notAfter: hour, issuers: []time.Time{sooner, soonest}, protos: []string{connect}, expected: sooner},
+		{description: "issuer certificate renewed", notAfter: hour, issuers: []time.Time{sooner, later}, protos: []string{connect}, expected: hour},
+		{description: "deadline sooner than issuer", notAfter: hour, issuers: []time.Time{sooner}, deadlines: []time.Time{soonest}, protos: []string{connect}, expected: soonest},
+		{description: "jwt expires sooner than certificate", notAfter: hour, jwt: true, jwtExpires: sooner, expected: sooner},
+		{description: "jwt expires same as certificate", notAfter: hour, jwt: true, jwtExpires: hour, expected: hour},
+		{description: "jwt expires later than certificate", notAfter: hour, jwt: true, jwtExpires: later, expected: hour},
+		{description: "jwt without expiration", notAfter: hour, jwt: true, expected: hour},
+		{description: "certificate without expiration", notAfter: never, protos: []string{connect}, expected: never},
+		{description: "optional certificate not provided", clientAuth: tls.VerifyClientCertIfGiven, notAfter: hour, noCert: true, protos: []string{connect}},
+		{description: "expired certificate not verified", clientAuth: tls.RequestClientCert, notAfter: expired, protos: []string{connect}},
+		{description: "no TLS", noTLS: true, protos: []string{connect}},
+		{description: "no TLS with deadline", noTLS: true, deadlines: []time.Time{sooner}, protos: []string{connect}, expected: sooner},
+	} {
+		t.Run(test.description, func(t *testing.T) {
+			if test.clientAuth == tls.NoClientCert {
+				test.clientAuth = tls.RequireAndVerifyClientCert
+			}
+			srvTLS, cliTLS := testCertExpirationTLSConfigs(t, test.clientAuth, test.notAfter, test.issuers...)
+			if test.noCert {
+				cliTLS.Certificates = nil
+			}
+			o := DefaultOptions()
+			if !test.noTLS {
+				o.TLSConfig, o.TLSHandshakeFirst = srvTLS, true
+			}
+			if test.websocket {
+				o.Websocket.Host, o.Websocket.Port, o.Websocket.TLSConfig = "127.0.0.1", -1, srvTLS
+			}
+			switch {
+			case test.noAuth:
+			case test.noAuthUser:
+				o.Users, o.NoAuthUser, o.TLSMap = []*User{{Username: "client"}}, "client", true
+			case test.jwt:
+				pub, err := oKp.PublicKey()
+				require_NoError(t, err)
+				o.TrustedKeys, o.AccountResolver = []string{pub}, &MemAccResolver{}
+			default:
+				o.CustomClientAuthentication = &deadlinesAuth{deadlines: test.deadlines}
+			}
+			s := RunServer(o)
+			defer s.Shutdown()
+
+			switch {
+			case test.websocket:
+				nc, err := nats.Connect(fmt.Sprintf("wss://127.0.0.1:%d", o.Websocket.Port), nats.Secure(cliTLS))
+				require_NoError(t, err)
+				defer nc.Close()
+			case test.jwt:
+				_, akp := createAccount(s)
+				nuc := jwt.NewUserClaims("client")
+				if !test.jwtExpires.IsZero() {
+					nuc.Expires = test.jwtExpires.Unix()
+				}
+				natsOpts := []nats.Option{createUserCredsEx(t, nuc, akp)}
+				if !test.noTLS {
+					natsOpts = append(natsOpts, nats.Secure(cliTLS), nats.TLSHandshakeFirst())
+				}
+				nc, err := nats.Connect(s.ClientURL(), natsOpts...)
+				require_NoError(t, err)
+				defer nc.Close()
+			default:
+				nc, err := net.Dial("tcp", s.Addr().String())
+				require_NoError(t, err)
+				defer nc.Close()
+				require_NoError(t, nc.SetDeadline(time.Now().Add(5*time.Second)))
+				if !test.noTLS {
+					nc = tls.Client(nc, cliTLS)
+				}
+				br := bufio.NewReader(nc)
+				for _, proto := range test.protos {
+					_, err = nc.Write([]byte(proto))
+					require_NoError(t, err)
+					for line := _EMPTY_; line != "PONG\r\n"; {
+						line, err = br.ReadString('\n')
+						require_NoError(t, err)
+					}
+				}
+			}
+
+			s.mu.RLock()
+			clients := slices.Collect(maps.Values(s.clients))
+			s.mu.RUnlock()
+			require_Len(t, len(clients), 1)
+			c := clients[0]
+			if test.reauth {
+				s.reloadAuthorization(false)
+				if auth, ok := o.CustomClientAuthentication.(*deadlinesAuth); ok {
+					require_Equal(t, auth.calls.Load(), int32(2))
+				}
+			}
+			checkClientExpiration(t, c, test.expected)
+		})
+	}
+}
+
+func TestTLSClientCertExpirationPendingConnect(t *testing.T) {
+	hour := time.Now().Add(time.Hour).Truncate(time.Second)
+	sooner := hour.Add(-30 * time.Minute)
+	for _, test := range []struct {
+		description string
+		deadline    time.Time
+		expected    time.Time
+	}{
+		{"certificate mapping", time.Time{}, hour},
+		{"custom authentication", sooner, sooner},
+	} {
+		t.Run(test.description, func(t *testing.T) {
+			srvTLS, cliTLS := testCertExpirationTLSConfigs(t, tls.RequireAndVerifyClientCert, hour)
+			o := DefaultOptions()
+			o.TLSConfig, o.TLSHandshakeFirst = srvTLS, true
+			if test.deadline.IsZero() {
+				o.Users, o.TLSMap = []*User{{Username: "client"}}, true
+			} else {
+				o.CustomClientAuthentication = &deadlinesAuth{deadlines: []time.Time{test.deadline, test.deadline}}
+			}
+			s := RunServer(o)
+			defer s.Shutdown()
+			nc, err := tls.Dial("tcp", s.Addr().String(), cliTLS)
+			require_NoError(t, err)
+			defer nc.Close()
+			require_NoError(t, nc.SetDeadline(time.Now().Add(5*time.Second)))
+			br := bufio.NewReader(nc)
+			line, err := br.ReadString('\n')
+			require_NoError(t, err)
+			var info Info
+			require_NoError(t, json.Unmarshal([]byte(strings.TrimPrefix(line, "INFO ")), &info))
+			c := s.getClient(info.CID)
+			require_NotNil(t, c)
+			c.mu.Lock()
+			timeout := c.atmr
+			c.mu.Unlock()
+			require_NotNil(t, timeout)
+
+			s.reloadAuthorization(false)
+			c.mu.Lock()
+			timer, expires := c.atmr, c.expires
+			c.mu.Unlock()
+			require_Equal(t, timer, timeout)
+			require_True(t, expires.IsZero())
+
+			_, err = io.WriteString(nc, "CONNECT {\"verbose\":false}\r\nPING\r\n")
+			require_NoError(t, err)
+			line, err = br.ReadString('\n')
+			require_NoError(t, err)
+			require_Equal(t, line, "PONG\r\n")
+			checkClientExpiration(t, c, test.expected)
+		})
+	}
+}
+
+func TestClientSetExpiration(t *testing.T) {
+	const window = time.Minute
+	now := time.Now().Truncate(time.Second)
+	past, sooner, later := now.Add(-time.Minute), now.Add(30*time.Second), now.Add(time.Hour)
+
+	s := RunServer(DefaultOptions())
+	defer s.Shutdown()
+
+	for _, test := range []struct {
+		description string
+		previous    time.Time
+		expires     time.Time
+		validFor    time.Duration
+		expected    time.Time
+		// The end of the window is relative to when it is set.
+		tolerance time.Duration
+		closed    bool
+	}{
+		{description: "no expiration"},
+		{description: "claims only", expires: later, expected: later},
+		{description: "window only", validFor: window, expected: now.Add(window), tolerance: 5 * time.Second},
+		{description: "claims expire before the window ends", expires: sooner, validFor: window, expected: sooner},
+		{description: "claims expire after the window ends", expires: later, validFor: window, expected: now.Add(window), tolerance: 5 * time.Second},
+		{description: "previous sooner is kept", previous: sooner, expires: later, expected: sooner},
+		{description: "previous later is replaced", previous: later, expires: sooner, expected: sooner},
+		{description: "previous same as claims", previous: later, expires: later, expected: later},
+		{description: "previous kept without expiration", previous: sooner, expected: sooner},
+		{description: "previous sooner than the window", previous: sooner, validFor: window, expected: sooner},
+		{description: "claims already expired", expires: past, closed: true},
+	} {
+		t.Run(test.description, func(t *testing.T) {
+			c, cr, _ := newClientForServer(s)
+			defer c.close()
+			if !test.previous.IsZero() {
+				c.setExpirationTimer(test.previous)
+			}
+			claims := &jwt.ClaimsData{}
+			if !test.expires.IsZero() {
+				claims.Expires = test.expires.Unix()
+			}
+			c.setExpiration(claims, test.validFor)
+
+			if test.closed {
+				line, err := cr.ReadString('\n')
+				require_NoError(t, err)
+				require_Contains(t, line, "-ERR", "Expired")
+				return
+			}
+			c.mu.Lock()
+			expires, armed := c.expires, c.atmr != nil
+			c.mu.Unlock()
+			require_Equal(t, armed, !test.expected.IsZero())
+			if diff := expires.Sub(test.expected); diff < 0 || diff > test.tolerance {
+				t.Fatalf("Expected expiration %v, got %v", test.expected, expires)
+			}
+		})
+	}
+}
+
+func TestTLSClientCertExpirationClosesConnection(t *testing.T) {
+	for _, test := range []struct {
+		description string
+		validFor    time.Duration
+		expected    bool
+	}{
+		{"certificate expires", 3 * time.Second, true},
+		{"certificate still valid", time.Hour, false},
+	} {
+		t.Run(test.description, func(t *testing.T) {
+			// Certificates have a one second resolution.
+			notAfter := time.Now().Add(test.validFor).Truncate(time.Second)
+			srvTLS, cliTLS := testCertExpirationTLSConfigs(t, tls.RequireAndVerifyClientCert, notAfter)
+			o := DefaultOptions()
+			o.TLSConfig = srvTLS
+			s := RunServer(o)
+			defer s.Shutdown()
+
+			closedCh, errCh := make(chan time.Time, 1), make(chan error, 10)
+			nc, err := nats.Connect(s.ClientURL(), nats.Secure(cliTLS), nats.NoReconnect(),
+				nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) { errCh <- err }),
+				nats.ClosedHandler(func(*nats.Conn) { closedCh <- time.Now() }))
+			require_NoError(t, err)
+			defer nc.Close()
+
+			if !test.expected {
+				require_NoChanRead(t, closedCh, time.Second)
+				require_NoError(t, nc.Flush())
+				return
+			}
+			s.mu.RLock()
+			clients := slices.Collect(maps.Values(s.clients))
+			s.mu.RUnlock()
+			require_Len(t, len(clients), 1)
+			c := clients[0]
+
+			closed := require_ChanRead(t, closedCh, 10*time.Second)
+			require_False(t, closed.Before(notAfter))
+			// A closed connection does not get a new expiration.
+			c.setExpirationTimer(time.Now().Add(time.Hour))
+			c.mu.Lock()
+			armed := c.atmr != nil
+			c.mu.Unlock()
+			require_False(t, armed)
+			require_Error(t, require_ChanRead(t, errCh, 2*time.Second), nats.ErrAuthExpired)
+			checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+				connz, err := s.Connz(&ConnzOptions{State: ConnClosed})
+				if err != nil {
+					return err
+				}
+				if len(connz.Conns) != 1 || connz.Conns[0].Reason != AuthenticationExpired.String() {
+					return fmt.Errorf("unexpected closed connections: %+v", connz.Conns)
+				}
+				return nil
+			})
+		})
+	}
 }
 
 func TestClientLimits(t *testing.T) {

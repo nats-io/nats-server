@@ -453,6 +453,12 @@ func (s *Server) isClientAuthorizedWithReload(c *client, isReload bool) bool {
 		return false
 	}
 
+	if c.kind == CLIENT {
+		c.mu.Lock()
+		c.setCertExpirationTimerLocked()
+		c.mu.Unlock()
+	}
+
 	if c.kind == CLIENT || c.kind == LEAF {
 		// Generate an event if we have a system account.
 		s.accountConnectEvent(c)

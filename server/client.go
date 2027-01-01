@@ -1048,7 +1048,7 @@ func (c *client) registerUser(user *User) error {
 
 	// if a deadline time stamp is set we start a timer to disconnect the user at that time
 	if !user.ConnectionDeadline.IsZero() {
-		c.setExpirationTimerUnlocked(time.Until(user.ConnectionDeadline))
+		c.setExpirationTimerUnlocked(user.ConnectionDeadline)
 	}
 
 	c.mu.Unlock()
@@ -1393,24 +1393,19 @@ func (c *client) mergeDenyPermissionsLocked(what denyType, denyPubs []string) {
 	c.mu.Unlock()
 }
 
-// Check to see if we have an expiration for the user JWT via base claims.
-// FIXME(dlc) - Clear on connect with new JWT.
+// Honor both the JWT expiration and the end of the allowed connection window.
 func (c *client) setExpiration(claims *jwt.ClaimsData, validFor time.Duration) {
-	if claims.Expires == 0 {
-		if validFor != 0 {
-			c.setExpirationTimer(validFor)
+	var expires time.Time
+	if claims.Expires != 0 {
+		expires = time.Unix(claims.Expires, 0)
+	}
+	if validFor != 0 {
+		if end := time.Now().Add(validFor); expires.IsZero() || end.Before(expires) {
+			expires = end
 		}
-		return
 	}
-	expiresAt := time.Duration(0)
-	tn := time.Now().Unix()
-	if claims.Expires > tn {
-		expiresAt = time.Duration(claims.Expires-tn) * time.Second
-	}
-	if validFor != 0 && validFor < expiresAt {
-		c.setExpirationTimer(validFor)
-	} else {
-		c.setExpirationTimer(expiresAt)
+	if !expires.IsZero() {
+		c.setExpirationTimer(expires)
 	}
 }
 
@@ -6420,6 +6415,7 @@ func (c *client) setAuthTimer(d time.Duration) {
 
 // Lock should be held
 func (c *client) clearAuthTimer() bool {
+	c.expires = time.Time{}
 	if c.atmr == nil {
 		return true
 	}
@@ -6436,24 +6432,59 @@ func (c *client) awaitingAuth() bool {
 	return c.flags.isSet(expectConnect) && !c.flags.isSet(connectReceived)
 }
 
-// This will set the atmr for the JWT expiration time.
-// We will lock on entry.
-func (c *client) setExpirationTimer(d time.Duration) {
+// Arm the expiration timer for the client's verified TLS certificate.
+// Lock should be held.
+func (c *client) setCertExpirationTimerLocked() {
+	tc, ok := c.nc.(*tls.Conn)
+	if !ok {
+		return
+	}
+	cs := tc.ConnectionState()
+	// Certificates that were requested but not verified are not considered.
+	if len(cs.VerifiedChains) == 0 {
+		return
+	}
+	// A chain is valid until the first of its certificates expires, and the
+	// client's certificate is for as long as one of its chains is.
+	var notAfter time.Time
+	for _, chain := range cs.VerifiedChains {
+		expires := chain[0].NotAfter
+		for _, cert := range chain[1:] {
+			if cert.NotAfter.Before(expires) {
+				expires = cert.NotAfter
+			}
+		}
+		if expires.After(notAfter) {
+			notAfter = expires
+		}
+	}
+	c.setExpirationTimerUnlocked(notAfter)
+}
+
+// Lock should not be held.
+func (c *client) setExpirationTimer(expires time.Time) {
 	c.mu.Lock()
-	c.setExpirationTimerUnlocked(d)
+	c.setExpirationTimerUnlocked(expires)
 	c.mu.Unlock()
 }
 
-// This will set the atmr for the JWT expiration time. client lock should be held before call
-func (c *client) setExpirationTimerUnlocked(d time.Duration) {
-	c.atmr = time.AfterFunc(d, c.authExpired)
-	// This is an JWT expiration.
-	if c.flags.isSet(connectReceived) {
-		c.expires = time.Now().Add(d).Truncate(time.Second)
+// A login can have several deadlines (user JWT, auth callout, TLS).
+// Keep the earliest one. The client lock must be held.
+func (c *client) setExpirationTimerUnlocked(expires time.Time) {
+	// A timer without an expiration is the initial CONNECT timeout.
+	// A reload can authenticate this client before CONNECT clears it.
+	if c.atmr != nil && (c.expires.IsZero() || !expires.Before(c.expires)) {
+		return
 	}
+	// A timer that already fired is about to close the connection.
+	if c.isClosed() || !c.clearAuthTimer() {
+		return
+	}
+	c.atmr = time.AfterFunc(time.Until(expires), c.authExpired)
+	c.expires = expires
 }
 
-// Return when this client expires via a claim, or 0 if not set.
+// Return the time remaining until expiration, or 0 if not set.
 func (c *client) claimExpiration() time.Duration {
 	c.mu.Lock()
 	defer c.mu.Unlock()
