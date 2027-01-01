@@ -3373,6 +3373,61 @@ func TestTLSClientCertExpirationTimer(t *testing.T) {
 	}
 }
 
+func TestTLSClientCertExpirationPendingConnect(t *testing.T) {
+	hour := time.Now().Add(time.Hour).Truncate(time.Second)
+	sooner := hour.Add(-30 * time.Minute)
+	for _, test := range []struct {
+		description string
+		deadline    time.Time
+		expected    time.Time
+	}{
+		{"certificate mapping", time.Time{}, hour},
+		{"custom authentication", sooner, sooner},
+	} {
+		t.Run(test.description, func(t *testing.T) {
+			srvTLS, cliTLS := testCertExpirationTLSConfigs(t, tls.RequireAndVerifyClientCert, hour)
+			o := DefaultOptions()
+			o.TLSConfig, o.TLSHandshakeFirst = srvTLS, true
+			if test.deadline.IsZero() {
+				o.Users, o.TLSMap = []*User{{Username: "client"}}, true
+			} else {
+				o.CustomClientAuthentication = &deadlinesAuth{deadlines: []time.Time{test.deadline, test.deadline}}
+			}
+			s := RunServer(o)
+			defer s.Shutdown()
+			nc, err := tls.Dial("tcp", s.Addr().String(), cliTLS)
+			require_NoError(t, err)
+			defer nc.Close()
+			require_NoError(t, nc.SetDeadline(time.Now().Add(5*time.Second)))
+			br := bufio.NewReader(nc)
+			line, err := br.ReadString('\n')
+			require_NoError(t, err)
+			var info Info
+			require_NoError(t, json.Unmarshal([]byte(strings.TrimPrefix(line, "INFO ")), &info))
+			c := s.getClient(info.CID)
+			require_NotNil(t, c)
+			c.mu.Lock()
+			timeout := c.atmr
+			c.mu.Unlock()
+			require_NotNil(t, timeout)
+
+			s.reloadAuthorization(false)
+			c.mu.Lock()
+			timer, expires := c.atmr, c.expires
+			c.mu.Unlock()
+			require_Equal(t, timer, timeout)
+			require_True(t, expires.IsZero())
+
+			_, err = io.WriteString(nc, "CONNECT {\"verbose\":false}\r\nPING\r\n")
+			require_NoError(t, err)
+			line, err = br.ReadString('\n')
+			require_NoError(t, err)
+			require_Equal(t, line, "PONG\r\n")
+			checkClientExpiration(t, c, test.expected)
+		})
+	}
+}
+
 func TestClientSetExpiration(t *testing.T) {
 	const window = time.Minute
 	now := time.Now().Truncate(time.Second)

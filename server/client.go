@@ -6471,7 +6471,9 @@ func (c *client) setExpirationTimer(expires time.Time) {
 // A login can have several deadlines (user JWT, auth callout, TLS).
 // Keep the earliest one. The client lock must be held.
 func (c *client) setExpirationTimerUnlocked(expires time.Time) {
-	if !c.expires.IsZero() && !expires.Before(c.expires) {
+	// A timer without an expiration is the initial CONNECT timeout.
+	// A reload can authenticate this client before CONNECT clears it.
+	if c.atmr != nil && (c.expires.IsZero() || !expires.Before(c.expires)) {
 		return
 	}
 	// A timer that already fired is about to close the connection.
