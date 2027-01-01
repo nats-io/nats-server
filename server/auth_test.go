@@ -946,6 +946,76 @@ func TestAuthCertMappedUserNotPasswordAuthenticatable(t *testing.T) {
 	natsFlush(t, nc)
 }
 
+func TestAuthCertMappedUserNoWarningOnReload(t *testing.T) {
+	const warning = "found in connect proto"
+
+	tmpl := `
+		listen: "localhost:-1"
+		max_payload: %d
+		tls {
+			cert_file: "../test/configs/certs/tlsauth/server.pem"
+			key_file:  "../test/configs/certs/tlsauth/server-key.pem"
+			ca_file:   "../test/configs/certs/tlsauth/ca.pem"
+			verify_and_map: true
+		}
+		authorization {
+			users [ { user = "CN=example.com,OU=NATS.io" } ]
+		}
+	`
+
+	for _, test := range []struct {
+		name string
+		user string
+		warn bool
+	}{
+		{"no user in connect", _EMPTY_, false},
+		{"user in connect", "foo", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			conf := createConfFile(t, fmt.Appendf(nil, tmpl, 100_000))
+			s, _ := RunServerWithConfig(conf)
+			defer s.Shutdown()
+
+			l := &captureWarnLogger{warn: make(chan string, 100)}
+			s.SetLogger(l, false, false)
+
+			countWarnings := func() (n int) {
+				for {
+					select {
+					case w := <-l.warn:
+						if strings.Contains(w, warning) {
+							n++
+						}
+					default:
+						return n
+					}
+				}
+			}
+
+			nc := natsConnect(t, s.ClientURL(),
+				nats.ClientCert("../test/configs/certs/tlsauth/client.pem", "../test/configs/certs/tlsauth/client-key.pem"),
+				nats.RootCAs("../test/configs/certs/tlsauth/ca.pem"),
+				nats.UserInfo(test.user, _EMPTY_))
+			defer nc.Close()
+			natsFlush(t, nc)
+
+			expected := 0
+			if test.warn {
+				expected = 1
+			}
+			require_Equal(t, countWarnings(), expected)
+
+			// The server stored the mapped user in the client's options, which
+			// must not be mistaken for a user sent by the client.
+			reloadUpdateConfig(t, s, conf, fmt.Sprintf(tmpl, 100_001))
+			require_Equal(t, countWarnings(), 0)
+
+			natsFlush(t, nc)
+			require_Equal(t, s.NumClients(), 1)
+		})
+	}
+}
+
 func TestAuthCertMappedUserWithPassword(t *testing.T) {
 	const certUser = "CN=example.com,OU=NATS.io"
 

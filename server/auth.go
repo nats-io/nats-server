@@ -1000,7 +1000,9 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options, isR
 				s.mu.Unlock()
 				return false
 			}
-			if c.opts.Username != _EMPTY_ {
+			// On reload the username is the one that we set below on connect,
+			// not one that was sent by the client.
+			if c.opts.Username != _EMPTY_ && !isReload {
 				s.Warnf("User %q found in connect proto, but user required from cert", c.opts.Username)
 			}
 			// Already checked that the client didn't send a user in connect
