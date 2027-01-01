@@ -18876,6 +18876,25 @@ func TestFileStoreSyncsNewBlockWithSyncAlways(t *testing.T) {
 	})
 }
 
+func TestFileStoreSyncsPurgeWithSyncAlways(t *testing.T) {
+	if !canFsyncDirectories || os.Geteuid() == 0 {
+		t.Skip("Requires directory syncs and permission checks")
+	}
+
+	fcfg := FileStoreConfig{StoreDir: t.TempDir(), SyncAlways: true}
+	fs, err := newFileStore(fcfg, StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage})
+	require_NoError(t, err)
+	defer fs.Stop()
+	_, _, err = fs.StoreMsg("foo", nil, []byte("ok"), 0)
+	require_NoError(t, err)
+
+	// A directory that can't be opened makes syncing the renames fail.
+	require_NoError(t, os.Chmod(fcfg.StoreDir, 0o300))
+	t.Cleanup(func() { os.Chmod(fcfg.StoreDir, defaultDirPerms) })
+	_, err = fs.Purge()
+	require_Error(t, err, os.ErrPermission)
+}
+
 // Must be run with -race.
 func TestFileStoreStoreRawMsgTTLsRace(t *testing.T) {
 	sd := t.TempDir()
