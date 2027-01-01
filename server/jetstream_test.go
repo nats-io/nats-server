@@ -23660,6 +23660,41 @@ func TestJetStreamAllowMsgCounterIncompatibleSettings(t *testing.T) {
 	}
 }
 
+func TestJetStreamAllowMsgCounterWithSubjectDeleteMarkerTTLRestart(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	// A counter stream with a subject delete marker TTL is accepted. The
+	// marker TTL implies AllowMsgTTL in the stored config.
+	cfg, err := jsStreamCreate(t, nc, &StreamConfig{
+		Name:                   "TEST",
+		Subjects:               []string{"foo"},
+		Storage:                FileStorage,
+		AllowMsgCounter:        true,
+		SubjectDeleteMarkerTTL: time.Minute,
+	})
+	require_NoError(t, err)
+	require_True(t, cfg.AllowMsgTTL)
+
+	// Re-validating the stored config, as happens when the stream is
+	// recreated on restart, must not reject it for using message TTLs.
+	s.shutdownJetStream()
+	require_NoError(t, s.restartJetStream())
+
+	si, err := js.StreamInfo("TEST")
+	require_NoError(t, err)
+	require_Equal(t, si.Config.SubjectDeleteMarkerTTL, time.Minute)
+
+	acc, err := s.lookupAccount(globalAccountName)
+	require_NoError(t, err)
+	mset, err := acc.lookupStream("TEST")
+	require_NoError(t, err)
+	require_True(t, mset.cfg.AllowMsgCounter)
+}
+
 func TestJetStreamAllowMsgCounterMirror(t *testing.T) {
 	test := func(t *testing.T, replicas int) {
 		var s *Server

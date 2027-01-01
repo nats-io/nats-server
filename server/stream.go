@@ -2082,7 +2082,13 @@ func (s *Server) checkStreamCfgLocked(config *StreamConfig, acc *Account, pedant
 		if cfg.Discard == DiscardNew {
 			return StreamConfig{}, NewJSStreamInvalidConfigError(fmt.Errorf("counter stream cannot use discard new"))
 		}
-		if cfg.AllowMsgTTL {
+		// A subject delete marker TTL implies AllowMsgTTL below, since delete
+		// markers are left behind with a TTL. That derived setting is not a
+		// user opting into message TTLs, so don't reject it here. Otherwise a
+		// counter stream with a delete marker TTL is accepted on create, when
+		// AllowMsgTTL is still false, but rejected when its stored config is
+		// re-validated on restart, when AllowMsgTTL has already been set.
+		if cfg.AllowMsgTTL && cfg.SubjectDeleteMarkerTTL == 0 {
 			return StreamConfig{}, NewJSStreamInvalidConfigError(fmt.Errorf("counter stream cannot use message TTLs"))
 		}
 		if cfg.AllowMsgSchedules {
