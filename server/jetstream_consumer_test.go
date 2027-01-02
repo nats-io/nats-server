@@ -14362,6 +14362,98 @@ func TestJetStreamConsumerUpdateRejectsStorageChange(t *testing.T) {
 	}
 }
 
+// https://github.com/nats-io/nats-server/issues/9170
+func TestJetStreamConsumerUpdateRejectsDurableChange(t *testing.T) {
+	test := func(t *testing.T, replicas int) {
+		var s *Server
+		var c *cluster
+		if replicas == 1 {
+			s = RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+		} else {
+			c = createJetStreamClusterExplicit(t, "R3S", 3)
+			defer c.shutdown()
+			s = c.randomServer()
+		}
+
+		nc, js := jsClientConnect(t, s)
+		defer nc.Close()
+
+		_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo.*"}, Replicas: replicas})
+		require_NoError(t, err)
+		if c != nil {
+			c.waitOnStreamLeader(globalAccountName, "TEST")
+		}
+
+		// 1. Durable consumer cannot be converted to ephemeral by omitting durable_name.
+		_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{
+			Durable:   "DUR",
+			AckPolicy: nats.AckExplicitPolicy,
+		})
+		require_NoError(t, err)
+		if c != nil {
+			c.waitOnConsumerLeader(globalAccountName, "TEST", "DUR")
+		}
+
+		req := &CreateConsumerRequest{
+			Stream: "TEST",
+			Config: ConsumerConfig{
+				Name:      "DUR",
+				AckPolicy: AckExplicit,
+			},
+		}
+		b, err := json.Marshal(req)
+		require_NoError(t, err)
+		msg, err := nc.Request("$JS.API.CONSUMER.CREATE.TEST.DUR", b, time.Second)
+		require_NoError(t, err)
+		var resp JSApiConsumerCreateResponse
+		require_NoError(t, json.Unmarshal(msg.Data, &resp))
+		require_True(t, resp.Error != nil)
+		require_Contains(t, resp.Error.Description, "durable can not be updated")
+
+		ci, err := js.ConsumerInfo("TEST", "DUR")
+		require_NoError(t, err)
+		require_Equal(t, ci.Config.Durable, "DUR")
+		require_Equal(t, ci.Config.InactiveThreshold, time.Duration(0))
+
+		// 2. Named ephemeral consumer cannot be converted to durable by adding durable_name.
+		ephReq := &CreateConsumerRequest{
+			Stream: "TEST",
+			Config: ConsumerConfig{
+				Name:      "EPH",
+				AckPolicy: AckExplicit,
+			},
+		}
+		b, err = json.Marshal(ephReq)
+		require_NoError(t, err)
+		msg, err = nc.Request("$JS.API.CONSUMER.CREATE.TEST.EPH", b, time.Second)
+		require_NoError(t, err)
+		resp = JSApiConsumerCreateResponse{}
+		require_NoError(t, json.Unmarshal(msg.Data, &resp))
+		require_True(t, resp.Error == nil)
+		if c != nil {
+			c.waitOnConsumerLeader(globalAccountName, "TEST", "EPH")
+		}
+
+		ephReq.Config.Durable = "EPH"
+		b, err = json.Marshal(ephReq)
+		require_NoError(t, err)
+		msg, err = nc.Request("$JS.API.CONSUMER.CREATE.TEST.EPH", b, time.Second)
+		require_NoError(t, err)
+		resp = JSApiConsumerCreateResponse{}
+		require_NoError(t, json.Unmarshal(msg.Data, &resp))
+		require_True(t, resp.Error != nil)
+		require_Contains(t, resp.Error.Description, "durable can not be updated")
+
+		ci, err = js.ConsumerInfo("TEST", "EPH")
+		require_NoError(t, err)
+		require_Equal(t, ci.Config.Durable, "")
+	}
+
+	t.Run("R1", func(t *testing.T) { test(t, 1) })
+	t.Run("R3", func(t *testing.T) { test(t, 3) })
+}
+
 // https://github.com/nats-io/nats-server/issues/8396
 func TestJetStreamConsumerResetResponseAcrossServiceImport(t *testing.T) {
 	const accounts = `
