@@ -13626,3 +13626,225 @@ func TestJetStreamClusterConsumerAssignmentNormalizedOnApply(t *testing.T) {
 		return nil
 	})
 }
+
+func TestJetStreamClusterConsumerResetSnapshotCatchup(t *testing.T) {
+	t.Run("File", func(t *testing.T) {
+		c := createJetStreamClusterExplicit(t, "R3S", 3)
+		defer c.shutdown()
+
+		nc, js := jsClientConnect(t, c.randomServer())
+		defer nc.Close()
+
+		_, err := js.AddStream(&nats.StreamConfig{
+			Name:     "TEST",
+			Subjects: []string{"foo"},
+			Replicas: 3,
+		})
+		require_NoError(t, err)
+
+		for i := range 10 {
+			_, err = js.Publish("foo", fmt.Appendf(nil, "msg-%d", i+1))
+			require_NoError(t, err)
+		}
+
+		_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{
+			Durable:   "C1",
+			Replicas:  3,
+			AckPolicy: nats.AckExplicitPolicy,
+		})
+		require_NoError(t, err)
+
+		sub, err := js.PullSubscribe("foo", "C1")
+		require_NoError(t, err)
+		msgs, err := sub.Fetch(10, nats.MaxWait(2*time.Second))
+		require_NoError(t, err)
+		require_Len(t, len(msgs), 10)
+		for _, m := range msgs {
+			require_NoError(t, m.AckSync())
+		}
+
+		checkFor(t, 5*time.Second, 100*time.Millisecond, func() error {
+			for _, s := range c.servers {
+				mset, err := s.globalAccount().lookupStream("TEST")
+				if err != nil {
+					return err
+				}
+				o := mset.lookupConsumer("C1")
+				if o == nil {
+					return errors.New("consumer not found")
+				}
+				st, err := o.store.State()
+				if err != nil {
+					return err
+				}
+				if st.Delivered.Consumer != 10 || st.AckFloor.Stream != 10 {
+					return fmt.Errorf("expected state 10/10 on %s, got %+v", s, st)
+				}
+			}
+			return nil
+		})
+
+		follower := c.randomNonConsumerLeader(globalAccountName, "TEST", "C1")
+		require_NotNil(t, follower)
+		follower.Shutdown()
+
+		cl := c.consumerLeader(globalAccountName, "TEST", "C1")
+		require_NotNil(t, cl)
+		nc.Close()
+		nc, js = jsClientConnect(t, cl)
+		defer nc.Close()
+
+		resetReq, err := json.Marshal(&JSApiConsumerResetRequest{Seq: 1})
+		require_NoError(t, err)
+		rmsg, err := nc.Request(fmt.Sprintf(JSApiConsumerResetT, "TEST", "C1"), resetReq, 2*time.Second)
+		require_NoError(t, err)
+		var rresp JSApiConsumerResetResponse
+		require_NoError(t, json.Unmarshal(rmsg.Data, &rresp))
+		require_True(t, rresp.Error == nil)
+
+		sub, err = js.PullSubscribe("foo", "C1")
+		require_NoError(t, err)
+		msgs, err = sub.Fetch(4, nats.MaxWait(2*time.Second))
+		require_NoError(t, err)
+		require_Len(t, len(msgs), 4)
+		for _, m := range msgs {
+			require_NoError(t, m.AckSync())
+		}
+
+		checkFor(t, 5*time.Second, 100*time.Millisecond, func() error {
+			for _, s := range c.servers {
+				if s == follower {
+					continue
+				}
+				mset, err := s.globalAccount().lookupStream("TEST")
+				if err != nil {
+					return err
+				}
+				o := mset.lookupConsumer("C1")
+				if o == nil {
+					return errors.New("consumer not found")
+				}
+				st, err := o.store.State()
+				if err != nil {
+					return err
+				}
+				if st.Delivered.Consumer != 4 || st.AckFloor.Stream != 4 {
+					return fmt.Errorf("expected post-reset state 4/4 on %s, got %+v", s, st)
+				}
+			}
+			return nil
+		})
+
+		mset, err := cl.globalAccount().lookupStream("TEST")
+		require_NoError(t, err)
+		co := mset.lookupConsumer("C1")
+		require_NotNil(t, co)
+		snap, err := co.store.EncodedState()
+		require_NoError(t, err)
+		require_NoError(t, co.raftNode().InstallSnapshot(snap, true))
+
+		follower = c.restartServer(follower)
+		c.waitOnServerCurrent(follower)
+
+		checkFor(t, 10*time.Second, 100*time.Millisecond, func() error {
+			mset, err := follower.globalAccount().lookupStream("TEST")
+			if err != nil {
+				return err
+			}
+			o := mset.lookupConsumer("C1")
+			if o == nil {
+				return errors.New("consumer not found on restarted follower")
+			}
+			st, err := o.store.State()
+			if err != nil {
+				return err
+			}
+			if st.Delivered.Consumer != 4 || st.AckFloor.Stream != 4 {
+				return fmt.Errorf("expected caught-up state 4/4 on %s, got delivered=%+v ack_floor=%+v", follower, st.Delivered, st.AckFloor)
+			}
+			return nil
+		})
+
+		c.stepDownConsumerLeader(nc, globalAccountName, "TEST", "C1", follower)
+		msgs, err = sub.Fetch(6, nats.MaxWait(2*time.Second))
+		require_NoError(t, err)
+		require_Len(t, len(msgs), 6)
+		for i, m := range msgs {
+			require_Equal(t, string(m.Data), fmt.Sprintf("msg-%d", i+5))
+			require_NoError(t, m.AckSync())
+		}
+	})
+
+	t.Run("Memory", func(t *testing.T) {
+		c := createJetStreamClusterExplicit(t, "R3S", 3)
+		defer c.shutdown()
+
+		nc, js := jsClientConnect(t, c.randomServer())
+		defer nc.Close()
+
+		_, err := js.AddStream(&nats.StreamConfig{
+			Name:     "TEST",
+			Subjects: []string{"foo"},
+			Storage:  nats.MemoryStorage,
+			Replicas: 3,
+		})
+		require_NoError(t, err)
+
+		for i := range 10 {
+			_, err = js.Publish("foo", fmt.Appendf(nil, "msg-%d", i+1))
+			require_NoError(t, err)
+		}
+
+		_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{
+			Durable:   "C1",
+			Replicas:  3,
+			AckPolicy: nats.AckExplicitPolicy,
+		})
+		require_NoError(t, err)
+
+		sub, err := js.PullSubscribe("foo", "C1")
+		require_NoError(t, err)
+		msgs, err := sub.Fetch(10, nats.MaxWait(2*time.Second))
+		require_NoError(t, err)
+		require_Len(t, len(msgs), 10)
+		for _, m := range msgs {
+			require_NoError(t, m.AckSync())
+		}
+
+		follower := c.randomNonConsumerLeader(globalAccountName, "TEST", "C1")
+		require_NotNil(t, follower)
+		mset, err := follower.globalAccount().lookupStream("TEST")
+		require_NoError(t, err)
+		o := mset.lookupConsumer("C1")
+		require_NotNil(t, o)
+
+		checkFor(t, 5*time.Second, 100*time.Millisecond, func() error {
+			st, err := o.store.State()
+			if err != nil {
+				return err
+			}
+			if st.Delivered.Consumer != 10 || st.AckFloor.Stream != 10 {
+				return fmt.Errorf("expected state 10/10 on %s, got %+v", follower, st)
+			}
+			return nil
+		})
+
+		resetState := &ConsumerState{
+			Delivered: SequencePair{Consumer: 4, Stream: 4},
+			AckFloor:  SequencePair{Consumer: 4, Stream: 4},
+		}
+		ce := newCommittedSnapshotEntry(100, []*Entry{newEntry(EntrySnapshot, encodeConsumerState(resetState))})
+		defer ce.ReturnToPool()
+		require_NoError(t, follower.getJetStream().applyConsumerEntries(o, ce))
+
+		st, err := o.store.State()
+		require_NoError(t, err)
+		require_Equal(t, st.Delivered.Consumer, uint64(4))
+		require_Equal(t, st.AckFloor.Stream, uint64(4))
+
+		o.mu.Lock()
+		require_Equal(t, o.sseq, uint64(5))
+		require_Equal(t, o.dseq, uint64(5))
+		o.mu.Unlock()
+	})
+}
