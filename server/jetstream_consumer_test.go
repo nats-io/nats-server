@@ -14362,6 +14362,131 @@ func TestJetStreamConsumerUpdateRejectsStorageChange(t *testing.T) {
 	}
 }
 
+// https://github.com/nats-io/nats-server/issues/9170
+func TestJetStreamConsumerUpdateRejectsDurableChange(t *testing.T) {
+	test := func(t *testing.T, replicas int) {
+		var s *Server
+		var c *cluster
+		if replicas == 1 {
+			s = RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+		} else {
+			c = createJetStreamClusterExplicit(t, "R3S", 3)
+			defer c.shutdown()
+			s = c.randomServer()
+		}
+
+		nc, js := jsClientConnect(t, s)
+		defer nc.Close()
+
+		_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Replicas: replicas})
+		require_NoError(t, err)
+
+		sendReq := func(name string, action ConsumerAction, cfg ConsumerConfig) JSApiConsumerCreateResponse {
+			t.Helper()
+			req, err := json.Marshal(&CreateConsumerRequest{
+				Stream: "TEST",
+				Action: action,
+				Config: cfg,
+			})
+			require_NoError(t, err)
+			msg, err := nc.Request(fmt.Sprintf("$JS.API.CONSUMER.CREATE.TEST.%s", name), req, 2*time.Second)
+			require_NoError(t, err)
+			var resp JSApiConsumerCreateResponse
+			require_NoError(t, json.Unmarshal(msg.Data, &resp))
+			return resp
+		}
+
+		expectedDurableErr := NewJSConsumerCreateError(errors.New("durable name can not be updated"))
+
+		// Durable -> Ephemeral must be rejected without mutating the durable consumer.
+		_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{
+			Durable:   "DUR",
+			AckPolicy: nats.AckExplicitPolicy,
+		})
+		require_NoError(t, err)
+		if c != nil {
+			c.waitOnConsumerLeader(globalAccountName, "TEST", "DUR")
+		}
+
+		for _, action := range []ConsumerAction{ActionCreateOrUpdate, ActionUpdate} {
+			resp := sendReq("DUR", action, ConsumerConfig{AckPolicy: AckExplicit})
+			require_NotNil(t, resp.Error)
+			require_Equal(t, resp.Error.ErrCode, uint16(JSConsumerCreateErrF))
+			require_Error(t, resp.Error, expectedDurableErr)
+		}
+
+		resp := sendReq("DUR", ActionCreate, ConsumerConfig{AckPolicy: AckExplicit})
+		require_NotNil(t, resp.Error)
+		require_Equal(t, resp.Error.ErrCode, uint16(JSConsumerAlreadyExists))
+		require_Error(t, resp.Error, NewJSConsumerAlreadyExistsError())
+
+		ci, err := js.ConsumerInfo("TEST", "DUR")
+		require_NoError(t, err)
+		require_Equal(t, ci.Config.Durable, "DUR")
+		require_Equal(t, ci.Config.InactiveThreshold, 0)
+		if replicas > 1 {
+			require_NotNil(t, ci.Cluster)
+			require_NotEqual(t, ci.Cluster.Leader, _EMPTY_)
+			require_Equal(t, len(ci.Cluster.Replicas), replicas-1)
+		}
+
+		// Ephemeral -> Durable must also be rejected without mutating the ephemeral consumer.
+		resp = sendReq("EPH", ActionCreate, ConsumerConfig{
+			Name:              "EPH",
+			AckPolicy:         AckExplicit,
+			InactiveThreshold: 10 * time.Second,
+		})
+		require_True(t, resp.Error == nil)
+
+		for _, action := range []ConsumerAction{ActionCreateOrUpdate, ActionUpdate} {
+			resp = sendReq("EPH", action, ConsumerConfig{
+				Name:              "EPH",
+				Durable:           "EPH",
+				AckPolicy:         AckExplicit,
+				InactiveThreshold: 10 * time.Second,
+			})
+			require_NotNil(t, resp.Error)
+			require_Equal(t, resp.Error.ErrCode, uint16(JSConsumerCreateErrF))
+			require_Error(t, resp.Error, expectedDurableErr)
+		}
+
+		ci, err = js.ConsumerInfo("TEST", "EPH")
+		require_NoError(t, err)
+		require_Equal(t, ci.Config.Durable, _EMPTY_)
+		require_Equal(t, ci.Config.InactiveThreshold, 10*time.Second)
+
+		// Positive controls: valid updates preserving durable/ephemeral status still succeed.
+		resp = sendReq("DUR", ActionUpdate, ConsumerConfig{
+			Durable:     "DUR",
+			Description: "updated",
+			AckPolicy:   AckExplicit,
+		})
+		require_True(t, resp.Error == nil)
+		require_NotNil(t, resp.ConsumerInfo)
+		ci, err = js.ConsumerInfo("TEST", "DUR")
+		require_NoError(t, err)
+		require_Equal(t, ci.Config.Durable, "DUR")
+		require_Equal(t, ci.Config.Description, "updated")
+
+		resp = sendReq("EPH", ActionUpdate, ConsumerConfig{
+			Name:              "EPH",
+			Description:       "updated",
+			AckPolicy:         AckExplicit,
+			InactiveThreshold: 10 * time.Second,
+		})
+		require_True(t, resp.Error == nil)
+		require_NotNil(t, resp.ConsumerInfo)
+		ci, err = js.ConsumerInfo("TEST", "EPH")
+		require_NoError(t, err)
+		require_Equal(t, ci.Config.Durable, _EMPTY_)
+		require_Equal(t, ci.Config.Description, "updated")
+	}
+
+	t.Run("R1", func(t *testing.T) { test(t, 1) })
+	t.Run("R3", func(t *testing.T) { test(t, 3) })
+}
+
 // https://github.com/nats-io/nats-server/issues/8396
 func TestJetStreamConsumerResetResponseAcrossServiceImport(t *testing.T) {
 	const accounts = `
