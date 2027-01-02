@@ -8175,8 +8175,60 @@ func TestJetStreamConsumerFilterUpdate(t *testing.T) {
 	})
 	require_NoError(t, err)
 
-	// and expect that it reports correctly.
-	checkNumFilter(0)
+	// and expect that it falls back to the wildcard filter.
+	checkNumFilter(1)
+}
+
+func TestJetStreamConsumerRemoveFilterInterestRetention(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:      "ORDERS",
+		Subjects:  []string{"orders.>"},
+		Retention: nats.InterestPolicy,
+	})
+	require_NoError(t, err)
+
+	_, err = js.AddConsumer("ORDERS", &nats.ConsumerConfig{
+		Durable:       "worker",
+		AckPolicy:     nats.AckExplicitPolicy,
+		FilterSubject: "orders.new",
+	})
+	require_NoError(t, err)
+
+	sendStreamMsg(t, nc, "orders.new", "one")
+
+	sub, err := js.PullSubscribe("orders.new", "worker", nats.Bind("ORDERS", "worker"))
+	require_NoError(t, err)
+
+	msgs, err := sub.Fetch(1, nats.MaxWait(2*time.Second))
+	require_NoError(t, err)
+	require_Len(t, len(msgs), 1)
+	require_Equal(t, string(msgs[0].Data), "one")
+	require_NoError(t, msgs[0].AckSync())
+
+	_, err = js.UpdateConsumer("ORDERS", &nats.ConsumerConfig{
+		Durable:   "worker",
+		AckPolicy: nats.AckExplicitPolicy,
+	})
+	require_NoError(t, err)
+
+	sendStreamMsg(t, nc, "orders.new", "two")
+	sendStreamMsg(t, nc, "orders.paid", "three")
+
+	si, err := js.StreamInfo("ORDERS")
+	require_NoError(t, err)
+	require_Equal(t, si.State.Msgs, uint64(2))
+
+	msgs, err = sub.Fetch(2, nats.MaxWait(2*time.Second))
+	require_NoError(t, err)
+	require_Len(t, len(msgs), 2)
+	require_Equal(t, string(msgs[0].Data), "two")
+	require_Equal(t, string(msgs[1].Data), "three")
 }
 
 func TestJetStreamConsumerAckFloorWithExpired(t *testing.T) {
