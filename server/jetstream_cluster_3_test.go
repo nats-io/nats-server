@@ -8204,6 +8204,51 @@ func TestJetStreamClusterConcurrentStreamUpdate(t *testing.T) {
 	}
 }
 
+func TestJetStreamClusterConcurrentStreamCreateOrUpdate(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	const clients = 5
+	const streams = 3
+	results := make(chan error, clients*streams)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range clients {
+		nc, _ := jsClientConnect(t, c.servers[i%len(c.servers)])
+		defer nc.Close()
+		js, err := jetstream.New(nc)
+		require_NoError(t, err)
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for j := range streams {
+				cfg := jetstream.StreamConfig{
+					Name:     fmt.Sprintf("TEST%d", j),
+					Subjects: []string{fmt.Sprintf("test.%d", j)},
+					Replicas: 3,
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_, err := js.UpdateStream(ctx, cfg)
+				cancel()
+				if errors.Is(err, jetstream.ErrStreamNotFound) {
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					_, err = js.CreateStream(ctx, cfg)
+					cancel()
+				}
+				results <- err
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+	for err := range results {
+		require_NoError(t, err)
+	}
+}
+
 func TestJetStreamClusterMetaLeaderRespectsInflight(t *testing.T) {
 	c := createJetStreamClusterExplicit(t, "R3S", 3)
 	defer c.shutdown()

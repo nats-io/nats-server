@@ -7011,6 +7011,7 @@ func (js *jetStream) processClusterUpdateStream(acc *Account, osa, sa *streamAss
 	js.mu.RUnlock()
 
 	mset, err := acc.lookupStream(cfg.Name)
+	var needsLocalResponse bool
 	if err == nil && mset != nil {
 		// Writes that are local stay local until the migration switches them to the log, also on a group remap.
 		wasLocal := !mset.IsClustered()
@@ -7081,8 +7082,22 @@ func (js *jetStream) processClusterUpdateStream(acc *Account, osa, sa *streamAss
 			rg.node = nil
 			js.mu.Unlock()
 		}
-		// Set the new stream assignment.
-		mset.setStreamAssignment(sa)
+		// Preserve the pending create reply while applying an idempotent update
+		// before the stream has elected a leader. Like an idempotent create,
+		// this update can be answered locally once the assignment is applied.
+		if previous := mset.streamAssignment(); previous != nil && !previous.hasResponded() {
+			js.mu.RLock()
+			needsLocalResponse = !recovering && previous.Reply != _EMPTY_ &&
+				previous.Subject == fmt.Sprintf(JSApiStreamCreateT, cfg.Name) &&
+				previous.Reply != reply && previous.Sync == sa.Sync &&
+				reflect.DeepEqual(previous.Config, sa.Config) &&
+				previous.Group.Name == rg.Name && reflect.DeepEqual(previous.Group.Peers, rg.Peers) &&
+				reflect.DeepEqual(previous.Group.Desired, rg.Desired)
+			js.mu.RUnlock()
+		}
+		if !needsLocalResponse {
+			mset.setStreamAssignment(sa)
+		}
 
 		// Call update.
 		err = mset.updateWithAdvisory(newCfg, !recovering, false)
@@ -7145,7 +7160,7 @@ func (js *jetStream) processClusterUpdateStream(acc *Account, osa, sa *streamAss
 	}
 
 	// Check if we should bail.
-	if !isLeader || hasResponded || recovering {
+	if (!isLeader && !needsLocalResponse) || hasResponded || recovering {
 		return
 	}
 
