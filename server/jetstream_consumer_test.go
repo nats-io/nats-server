@@ -8160,9 +8160,7 @@ func TestJetStreamConsumerFilterUpdate(t *testing.T) {
 		mset.mu.RLock()
 		nf := int(mset.csl.Count())
 		mset.mu.RUnlock()
-		if nf != expected {
-			t.Fatalf("Expected stream's filters to be %d, got %d", expected, nf)
-		}
+		require_Equal(t, nf, expected)
 	}
 
 	checkNumFilter(1)
@@ -8175,8 +8173,8 @@ func TestJetStreamConsumerFilterUpdate(t *testing.T) {
 	})
 	require_NoError(t, err)
 
-	// and expect that it reports correctly.
-	checkNumFilter(0)
+	// An unfiltered consumer still needs one wildcard subscription.
+	checkNumFilter(1)
 }
 
 func TestJetStreamConsumerAckFloorWithExpired(t *testing.T) {
