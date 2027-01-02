@@ -1538,7 +1538,7 @@ func (n *raft) ResumeApply() {
 			n.hcommit = 0
 		} else {
 			n.commit = snap.lastIndex
-			n.apply.push(newCommittedEntry(n.commit, []*Entry{{EntrySnapshot, snap.data}}))
+			n.apply.push(newCommittedSnapshotEntry(n.commit, []*Entry{{EntrySnapshot, snap.data}}))
 		}
 	}
 
@@ -3217,8 +3217,9 @@ var cePool = sync.Pool{
 
 // CommittedEntry is handed back to the user to apply a commit to their upper layer.
 type CommittedEntry struct {
-	Index   uint64
-	Entries []*Entry
+	Index         uint64
+	Entries       []*Entry
+	ForceSnapshot bool
 }
 
 // Create a new CommittedEntry. When the returned entry is no longer needed, it
@@ -3226,6 +3227,12 @@ type CommittedEntry struct {
 func newCommittedEntry(index uint64, entries []*Entry) *CommittedEntry {
 	ce := cePool.Get().(*CommittedEntry)
 	ce.Index, ce.Entries = index, entries
+	return ce
+}
+
+func newCommittedSnapshotEntry(index uint64, entries []*Entry) *CommittedEntry {
+	ce := newCommittedEntry(index, entries)
+	ce.ForceSnapshot = true
 	return ce
 }
 
@@ -3240,7 +3247,7 @@ func (ce *CommittedEntry) ReturnToPool() {
 			entryPool.Put(e)
 		}
 	}
-	ce.Index, ce.Entries = 0, nil
+	ce.Index, ce.Entries, ce.ForceSnapshot = 0, nil, false
 	cePool.Put(ce)
 }
 
@@ -5265,7 +5272,7 @@ func (n *raft) processAppendEntry(ae *appendEntry, sub *subscription) {
 				n.sendCatchupSignal()
 			}
 			// Now send snapshot to upper levels. Only send the snapshot, not the peerstate entry.
-			n.apply.push(newCommittedEntry(n.commit, ae.entries[:1]))
+			n.apply.push(newCommittedSnapshotEntry(n.commit, ae.entries[:1]))
 			if hadPreviousSnapshot {
 				// Signal catchup only after we've sent the snapshot. That ensures the upper-layer processes the snapshot
 				// as-is and can only coalesce other catchup entries after this one.
@@ -5409,7 +5416,7 @@ CONTINUE:
 			n.commit = snap.lastIndex
 			// Let the upper layer coalesce what follows.
 			n.sendCatchupSignal()
-			n.apply.push(newCommittedEntry(n.commit, []*Entry{{EntrySnapshot, snap.data}}))
+			n.apply.push(newCommittedSnapshotEntry(n.commit, []*Entry{{EntrySnapshot, snap.data}}))
 		}
 		if aeCommit > n.commit {
 			// If we're catching up, we might need to signal that it's okay to potentially coalesce entries from here.
