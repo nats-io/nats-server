@@ -20026,9 +20026,31 @@ func TestJetStreamInterestStreamConsumerFilterEdit(t *testing.T) {
 	// we should now have only one message left
 	nfo, err = js.StreamInfo("INTEREST")
 	require_NoError(t, err)
-	if nfo.State.Msgs != 1 {
-		t.Fatalf("expected 1 message got %d", nfo.State.Msgs)
-	}
+	require_Equal(t, nfo.State.Msgs, 1)
+
+	// Removing the last filter should restore interest in all subjects.
+	_, err = js.UpdateConsumer("INTEREST", &nats.ConsumerConfig{
+		Durable:   "C0",
+		AckPolicy: nats.AckExplicitPolicy,
+	})
+	require_NoError(t, err)
+
+	_, err = js.Publish("interest.1", nil)
+	require_NoError(t, err)
+	_, err = js.Publish("interest.2", nil)
+	require_NoError(t, err)
+	nfo, err = js.StreamInfo("INTEREST")
+	require_NoError(t, err)
+	require_Equal(t, nfo.State.Msgs, 3)
+
+	sub, err := js.PullSubscribe("", "C0", nats.Bind("INTEREST", "C0"))
+	require_NoError(t, err)
+	msgs, err := sub.Fetch(3, nats.MaxWait(time.Second))
+	require_NoError(t, err)
+	require_Len(t, len(msgs), 3)
+	require_Equal(t, msgs[0].Subject, "interest.1")
+	require_Equal(t, msgs[1].Subject, "interest.1")
+	require_Equal(t, msgs[2].Subject, "interest.2")
 }
 
 // https://github.com/nats-io/nats-server/issues/5383
